@@ -10,6 +10,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The API accepts TLS 1.3 only.** A client pinned to TLS 1.2 can no longer
+  open it. That includes OpenSSL older than 1.1.1, and Windows PowerShell 5.1
+  `Invoke-WebRequest` on Windows 10, whose Schannel has no TLS 1.3. There is
+  no setting to turn 1.2 back on; the way back is an older firmware.
+
 ## [2.51.3] — 2026-11-26
 
 ### Fixed

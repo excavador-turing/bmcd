@@ -587,14 +587,18 @@ fn load_tls_config(
     tls_config: &config::Tls,
 ) -> anyhow::Result<(SslAcceptor, tls_store::ServedCertificate)> {
     let (private_key, cert) = load_keys_from_pem(&tls_config.private_key, &tls_config.certificate)?;
-    // TLS 1.3 only. `mozilla_modern_v5` is Mozilla's modern profile: TLS 1.3,
-    // and no TLS 1.2 fallback.
+    // TLS 1.3 only. Dropping TLS 1.2 is a policy choice: `mozilla_modern_v5`
+    // is Mozilla's modern profile and has no 1.2 fallback. The previous
+    // profile, `mozilla_intermediate_v5`, already offers 1.3, so this drop
+    // is not what creates the 1.3 path.
     //
-    // Offering 1.3 is what lets a client with Envoy's default curves
-    // (`X25519:P-256`) use a P-384 certificate. Under TLS 1.2 the client's
-    // `supported_groups` also constrains the curve of the server certificate
-    // (RFC 4492 section 5.1), so that client cannot complete a handshake.
-    // Under TLS 1.3 the certificate curve is governed by `signature_algorithms`.
+    // That path has to keep working. A client with Envoy's default curves
+    // (`X25519:P-256`) can use a P-384 certificate only on TLS 1.3. Under
+    // TLS 1.2 the client's `supported_groups` also constrains the curve of
+    // the server certificate (RFC 4492 section 5.1), so that client cannot
+    // complete a handshake. Under TLS 1.3 the certificate curve is governed
+    // by `signature_algorithms`. See
+    // `a_client_with_envoys_default_curves_can_reach_a_p384_certificate`.
     let mut tls = SslAcceptor::mozilla_modern_v5(SslMethod::tls())?;
 
     // The pair is NOT set on the builder. It lives in the store, and every
