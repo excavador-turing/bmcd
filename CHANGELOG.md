@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.52.0] — 2026-12-06
+
 ### Changed
 
 - **The API accepts TLS 1.3 only.** A client pinned to TLS 1.2 can no longer
