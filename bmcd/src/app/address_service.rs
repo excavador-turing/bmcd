@@ -31,7 +31,7 @@ use crate::app::address_applier::{Applier, ApplyError, LiveAddress};
 use crate::app::address_change::{
     AddressState, ChangeError, Effect, Pending, RevertRecord, DEFAULT_WINDOW,
 };
-use crate::app::address_document::{parse, resolv_conf, AddressDocument};
+use crate::app::address_document::{parse, resolv_conf, AddressDocument, NFS_HOOK_LINE};
 use crate::app::network_interfaces::{InterfaceInfo, MANAGED};
 use crate::app::switch_document::{Preset, SwitchDocument};
 use crate::app::switch_interfaces::{render, with_interfaces_lock, write_interfaces};
@@ -169,7 +169,21 @@ fn significant_lines(text: &str) -> Vec<&str> {
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        // The old image ran this hook. It is not part of the file we write
+        // anymore, and a board that still has it is still the stock file.
+        .filter(|l| *l != NFS_HOOK_LINE)
         .collect()
+}
+
+/// The image's stock file, still carrying the hook this version no longer
+/// writes. Compared the same way as the image default, so a hand-written
+/// file that merely contains the line does not match.
+fn stock_file_has_nfs_hook(path: &Path) -> bool {
+    let Ok(have) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    have.lines().any(|l| l.trim() == NFS_HOOK_LINE)
+        && significant_lines(&have) == significant_lines(&AddressDocument::Dhcp.render())
 }
 
 fn read_file(path: &Path) -> FileRead {
@@ -290,7 +304,12 @@ impl AddressService {
     ///    hook containing a literal `#` (which ifupdown-ng reads as a
     ///    comment, so `ifup br0` failed on every boot) gets a working file
     ///    from the first start of the daemon that knows better, rather than
-    ///    at the next time somebody changes the address.
+    ///    at the next time somebody changes the address. The image's own
+    ///    stock file is rewritten the same way when it still has
+    ///    [`NFS_HOOK_LINE`]: that line is no longer part of what we write,
+    ///    and leaving it until the next confirm keeps a `pre-up` for a
+    ///    script a later image may not ship. A hand-written file is not
+    ///    touched, even when it contains the same line.
     ///
     /// 2. If the board runs a static address with resolvers and
     ///    `/etc/resolv.conf` does not carry them, they are written now. This
@@ -305,29 +324,36 @@ impl AddressService {
         let mut inner = self.inner.lock().await;
         let mut done = Repair::default();
 
-        if inner.file == FileOrigin::Bmcd {
+        let stock_hook = inner.file != FileOrigin::Bmcd && stock_file_has_nfs_hook(&self.path);
+        if inner.file == FileOrigin::Bmcd || stock_hook {
             let switch = load_switch_document(&self.switch_path);
-            let rewritten: std::io::Result<bool> = with_interfaces_lock(|| {
+            let rewritten: std::io::Result<(bool, bool)> = with_interfaces_lock(|| {
                 let wanted = render(&inner.running, &switch);
                 let have = std::fs::read_to_string(&self.path).unwrap_or_default();
+                let had_hook = have.lines().any(|l| l.trim() == NFS_HOOK_LINE);
                 if have == wanted {
-                    return Ok(false);
+                    return Ok((false, had_hook));
                 }
                 write_interfaces(&self.path, &inner.running, &switch)?;
-                Ok(true)
+                Ok((true, had_hook))
             });
             match rewritten {
-                Ok(true) => {
+                Ok((true, had_hook)) => {
                     inner.stamp = modified(&self.path);
                     done.file_rewritten = true;
-                    tracing::warn!(
-                        "rewrote {}: an earlier version of this daemon wrote it as the address \
-                         alone, without the switch's own boot lines (bond0, VLANs); it now \
-                         carries both",
-                        self.path.display()
-                    );
+                    if had_hook {
+                        tracing::info!("migrated {}: removed {NFS_HOOK_LINE}", self.path.display());
+                    }
+                    if !stock_hook {
+                        tracing::warn!(
+                            "rewrote {}: an earlier version of this daemon wrote it as the address \
+                             alone, without the switch's own boot lines (bond0, VLANs); it now \
+                             carries both",
+                            self.path.display()
+                        );
+                    }
                 }
-                Ok(false) => {}
+                Ok((false, _)) => {}
                 Err(e) => tracing::error!("could not rewrite {}: {e}", self.path.display()),
             }
         }
@@ -707,6 +733,60 @@ mod tests {
         assert_eq!(again, Repair::default());
     }
 
+    /// A file this daemon wrote that still has the NFS pre-up line parses as
+    /// the same document, and the first start writes it back without the line.
+    #[tokio::test]
+    async fn a_marker_file_with_the_nfs_hook_is_rewritten_without_it() {
+        let clean = AddressDocument::Dhcp.render();
+        let with_hook = clean.replace(
+            "  wait-delay 15\n",
+            "  pre-up /etc/network/nfs_check\n  wait-delay 15\n",
+        );
+        assert_ne!(with_hook, clean);
+        assert_eq!(parse(&with_hook), parse(&clean));
+        assert!(!clean.contains(NFS_HOOK_LINE));
+
+        let dir = tempfile::TempDir::with_prefix("address-nfs-ours").expect("temp dir");
+        let path = dir.path().join("interfaces");
+        let resolv = dir.path().join("resolv.conf");
+        std::fs::write(&path, &with_hook).unwrap();
+        let done = AddressService::load(&path).repair(&resolv).await;
+        assert!(done.file_rewritten);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains(NFS_HOOK_LINE));
+        assert_eq!(
+            written,
+            render(&AddressDocument::Dhcp, &Preset::flat().expand())
+        );
+    }
+
+    /// The image's own file, the one Buildroot shipped with the hook. It is
+    /// still the stock file, and the first start drops the line. A hand
+    /// written file that also contains the line is left alone.
+    #[tokio::test]
+    async fn the_images_stock_file_with_the_nfs_hook_is_rewritten_at_start() {
+        let stock = "# interface file auto-generated by buildroot\n\nauto lo\niface lo inet loopback\n\nauto br0\niface br0 inet dhcp\n  bridge-ports node1 node2 node3 node4 ge0 ge1\n  pre-up /etc/network/nfs_check\n  wait-delay 15\n  hostname $(hostname)\n";
+        let dir = tempfile::TempDir::with_prefix("address-nfs-stock").expect("temp dir");
+        let path = dir.path().join("interfaces");
+        let resolv = dir.path().join("resolv.conf");
+        std::fs::write(&path, stock).unwrap();
+        let done = AddressService::load(&path).repair(&resolv).await;
+        assert!(done.file_rewritten);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains(NFS_HOOK_LINE));
+        assert_eq!(
+            written,
+            render(&AddressDocument::Dhcp, &Preset::flat().expand())
+        );
+
+        let hand = dir.path().join("hand");
+        let hand_text = "auto br0\niface br0 inet static\n  address 10.1.2.3/16\n  gateway 10.1.0.1\n  bridge-ports node1 node2 node3 node4 ge0 ge1\n  pre-up /etc/network/nfs_check\n  post-up /usr/local/bin/mine\n";
+        std::fs::write(&hand, hand_text).unwrap();
+        let done = AddressService::load(&hand).repair(&resolv).await;
+        assert_eq!(done, Repair::default());
+        assert_eq!(std::fs::read_to_string(&hand).unwrap(), hand_text);
+    }
+
     #[tokio::test]
     async fn a_hand_edited_file_is_never_rewritten_and_dhcp_touches_no_resolvers() {
         let dir = tempfile::TempDir::with_prefix("address-repair-hand").expect("temp dir");
@@ -994,8 +1074,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_images_own_file_and_a_missing_file_are_replaced_without_ceremony() {
-        let image = "# interface file auto-generated by buildroot\n\nauto lo\niface lo inet loopback\n\nauto br0\niface br0 inet dhcp\n  bridge-ports node1 node2 node3 node4 ge0 ge1\n  pre-up /etc/network/nfs_check\n  wait-delay 15\n  hostname $(hostname)\n";
-        for file in [Some(image), None] {
+        let current = "# interface file auto-generated by buildroot\n\nauto lo\niface lo inet loopback\n\nauto br0\niface br0 inet dhcp\n  bridge-ports node1 node2 node3 node4 ge0 ge1\n  wait-delay 15\n  hostname $(hostname)\n";
+        let previous = "# interface file auto-generated by buildroot\n\nauto lo\niface lo inet loopback\n\nauto br0\niface br0 inet dhcp\n  bridge-ports node1 node2 node3 node4 ge0 ge1\n  pre-up /etc/network/nfs_check\n  wait-delay 15\n  hostname $(hostname)\n";
+        for file in [Some(current), Some(previous), None] {
             let rig = board(file, true);
             let pending = rig
                 .service

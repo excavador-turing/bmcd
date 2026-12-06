@@ -10,6 +10,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **A confirm no longer writes `pre-up /etc/network/nfs_check`.** An old stock
+  file that still has the line still counts as the image's own file, so
+  replacing it does not ask for the hand-written opt-in. At start, a file
+  this daemon wrote, or that stock file, is rewritten without the line. A
+  hand-written file is left as it is, even when it contains the same line.
+- **That line never did anything on this BMC.** It calls Buildroot's
+  `nfs_check`, which exits 1 and makes `ifup` skip the interface only when
+  `/proc/mounts` shows an NFS mount on that interface. This firmware never
+  ships `nfs-utils` and never enables the NFS client. Storage is the SPI
+  flash, or an SD card when one is fitted, so that condition never happens
+  and the script always exited 0.
+
 ## [2.52.0] — 2026-12-06
 
 ### Changed
