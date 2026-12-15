@@ -760,8 +760,8 @@ mod tests {
             .expect("filtering is turned on");
         assert_eq!(
             index,
-            on.len() - 2,
-            "filtering should be enabled after the VLANs: {on:#?}"
+            on.len() - 1,
+            "filtering should be enabled after the VLANs, and last: {on:#?}"
         );
 
         let off = joined(&plan(&trunk(), &Preset::flat().expand()));
@@ -813,8 +813,13 @@ mod tests {
 
     #[test]
     fn spanning_tree_is_only_touched_when_it_changes() {
-        let with_stp = joined(&plan(&Preset::flat().expand(), &trunk()));
+        // Split runs without spanning tree, trunk with it.
+        let with_stp = joined(&plan(&Preset::Split.expand(), &trunk()));
         assert!(with_stp.iter().any(|l| l.contains("stp_state 1")));
+
+        // Stock Flat already runs it, so moving to trunk leaves it alone.
+        let from_flat = joined(&plan(&Preset::flat().expand(), &trunk()));
+        assert!(!from_flat.iter().any(|l| l.contains("stp_state")));
 
         let no_change = joined(&plan(&trunk(), &trunk()));
         assert!(!no_change.iter().any(|l| l.contains("stp_state")));

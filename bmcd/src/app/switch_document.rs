@@ -354,7 +354,11 @@ impl Preset {
                 }
                 SwitchDocument {
                     vlan_filtering: false,
-                    stp: false,
+                    // Two uplinks on one flat bridge are a loop if both reach the
+                    // same switch, so spanning tree is on unless a bond makes ge0
+                    // and ge1 one bridge port. It protects only because the kernel
+                    // traps BPDUs to the CPU (BMC-Firmware net-dsa/0018).
+                    stp: !lag,
                     second_uplink,
                     ports,
                     // Nothing to name: filtering is off, so there is one

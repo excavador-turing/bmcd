@@ -10,6 +10,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The `flat` preset turns spanning tree on** (`stp: true`); `flat-lag` still
+  leaves it off, since a bond makes `ge0` and `ge1` one bridge port and there
+  is nothing to break. Two uplinks on a flat bridge are a loop unless STP
+  runs, and it only runs on a firmware whose switch driver sends BPDUs to the
+  CPU (BMC-Firmware `net-dsa/0018`). On an older firmware the setting is
+  harmless but protects nothing, as before. Expect about 30 s with the node
+  ports down each time the bridge comes up: the kernel bridge runs STP's
+  listening and learning states on every port.
+
 ## [2.52.0] — 2026-12-06
 
 ### Changed
