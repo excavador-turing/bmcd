@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.53.0] — 2026-12-15
+
 ### Changed
 
 - **The `flat` preset turns spanning tree on** (`stp: true`); `flat-lag` still
