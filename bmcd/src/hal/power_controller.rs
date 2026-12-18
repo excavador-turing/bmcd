@@ -17,7 +17,7 @@ use gpiod::{Chip, Lines, Options, Output};
 use std::path::{Path, PathBuf};
 use std::{str::FromStr, time::Duration};
 use tokio::time::sleep;
-use tracing::{debug, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 const SYS_LED: &str = "/sys/class/leds/fp::power/brightness";
 const SYS_LED_2_0_5: &str = "/sys/class/leds/fp:sys/brightness";
@@ -112,7 +112,15 @@ impl PowerController {
                 .ok()
         } else {
             read_power_device_state(Path::new(POWER_DEVICES))
-                .map_err(|e| warn!("cannot read the node power devices: {:#}", e))
+                .map_err(|e| {
+                    // This fallback requests the lines at 0, which cuts the
+                    // power of every node that is running.
+                    error!(
+                        "cannot read the node power devices, requesting the enable \
+                         lines off, which cuts the power of running nodes: {:#}",
+                        e
+                    )
+                })
                 .ok()
         };
         let initial = live.unwrap_or(0);
