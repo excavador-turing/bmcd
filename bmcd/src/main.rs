@@ -523,10 +523,20 @@ fn arguments() -> clap::ArgMatches {
         .get_matches()
 }
 
+/// Reads a key and its certificate file: the leaf, then any intermediates
+/// after it, the same layout `PUT /api/bmc/tls/certificate` accepts and
+/// writes. Returns the key, the leaf and the intermediates (leaf excluded).
+///
+/// The intermediates have to come back too. The install handler serves the
+/// chain it was given straight away, but at startup this is the only reader
+/// of the file: if it kept just the first certificate, every restart would
+/// quietly drop the chain, and a client that does not fetch intermediates
+/// itself (curl, tpi, most libraries) would stop trusting the board after a
+/// reboot that changed nothing about its certificate.
 fn load_keys_from_pem<P: AsRef<Path>>(
     private_key: P,
     certificate: P,
-) -> anyhow::Result<(PKey<Private>, X509)> {
+) -> anyhow::Result<(PKey<Private>, X509, Vec<X509>)> {
     let mut pkey = Vec::new();
     let mut cert = Vec::new();
     OpenOptions::new()
@@ -541,8 +551,12 @@ fn load_keys_from_pem<P: AsRef<Path>>(
         .read_to_end(&mut cert)?;
 
     let rsa_key = PKey::private_key_from_pem(&pkey)?;
-    let x509 = X509::from_pem(&cert)?;
-    Ok((rsa_key, x509))
+    let mut chain = X509::stack_from_pem(&cert)?;
+    if chain.is_empty() {
+        anyhow::bail!("no certificate in the cert file");
+    }
+    let leaf = chain.remove(0);
+    Ok((rsa_key, leaf, chain))
 }
 
 /// The only protocol this daemon offers over ALPN, in OpenSSL's
@@ -586,7 +600,8 @@ fn describe_key(key: &PKey<openssl::pkey::Public>) -> String {
 fn load_tls_config(
     tls_config: &config::Tls,
 ) -> anyhow::Result<(SslAcceptor, tls_store::ServedCertificate)> {
-    let (private_key, cert) = load_keys_from_pem(&tls_config.private_key, &tls_config.certificate)?;
+    let (private_key, cert, chain) =
+        load_keys_from_pem(&tls_config.private_key, &tls_config.certificate)?;
     // TLS 1.3 only. Dropping TLS 1.2 is a policy choice: `mozilla_modern_v5`
     // is Mozilla's modern profile and has no 1.2 fallback. The previous
     // profile, `mozilla_intermediate_v5`, already offers 1.3, so this drop
@@ -615,7 +630,7 @@ fn load_tls_config(
     let store = tls_store::ServedCertificate::new(tls_store::Served {
         key: private_key,
         leaf: cert.clone(),
-        chain: Vec::new(),
+        chain,
         source: tls_store::Source::of(&cert),
     });
 
@@ -1381,6 +1396,104 @@ mod tests {
         assert!(
             after.contains("installed-by-the-operator"),
             "expected the installed certificate, got {after}"
+        );
+    }
+
+    /// A certificate installed with its chain must still be served with that
+    /// chain after the daemon restarts. The install handler writes leaf and
+    /// intermediates to one file and serves both at once; startup reads that
+    /// file again, and it once kept only the leaf -- so a BMC that rebooted
+    /// went on serving its CA-issued certificate with no intermediate, and
+    /// every client that does not fetch intermediates itself refused it.
+    #[test]
+    fn serves_the_chain_from_the_file_after_a_restart() {
+        let (ca_key, ca) = pair_named("bmcd-test-intermediate");
+
+        let leaf_key = KeyKind::P384.generate();
+        let mut name = openssl::x509::X509NameBuilder::new().expect("name builder");
+        name.append_entry_by_nid(Nid::COMMONNAME, "bmcd-test-leaf")
+            .expect("cn");
+        let name = name.build();
+        let mut builder = X509Builder::new().expect("x509 builder");
+        builder.set_version(2).expect("version");
+        builder.set_subject_name(&name).expect("subject");
+        builder.set_issuer_name(ca.subject_name()).expect("issuer");
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).expect("not before"))
+            .expect("not before");
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).expect("not after"))
+            .expect("not after");
+        builder.set_pubkey(&leaf_key).expect("pubkey");
+        builder
+            .sign(&ca_key, KeyKind::P384.digest())
+            .expect("sign by the intermediate");
+        let leaf = builder.build();
+
+        // The file as the install handler leaves it: leaf first, then chain.
+        let dir = tempfile::TempDir::with_prefix("bmcd-chain").expect("temp dir");
+        let key_path = dir.path().join("key.pem");
+        let cert_path = dir.path().join("cert.pem");
+        std::fs::write(
+            &key_path,
+            leaf_key.private_key_to_pem_pkcs8().expect("key pem"),
+        )
+        .expect("write key");
+        let mut bundle = leaf.to_pem().expect("leaf pem");
+        bundle.extend(ca.to_pem().expect("intermediate pem"));
+        std::fs::write(&cert_path, bundle).expect("write cert");
+        let tls = config::Tls {
+            private_key: key_path,
+            certificate: cert_path,
+            client_ca: None,
+            identity_header: "x-forwarded-email".to_string(),
+        };
+
+        // What a freshly started daemon builds from that file.
+        let (acceptor, store) = load_tls_config(&tls).expect("acceptor");
+        assert_eq!(store.current().chain.len(), 1, "the chain was not loaded");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("accept");
+            let _ = acceptor.accept(socket);
+        });
+        let mut connector = SslConnector::builder(SslMethod::tls()).expect("connector");
+        connector.set_verify(SslVerifyMode::NONE);
+        let socket = TcpStream::connect(addr).expect("connect");
+        let stream = connector
+            .build()
+            .configure()
+            .expect("configure")
+            .verify_hostname(false)
+            .use_server_name_indication(false)
+            .connect("localhost", socket)
+            .expect("handshake");
+
+        let offered: Vec<String> = stream
+            .ssl()
+            .peer_cert_chain()
+            .expect("the server sent a chain")
+            .iter()
+            .map(|c| {
+                c.subject_name()
+                    .entries()
+                    .map(|e| e.data().to_string().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect();
+        drop(stream);
+        server.join().expect("server thread");
+
+        assert_eq!(
+            offered,
+            vec![
+                "bmcd-test-leaf".to_string(),
+                "bmcd-test-intermediate".to_string()
+            ],
+            "a restarted daemon must send the leaf and its intermediate"
         );
     }
 
