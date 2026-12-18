@@ -20,6 +20,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   intermediates themselves (curl, tpi, most libraries) refused it. Startup now
   loads the whole chain, as does the reset to the board's own certificate.
 
+### Security
+
+- **`serde_json` 1.0.157, from 1.0.154.** Three advisories against the
+  older version: parsing a `Value` from untrusted input could overflow the
+  stack ([RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659)),
+  deserializing a `RawValue` from a `Map` skipped JSON validation
+  ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)), and a
+  `bool` map key could produce an error message that is not UTF-8
+  ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)). The
+  daemon parses the JSON bodies of API requests with it. Only `Cargo.lock`
+  changes.
+
 ## [2.52.0] — 2026-12-06
 
 ### Changed
