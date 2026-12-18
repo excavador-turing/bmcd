@@ -10,6 +10,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Thank you, Ayuei ([@Ayuei](https://github.com/Ayuei)), for the measurements on
+CM5 modules and the change that came out of them
+([#68](https://github.com/excavador-turing/bmcd/pull/68)).
+
+### Changed
+
+- **A node is kept off for five seconds before it is powered on again.** A
+  running CM5 rides through a cut of about a tenth of a second and then does
+  not start: one that was on when a flash began never answered in its ROM
+  ("did not appear"), and CM5s halted with `poweroff` stayed dark when the
+  daemon switched them off and on. Off for five seconds, each booted. A reset,
+  and the switch-off and switch-on around a flash, now wait five seconds
+  (`POWER_OFF_SETTLE`, one second before) without holding the power lock, so a
+  power request is not delayed by them. The power controller also enforces the
+  same minimum: a node switched on sooner than that after it was switched off
+  waits out the rest first, and that wait does hold the power lock. It only
+  follows a real switch from on to off, so a node that is already off is
+  flashed or powered on at once. Whether one second was already enough for a
+  CM5 was not established, and a CM4 does not mind the wait.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and

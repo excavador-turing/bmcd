@@ -127,11 +127,15 @@ impl UsbMode {
     }
 }
 
-/// How long a node stays unpowered when it is switched off and on again. Its
-/// rails need that long to drain: switched on sooner, a node that was running
-/// may not cold-boot, and only a cold boot reads the USB boot pin.
-/// `BmcApplication` waits this long in a reset, before a flash and after one.
-pub const POWER_OFF_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a node stays unpowered when it is switched off and on again. A CM5
+/// that was running holds up on its own supply through a short cut and then
+/// does not cold-boot, and only a cold boot reads the USB boot pin: cut for
+/// about a tenth of a second it stayed dark or never answered in its ROM; off
+/// for five seconds it booted every time. A CM4 does not mind the wait.
+/// `BmcApplication` waits this long in a reset, before a flash and after one,
+/// without holding the power lock; the `PowerController` enforces the same
+/// minimum for any other switch-on that follows a switch-off too closely.
+pub const POWER_OFF_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Which USB topology the board carries. `UsbMux` is the v2.4 multiplexer,
 /// `UsbHub` the v2.5+ hub. This lives here, next to `NodeId` and `UsbMode`,
