@@ -10,6 +10,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.52.1] — 2026-12-18
+
+Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
+fixing the certificate chain
+([#106](https://github.com/excavador-turing/bmcd/pull/106)). With Let's
+Encrypt certificates on a BMC, the chain went missing at the first reboot.
+
 ### Fixed
 
 - **An installed certificate keeps its chain across a restart.** The install
