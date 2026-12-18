@@ -60,7 +60,12 @@ const NODE1_EN_BIT: u32 = 8;
 /// start: cut for about a tenth of a second (the flash path, or the off and on
 /// of a daemon start) it stayed dark, or never answered in its ROM; off for
 /// five seconds it booted every time. A CM4 does not mind the wait.
-const MIN_OFF: Duration = Duration::from_secs(5);
+///
+/// The same as [`super::POWER_OFF_SETTLE`], which `BmcApplication` waits out
+/// in a reset and around a flash without holding its power lock. By the time it
+/// switches the node on, that wait has used up this one; only a switch-on that
+/// comes sooner than that by another way waits here, under the lock.
+const MIN_OFF: Duration = super::POWER_OFF_SETTLE;
 
 // This structure is a thin layer that abstracts away the interaction details
 // with Linux's power subsystem.
