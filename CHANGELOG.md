@@ -10,6 +10,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Thank you, Ayuei ([@Ayuei](https://github.com/Ayuei)), for the fix to the
+restart of the daemon on a v2.4 board
+([#67](https://github.com/excavador-turing/bmcd/pull/67)).
+
+### Fixed
+
+- **Restarting the daemon on a v2.4 board no longer power-cycles every node.**
+  A v2.4 board has no latch to read back, so the daemon requested the four
+  enable lines at 0, which cut the power of every running node, then read them
+  as all off, took that for a cold boot and switched the persisted nodes back
+  on. It now requests the lines at what the kernel's node power devices
+  (`/sys/bus/platform/devices/nodeN-power/state`) were last set to: the state
+  the previous daemon left, kept for as long as the BMC runs. This is the v2.4
+  half of #58, which did the same for latching boards from the latch shadow.
+  If a device cannot be read, the daemon logs an error and requests the lines
+  at 0 as before, which cuts the power of running nodes. A BMC reboot still
+  powers the modules down on a v2.4 board; that is the hardware, and then the
+  devices read `disabled` and the persisted state is restored as before.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
