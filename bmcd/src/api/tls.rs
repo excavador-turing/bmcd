@@ -469,13 +469,13 @@ async fn delete_certificate(
         )));
     }
 
-    let (key, leaf) = crate::load_keys_from_pem(&tls.private_key, &tls.certificate)
+    let (key, leaf, chain) = crate::load_keys_from_pem(&tls.private_key, &tls.certificate)
         .map_err(|e| LegacyResponse::from(anyhow::anyhow!("the new pair is unreadable: {e}")))?;
     let source = Source::of(&leaf);
     store.replace(Served {
         key,
         leaf,
-        chain: Vec::new(),
+        chain,
         source,
     });
 

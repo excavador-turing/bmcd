@@ -10,6 +10,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **An installed certificate keeps its chain across a restart.** The install
+  endpoint serves the leaf and intermediates it is given straight away and
+  writes them all to the certificate file, but startup read only the first
+  certificate from that file. After a BMC reboot the board served a CA-issued
+  certificate with no intermediate, and clients that do not fetch
+  intermediates themselves (curl, tpi, most libraries) refused it. Startup now
+  loads the whole chain, as does the reset to the board's own certificate.
+
 ## [2.52.0] — 2026-12-06
 
 ### Changed
