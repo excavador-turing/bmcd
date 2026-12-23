@@ -30,6 +30,14 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Fixed
+- **The OpenAPI document describes switch, address, access and TLS refusals
+  as the legacy envelope.** Those handlers return
+  `{"response":[{"result":"…"}]}`. The document said `problem+json`, so a
+  generated client looked for `detail` and missed the reason. The bytes on
+  the wire are unchanged.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and

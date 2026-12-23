@@ -449,8 +449,10 @@ fn session_paths() -> Vec<(String, Value)> {
 /// the alternative is a cache that outlives a version bump.
 /// `/api/bmc/access` and its two writes, described by hand.
 ///
-/// A `problem+json` refusal is the same shape as everywhere else, so these
-/// reuse the `Problem` component rather than inventing a second error type.
+/// Switch, address, access and TLS return `LegacyResponse`:
+/// `{"response":[{"result":"…"}]}`. Their refusals are that envelope.
+/// Storage's default stays problem+json; its named errors already name the
+/// legacy envelope.
 fn access_paths() -> Vec<(String, Value)> {
     let problem = json!({
         "description": "A refusal, RFC 9457.",
@@ -463,6 +465,13 @@ fn access_paths() -> Vec<(String, Value)> {
             "type": "object",
             "properties": { "result": { "type": "string" } }
         }}}
+    });
+
+    // The envelope those four handlers actually return. `problem` stays for
+    // storage, whose default is still problem+json.
+    let legacy = json!({
+        "description": "A refusal. The body is {\"response\":[{\"result\":\"…\"}]}.",
+        "content": { "application/json": { "schema": legacy_error.clone() } }
     });
 
     vec![
@@ -481,7 +490,7 @@ fn access_paths() -> Vec<(String, Value)> {
                 "responses": {
                     "200": { "description": "The board's access configuration.",
                              "content": { "application/json": { "schema": component_ref("AccessState") } } },
-                    "default": problem
+                    "default": legacy
                 }
             }}),
         ),
@@ -509,8 +518,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "204": { "description": "Changed." },
                     "403": { "description": "The current password is wrong. The same answer is given for an \
                                              account that does not exist, so this cannot enumerate them.",
-                             "content": { "application/problem+json": { "schema": component_ref("Problem") } } },
-                    "default": problem
+                             "content": { "application/json": { "schema": legacy_error.clone() } } },
+                    "default": legacy
                 }
             }}),
         ),
@@ -525,7 +534,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     waiting to be confirmed, and the last revert with its reason.",
                     "responses": {
                         "200": { "description": "The switch, as the daemon sees it." },
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "put": {
@@ -564,7 +573,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                                  bond0 already exists and this daemon did not \
                                                  create it. Nothing was changed.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -593,8 +602,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "responses": {
                         "200": { "description": "Kept, and persisted." },
                         "403": { "description": "It came from the board itself and proves nothing.",
-                                 "content": { "application/problem+json": { "schema": component_ref("Problem") } } },
-                        "default": problem
+                                 "content": { "application/json": { "schema": legacy_error.clone() } } },
+                        "default": legacy
                     }
                 }
             }),
@@ -608,7 +617,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "description": "Rather than waiting out its window.",
                     "responses": {
                         "200": { "description": "Reverted." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -630,7 +639,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     match them. Lag presets put uplink VLANs on `bond0`.",
                     "responses": {
                         "200": { "description": "Every preset, with the board's own warnings." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -651,7 +660,7 @@ fn access_paths() -> Vec<(String, Value)> {
                         "200": { "description": "The verdict: document, refusal, warnings." },
                         "409": { "description": "The board has no br0, the bridge over the switch ports, so there is nothing to validate against.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -691,7 +700,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     hand-written file, or `null`.",
                     "responses": {
                         "200": { "description": "The address, as the daemon sees it." },
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "put": {
@@ -736,7 +745,7 @@ fn access_paths() -> Vec<(String, Value)> {
                         "202": { "description": "Applied, and waiting: token, applied_at, window_s." },
                         "409": { "description": "There is no br0 to change, or the interfaces file was written by hand and replace_hand_written was not sent. Nothing was changed.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -762,7 +771,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     })}}},
                     "responses": {
                         "200": { "description": "Kept and written; the view, as GET returns it." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -777,7 +786,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     this is the direction that cannot strand anybody.",
                     "responses": {
                         "200": { "description": "Reverted; the view, as GET returns it." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -799,7 +808,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     })}}},
                     "responses": {
                         "200": { "description": "The verdict: document, refusal, warnings." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -814,7 +823,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     maximum, so no client hard-codes a number the daemon publishes.",
                     "responses": {
                         "200": { "description": "prefix_min, prefix_max, window_default_s, window_min_s, window_max_s." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -924,7 +933,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "responses": {
                         "200": { "description": "What is on the wire now.",
                                  "content": { "application/json": { "schema": component_ref("TlsCertificate") } } },
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "put": {
@@ -950,7 +959,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "responses": {
                         "200": { "description": "Installed, and being served.",
                                  "content": { "application/json": { "schema": component_ref("TlsCertificate") } } },
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "delete": {
@@ -962,7 +971,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "responses": {
                         "200": { "description": "Removed; the board issued its own.",
                                  "content": { "application/json": { "schema": component_ref("TlsCertificate") } } },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -995,7 +1004,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                          "detail": { "type": "string" }
                                      }
                                  })}}},
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "delete": {
@@ -1007,7 +1016,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     pins the path.",
                     "responses": {
                         "202": { "description": "Removed; a reload is required." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -1408,14 +1417,54 @@ mod tests {
     #[test]
     fn a_refusal_is_described_on_every_operation() {
         let doc = document();
-        for (_, methods) in doc["paths"].as_object().unwrap() {
+        for (path, methods) in doc["paths"].as_object().unwrap() {
+            // These handlers return LegacyResponse. Everywhere else, a
+            // refusal is problem+json.
+            let legacy = path.starts_with("/api/bmc/access")
+                || path.starts_with("/api/bmc/network/switch")
+                || path.starts_with("/api/bmc/network/address")
+                || path == "/api/bmc/tls/certificate";
             for (_, op) in methods.as_object().unwrap() {
-                assert_eq!(
-                    op["responses"]["default"]["content"]["application/problem+json"]["schema"]
-                        ["$ref"],
-                    "#/components/schemas/Problem"
-                );
+                let content = &op["responses"]["default"]["content"];
+                if legacy {
+                    assert!(
+                        content.get("application/problem+json").is_none(),
+                        "{path} still describes a problem+json refusal"
+                    );
+                    assert_eq!(
+                        content["application/json"]["schema"]["properties"]["response"]["type"],
+                        "array",
+                        "{path}"
+                    );
+                } else {
+                    assert_eq!(
+                        content["application/problem+json"]["schema"]["$ref"],
+                        "#/components/schemas/Problem",
+                        "{path}"
+                    );
+                }
             }
+        }
+
+        // `default` is not the only refusal a client branches on. Password
+        // change and switch confirm name a 403, and that body is the same
+        // legacy envelope (`{"response":[{"result":"…"}]}`). A check that
+        // only reads `default` lets those two go back to problem+json.
+        for (path, method) in [
+            ("/api/bmc/access/password", "post"),
+            ("/api/bmc/network/switch/confirm", "post"),
+        ] {
+            let content = &doc["paths"][path][method]["responses"]["403"]["content"];
+            assert!(
+                content.get("application/problem+json").is_none(),
+                "{method} {path} names a problem+json 403"
+            );
+            let response = &content["application/json"]["schema"]["properties"]["response"];
+            assert_eq!(response["type"], "array", "{method} {path}");
+            assert_eq!(
+                response["items"]["properties"]["result"]["type"], "string",
+                "{method} {path}"
+            );
         }
     }
 
