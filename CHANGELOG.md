@@ -30,6 +30,13 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Fixed
+- **A 401 no longer repeats the bearer token the client sent.** An unknown
+  token used to be interpolated into `error_description` and the body. Both
+  now say `token is not registered`. A header this daemon cannot parse says
+  `malformed Authorization header`.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
