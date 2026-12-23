@@ -30,6 +30,16 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Fixed
+- **Login failures share one budget across source addresses.** Each address
+  still has its own counter. A second counter, four times that limit, counts
+  every failure and is not cleared when someone else logs in. Entries whose
+  ban has passed are dropped, a run of failures that never reached a ban is
+  dropped after 60 seconds of quiet, and the map stops at 1024 addresses. An
+  unknown username is hashed against a fixed dummy, so the refusal is not
+  faster than a real account.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
