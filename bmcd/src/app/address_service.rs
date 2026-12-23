@@ -34,7 +34,9 @@ use crate::app::address_change::{
 use crate::app::address_document::{parse, resolv_conf, AddressDocument};
 use crate::app::network_interfaces::{InterfaceInfo, MANAGED};
 use crate::app::switch_document::{Preset, SwitchDocument};
-use crate::app::switch_interfaces::{render, with_interfaces_lock, write_interfaces};
+use crate::app::switch_interfaces::{
+    is_image_default, render, with_interfaces_lock, write_interfaces,
+};
 use crate::app::switch_service::SWITCH_CONFIG;
 use crate::utils::write_synced;
 use schemars::JsonSchema;
@@ -164,14 +166,6 @@ fn modified(path: &Path) -> Option<Stamp> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// The lines that mean something: no comments, no blanks.
-fn significant_lines(text: &str) -> Vec<&str> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect()
-}
-
 fn read_file(path: &Path) -> FileRead {
     let stamp = modified(path);
     let contents = match std::fs::read(path) {
@@ -210,8 +204,7 @@ fn read_file(path: &Path) -> FileRead {
     // The image's own file is not somebody's work: replacing it needs no
     // ceremony and no copy. It is the file this daemon renders for DHCP,
     // minus the comments.
-    let image_default =
-        significant_lines(&contents) == significant_lines(&AddressDocument::Dhcp.render());
+    let image_default = is_image_default(&contents);
     FileRead {
         document: parsed.document,
         origin,
@@ -373,7 +366,7 @@ impl AddressService {
             interfaces,
             managed_interface: MANAGED.to_string(),
             managed_interface_present: self.applier.managed_present(),
-            pending: inner.state.pending().cloned(),
+            pending: inner.state.pending(),
             last_revert: inner.state.last_revert().cloned(),
             default_window_s: DEFAULT_WINDOW.as_secs(),
         }
@@ -534,9 +527,7 @@ fn describe(document: &AddressDocument) -> String {
 }
 
 fn new_token() -> String {
-    use rand::Rng;
-    let bytes: [u8; 16] = rand::rng().random();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::app::change_window::new_token()
 }
 
 fn load_switch_document(path: &Path) -> SwitchDocument {

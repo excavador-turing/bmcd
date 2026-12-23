@@ -55,21 +55,13 @@
 //! This module is the state machine and its clock. It does not touch the
 //! switch; [`SwitchApplier`] is how it asks something else to.
 
+use crate::app::change_window::{ChangeState, MachineError, RevertKind, Slot, Transition};
 use crate::app::switch_document::SwitchDocument;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::time::{Duration, SystemTime};
 
-/// The default confirm window, and the range an operator may choose from.
-///
-/// Thirty seconds because that is spanning tree's own forwarding delay, so it
-/// is the shortest window that is not simply a race against the protocol. The
-/// floor is ten because a window shorter than a page load is a trap; the
-/// ceiling is five minutes because a board left pending is a board somebody
-/// has forgotten about.
-pub const DEFAULT_WINDOW: Duration = Duration::from_secs(30);
-pub const MIN_WINDOW: Duration = Duration::from_secs(10);
-pub const MAX_WINDOW: Duration = Duration::from_secs(300);
+pub use crate::app::change_window::{DEFAULT_WINDOW, MAX_WINDOW, MIN_WINDOW};
 
 /// How long past the window an uplink may take to start forwarding before the
 /// change is put back anyway.
@@ -127,6 +119,10 @@ pub struct Pending {
 
 impl Pending {
     /// When this change will be put back, if nobody confirms it.
+    ///
+    /// The timer uses the same instant. These methods are what a caller
+    /// reads; the binary's own timer lives in `change_window`.
+    #[allow(dead_code)]
     pub fn deadline(&self) -> Option<SystemTime> {
         self.counting_from
             .map(|from| from + Duration::from_secs(self.window_s))
@@ -135,27 +131,26 @@ impl Pending {
     /// The latest moment this change is put back when its window never starts:
     /// the uplink has not forwarded by then, so nobody could have reached the
     /// board to confirm it. See [`START_CEILING`].
+    #[allow(dead_code)]
     pub fn ceiling(&self) -> SystemTime {
         self.applied_at + Duration::from_secs(self.window_s) + START_CEILING
-    }
-
-    fn expired_at(&self, now: SystemTime) -> bool {
-        match self.deadline() {
-            Some(deadline) => now >= deadline,
-            None => now >= self.ceiling(),
-        }
     }
 }
 
 /// What the daemon knows about the switch's configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SwitchState {
-    /// The last document anybody confirmed. This is what is persisted and
-    /// what a reboot comes back to. `None` means nothing has ever been
-    /// confirmed, and the board is on whatever it boots as.
-    confirmed: Option<SwitchDocument>,
-    pending: Option<Pending>,
+    inner: ChangeState<SwitchDocument>,
     last_revert: Option<RevertRecord>,
+}
+
+impl Default for SwitchState {
+    fn default() -> Self {
+        Self {
+            inner: ChangeState::with_ceiling(START_CEILING),
+            last_revert: None,
+        }
+    }
 }
 
 /// Why a transition was refused.
@@ -214,11 +209,11 @@ pub enum Effect {
 
 impl SwitchState {
     pub fn confirmed(&self) -> Option<&SwitchDocument> {
-        self.confirmed.as_ref()
+        self.inner.confirmed()
     }
 
-    pub fn pending(&self) -> Option<&Pending> {
-        self.pending.as_ref()
+    pub fn pending(&self) -> Option<Pending> {
+        self.inner.pending().map(pending_from)
     }
 
     pub fn last_revert(&self) -> Option<&RevertRecord> {
@@ -230,7 +225,7 @@ impl SwitchState {
     /// It was confirmed once already; making the board re-prove it on every
     /// boot would mean a board that reverts itself every time it starts.
     pub fn adopt_persisted(&mut self, document: SwitchDocument) {
-        self.confirmed = Some(document);
+        self.inner.set_confirmed(Some(document));
     }
 
     /// Apply a document, keeping `running` as the way back.
@@ -242,23 +237,11 @@ impl SwitchState {
         now: SystemTime,
         token: String,
     ) -> Result<(Pending, Effect), ChangeError> {
-        if !(MIN_WINDOW..=MAX_WINDOW).contains(&window) {
-            return Err(ChangeError::WindowOutOfRange);
-        }
-        if self.pending.is_some() {
-            return Err(ChangeError::AlreadyPending);
-        }
-
-        let pending = Pending {
-            token,
-            document: document.clone(),
-            snapshot: running,
-            applied_at: now,
-            window_s: window.as_secs(),
-            counting_from: None,
-        };
-        self.pending = Some(pending.clone());
-        Ok((pending, Effect::Apply(document)))
+        let (slot, transition) = self
+            .inner
+            .apply(document, running, window, now, token, false)
+            .map_err(change_error)?;
+        Ok((pending_from(&slot), effect_of(transition)))
     }
 
     /// The uplink carrying the BMC's VLAN is forwarding: start counting.
@@ -268,11 +251,7 @@ impl SwitchState {
     /// board -- so a later flap must not restart a window that is already
     /// running, or a board that never quite settles would never revert.
     pub fn uplink_forwarding(&mut self, now: SystemTime) {
-        if let Some(pending) = self.pending.as_mut() {
-            if pending.counting_from.is_none() {
-                pending.counting_from = Some(now);
-            }
-        }
+        self.inner.note_forwarding(now);
     }
 
     /// What a confirmation with this token would persist, changing nothing.
@@ -285,58 +264,85 @@ impl SwitchState {
         token: &str,
         now: SystemTime,
     ) -> Result<SwitchDocument, ChangeError> {
-        let Some(pending) = self.pending.as_ref() else {
-            return Err(ChangeError::NothingPending);
-        };
-        if pending.token != token {
-            return Err(ChangeError::WrongToken);
-        }
-        // A confirm that arrives after the deadline is refused rather than
-        // honoured: by then the board has already put the old document back,
-        // and accepting it would persist a document that is not running.
-        if pending.expired_at(now) {
-            return Err(ChangeError::NothingPending);
-        }
-        Ok(pending.document.clone())
+        self.inner.check_confirm(token, now).map_err(change_error)
     }
 
-    /// Keep the change. Only now is anything written down.
+    /// Keep the change. Only now is anything written down. A confirm also
+    /// clears the previous revert, as an address confirm already does.
     pub fn confirm(&mut self, token: &str, now: SystemTime) -> Result<Effect, ChangeError> {
-        let document = self.check_confirm(token, now)?;
-        self.confirmed = Some(document.clone());
-        self.pending = None;
-        Ok(Effect::Persist(document))
+        let transition = self.inner.confirm(token, now).map_err(change_error)?;
+        self.last_revert = None;
+        Ok(effect_of(transition))
     }
 
     /// Put the pending change back now.
     pub fn revert(&mut self, now: SystemTime) -> Result<Effect, ChangeError> {
-        let Some(pending) = self.pending.take() else {
-            return Err(ChangeError::NothingPending);
-        };
-        self.last_revert = Some(RevertRecord {
-            at: now,
-            reason: RevertReason::Requested,
-            document: pending.document,
-        });
-        Ok(Effect::Apply(pending.snapshot))
+        match self.inner.revert(now).map_err(change_error)? {
+            Transition::Revert {
+                snapshot,
+                attempted,
+                kind: RevertKind::Requested,
+            } => {
+                self.last_revert = Some(RevertRecord {
+                    at: now,
+                    reason: RevertReason::Requested,
+                    document: attempted,
+                });
+                Ok(Effect::Apply(snapshot))
+            }
+            other => Ok(effect_of(other)),
+        }
     }
 
     /// Called on a timer. Puts an unconfirmed change back once its window has
     /// passed, and does nothing otherwise.
     pub fn tick(&mut self, now: SystemTime) -> Effect {
-        let Some(pending) = self.pending.as_ref() else {
-            return Effect::None;
-        };
-        if !pending.expired_at(now) {
-            return Effect::None;
+        match self.inner.tick(now) {
+            Transition::Revert {
+                snapshot,
+                attempted,
+                kind: RevertKind::NotConfirmed,
+            } => {
+                self.last_revert = Some(RevertRecord {
+                    at: now,
+                    reason: RevertReason::NotConfirmed,
+                    document: attempted,
+                });
+                Effect::Apply(snapshot)
+            }
+            other => effect_of(other),
         }
-        let pending = self.pending.take().expect("checked just above");
-        self.last_revert = Some(RevertRecord {
-            at: now,
-            reason: RevertReason::NotConfirmed,
-            document: pending.document,
-        });
-        Effect::Apply(pending.snapshot)
+    }
+}
+
+fn pending_from(slot: &Slot<SwitchDocument>) -> Pending {
+    Pending {
+        token: slot.token.clone(),
+        document: slot.document.clone(),
+        snapshot: slot.snapshot.clone(),
+        applied_at: slot.applied_at,
+        window_s: slot.window_s,
+        counting_from: slot.counting_from,
+    }
+}
+
+fn change_error(error: MachineError) -> ChangeError {
+    match error {
+        MachineError::WindowOutOfRange => ChangeError::WindowOutOfRange,
+        MachineError::AlreadyPending => ChangeError::AlreadyPending,
+        MachineError::NothingPending => ChangeError::NothingPending,
+        MachineError::WrongToken => ChangeError::WrongToken,
+    }
+}
+
+fn effect_of(transition: Transition<SwitchDocument>) -> Effect {
+    match transition {
+        Transition::Apply(document)
+        | Transition::Revert {
+            snapshot: document, ..
+        } => Effect::Apply(document),
+        Transition::Persist(document) => Effect::Persist(document),
+        Transition::None => Effect::None,
     }
 }
 
@@ -482,6 +488,20 @@ mod tests {
         assert_eq!(state.confirmed(), Some(&trunk()));
         assert!(state.pending().is_none());
         assert_eq!(state.tick(t0() + Duration::from_secs(600)), Effect::None);
+    }
+
+    #[test]
+    fn a_confirm_clears_the_previous_revert() {
+        let mut state = SwitchState::default();
+        applied(&mut state, t0());
+        state.uplink_forwarding(t0());
+        state.revert(t0() + Duration::from_secs(1)).unwrap();
+        assert!(state.last_revert().is_some());
+
+        applied(&mut state, t0() + Duration::from_secs(2));
+        state.uplink_forwarding(t0() + Duration::from_secs(2));
+        state.confirm("tok", t0() + Duration::from_secs(3)).unwrap();
+        assert!(state.last_revert().is_none());
     }
 
     #[test]

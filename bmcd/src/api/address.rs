@@ -79,15 +79,16 @@ const CONFIRM_FROM_THE_BOARD: &str =
      interface, or from `tpi` on another machine.";
 
 pub(crate) fn actor_name(request: &HttpRequest) -> String {
-    use crate::authentication::authentication_context::Actor;
-    match request.extensions().get::<Actor>() {
-        Some(Actor::User { name, .. }) => name.clone(),
-        Some(Actor::Loopback) => "loopback".to_string(),
-        _ => "an unknown actor".to_string(),
-    }
+    use crate::authentication::authentication_context::{actor_label, Actor};
+    actor_label(request.extensions().get::<Actor>())
 }
 
-fn from_the_board_itself(request: &HttpRequest) -> bool {
+/// Did this request come from the board itself?
+///
+/// The on-board local token, from loopback. A confirmation from there proves
+/// nothing about whether the change just applied is reachable, so confirm
+/// refuses it. Apply and revert stay open to it.
+pub(crate) fn from_the_board_itself(request: &HttpRequest) -> bool {
     use crate::authentication::authentication_context::Actor;
     matches!(request.extensions().get::<Actor>(), Some(Actor::Loopback))
 }

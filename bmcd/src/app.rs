@@ -17,6 +17,7 @@ pub mod address_document;
 pub mod address_service;
 pub mod bmc_application;
 pub mod bmc_info;
+pub mod change_window;
 pub mod config_export;
 pub mod cooling_device;
 pub mod event_application;

@@ -30,6 +30,18 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Changed
+- **Switch and address share one confirm-window state machine.** Apply,
+  confirm, revert and the timer live in `app/change_window.rs`. The address
+  still counts from the apply. The switch still waits until its uplink
+  forwards, and still gives up at the start ceiling. A successful switch
+  confirm now clears the previous revert record, which an address confirm
+  already did. An actor the request does not name is logged as
+  `unattributed` on the address handlers as well as the switch. The token
+  generator and the significant-line comparison of an interfaces file are
+  each one function.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and

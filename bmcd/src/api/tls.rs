@@ -45,7 +45,7 @@
 //! generator run".
 
 use crate::api::into_legacy_response::LegacyResponse;
-use crate::authentication::authentication_context::Actor;
+use crate::authentication::authentication_context::{actor_label, Actor};
 use crate::config;
 use crate::tls_store::{Served, ServedCertificate, Source};
 use crate::utils::write_durably_with_mode;
@@ -99,11 +99,7 @@ struct CertificateUpload {
 }
 
 fn actor_name(request: &HttpRequest) -> String {
-    match request.extensions().get::<Actor>() {
-        Some(Actor::User { name, .. }) => name.clone(),
-        Some(Actor::Loopback) => "loopback".to_string(),
-        None => "unattributed".to_string(),
-    }
+    actor_label(request.extensions().get::<Actor>())
 }
 
 fn name_to_string(name: &openssl::x509::X509NameRef) -> String {
