@@ -80,8 +80,10 @@ struct AccessState {
     /// not rewrite: the interface must send the operator to that file rather
     /// than pretend it can change it.
     client_ca_pinned_in_config: bool,
-    /// True while the board is still on `root` / `turing`, in which case this
-    /// endpoint and the password change are the only two that answer.
+    /// True while the board is still on `root` / `turing`, in which case
+    /// `/api/bmc/authenticate`, `/api/bmc/logout`, this endpoint,
+    /// `/api/bmc/access/password`, `GET /api/bmc/storage` and
+    /// `POST /api/bmc/storage/repair` are the only calls that answer.
     ///
     /// Reported positively rather than left for a client to infer from the
     /// 403s it collects: the interface has to decide what to render BEFORE it

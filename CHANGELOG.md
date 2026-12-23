@@ -30,6 +30,14 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Changed
+- **The firmware source and the chrony source have different names in the
+  OpenAPI document.** They were both `Source`, and the document kept one of
+  them. They are now `FirmwareSource` and `NtpSource`. `GET /api/bmc/access`
+  documents `factory_password`. A field is required only when this daemon
+  always sends it. The JSON a handler returns is unchanged.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
