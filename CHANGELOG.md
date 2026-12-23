@@ -30,6 +30,14 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Changed
+- **The switch skips its boot apply when the settings layer is temporary.**
+  It used to look for the word `safemode` on the kernel command line. It now
+  uses the mount table, the same reading storage status uses, so a failed
+  overlay mount is skipped as well as KEY1. An unreadable mount table still
+  applies the confirmed document.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
