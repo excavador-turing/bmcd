@@ -30,6 +30,18 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Fixed
+- **`force`, `allow_downgrade`, `refresh`, `fel`, `alternative_port` and
+  `park` follow `0` and `false`.** They used to be true whenever the key was
+  present, so `allow_downgrade=0` installed a downgrade and `force=0`
+  discarded a staged update. `0`, `false`, `no` and `off` are now false. A
+  value the reader does not know is refused before `force` cancels a staged
+  update, so that refusal leaves the update in place. Omitting the key stays
+  false. `park` is described on the firmware upload, and `alternative_port`
+  on `POST /api/bmc/usb/node1` (the existing `type=usb_node1` call), the same
+  way: `0` and `false` are false.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
