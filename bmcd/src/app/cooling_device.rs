@@ -38,7 +38,13 @@ pub enum CoolingRequestError {
 }
 use schemars::JsonSchema;
 use serde::Serialize;
-use std::{collections::HashMap, ffi::c_ulong, fs, io, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    ffi::c_ulong,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tracing::{info, instrument, warn};
 
 /// Where the kernel exposes both thermal zones and cooling devices.
@@ -76,70 +82,71 @@ pub struct CoolingDevice {
 pub async fn get_cooling_state() -> Vec<CoolingDevice> {
     let mut result = Vec::new();
 
-    let bindings = zone_bindings().await;
+    // Bindings and devices are the two halves of one class listing. Opening
+    // the class again here is how a scrape used to list it a third time,
+    // between the zone bindings and the zone temperatures.
+    let (zones, coolers) = crate::app::thermal_info::entries(Path::new(THERMAL_CLASS)).await;
+    let bindings = zone_bindings(&zones).await;
 
-    if let Ok(mut dir) = tokio::fs::read_dir(THERMAL_CLASS).await {
-        while let Some(device) = dir.next_entry().await.unwrap_or(None) {
-            let mut device_name = device.file_name().to_string_lossy().into_owned();
-            if !device_name.starts_with("cooling_device") {
-                continue;
-            }
+    for device_path in coolers {
+        let mut device_name = device_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
 
-            // The kernel's own directory name, taken before the rename
-            // below: a zone's `cdevN` links point at `cooling_deviceN`, and
-            // "system fan" would not match any of them.
-            let dir_name = device_name.clone();
+        // The kernel's own directory name, taken before the rename
+        // below: a zone's `cdevN` links point at `cooling_deviceN`, and
+        // "system fan" would not match any of them.
+        let dir_name = device_name.clone();
 
-            let device_path = device.path();
-            if let Some(name) = is_system_fan(&device_path).map(|n| n.replace('-', " ")) {
-                device_name = name;
-            }
-
-            let cur_state_path = device_path.join("cur_state");
-            let max_state_path = device_path.join("max_state");
-
-            let cur_state = match tokio::fs::read_to_string(cur_state_path).await {
-                Ok(state) => state.trim().parse::<c_ulong>().unwrap_or(0),
-                Err(err) => {
-                    eprintln!("Error reading cur_state file: {}", err);
-                    0
-                }
-            };
-
-            let max_state = match tokio::fs::read_to_string(max_state_path).await {
-                Ok(max_speed) => max_speed.trim().parse::<c_ulong>().unwrap_or(0),
-                Err(err) => {
-                    eprintln!("Error reading max_state file: {}", err);
-                    0
-                }
-            };
-
-            let zone = bindings.get(&dir_name).cloned();
-            // Absent a zone, or absent a readable `mode`, the honest answer
-            // is that nothing is being held: `overridden` is a claim that the
-            // governor is off, and it is only made where that was read.
-            let overridden = match zone.as_deref() {
-                Some(zone) => governor_enabled(zone).await == Some(false),
-                None => false,
-            };
-
-            result.push(CoolingDevice {
-                device: device_name,
-                speed: cur_state,
-                max_speed: max_state,
-                zone,
-                overridden,
-            });
+        if let Some(name) = is_system_fan(&device_path)
+            .await
+            .map(|n| n.replace('-', " "))
+        {
+            device_name = name;
         }
+
+        let cur_state = read_step(&device_path, "cur_state").await;
+        let max_state = read_step(&device_path, "max_state").await;
+
+        let zone = bindings.get(&dir_name).cloned();
+        // Absent a zone, or absent a readable `mode`, the honest answer
+        // is that nothing is being held: `overridden` is a claim that the
+        // governor is off, and it is only made where that was read.
+        let overridden = match zone.as_deref() {
+            Some(zone) => governor_enabled(zone).await == Some(false),
+            None => false,
+        };
+
+        result.push(CoolingDevice {
+            device: device_name,
+            speed: cur_state,
+            max_speed: max_state,
+            zone,
+            overridden,
+        });
     }
 
     result
 }
 
+/// A missing or unreadable step is 0, which is what this endpoint has
+/// reported when sysfs will not answer. The shared reader turns that into
+/// `None`; the zero stays so a client still sees a number.
+async fn read_step(dir: &Path, attribute: &str) -> c_ulong {
+    match crate::app::sysfs::read_attribute::<c_ulong>(dir, attribute).await {
+        Some(step) => step,
+        None => {
+            eprintln!("Error reading {attribute} file");
+            0
+        }
+    }
+}
+
 #[instrument(level = "debug", ret)]
-fn is_system_fan(dev_path: &Path) -> Option<String> {
-    let typ = std::fs::read_to_string(dev_path.join("type")).ok()?;
-    if typ.trim() == "pwm-fan" {
+async fn is_system_fan(dev_path: &Path) -> Option<String> {
+    let typ = crate::app::sysfs::read_attribute_string(dev_path, "type").await?;
+    if typ == "pwm-fan" {
         let pwm_fan_nodes = get_pwm_fan_nodes().ok()?;
         if pwm_fan_nodes.len() > 1 {
             warn!("more as one pwm-fan device detected, selecting first for system_fan");
@@ -202,23 +209,19 @@ pub async fn set_cooling_state(device: &str, speed: &c_ulong) -> anyhow::Result<
 ///
 /// The kernel records this on the zone's side only: a `cdevN` symlink per
 /// bound trip, pointing back at the cooling device, and nothing pointing the
-/// other way. So the class is walked once rather than assuming
-/// `thermal_zone0` drives `cooling_device0` -- which is true on this board
-/// and is not a property of the interface.
-async fn zone_bindings() -> HashMap<String, String> {
+/// other way. The zones are the half of the class listing the caller already
+/// made, rather than assuming `thermal_zone0` drives `cooling_device0` --
+/// which is true on this board and is not a property of the interface.
+async fn zone_bindings(zones: &[PathBuf]) -> HashMap<String, String> {
     let mut bindings = HashMap::new();
 
-    let Ok(mut dir) = tokio::fs::read_dir(THERMAL_CLASS).await else {
-        return bindings;
-    };
+    for zone_path in zones {
+        let zone = zone_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
 
-    while let Some(zone_entry) = dir.next_entry().await.unwrap_or(None) {
-        let zone = zone_entry.file_name().to_string_lossy().into_owned();
-        if !zone.starts_with("thermal_zone") {
-            continue;
-        }
-
-        let Ok(mut links) = tokio::fs::read_dir(zone_entry.path()).await else {
+        let Ok(mut links) = tokio::fs::read_dir(zone_path).await else {
             continue;
         };
 
@@ -249,11 +252,11 @@ async fn zone_bindings() -> HashMap<String, String> {
 /// difference matters: it separates "the fan cannot be held" from "the fan
 /// is being held right now".
 async fn governor_enabled(zone: &str) -> Option<bool> {
-    let mode = tokio::fs::read_to_string(Path::new(THERMAL_CLASS).join(zone).join("mode"))
-        .await
-        .ok()?;
+    let mode =
+        crate::app::sysfs::read_attribute_string(&Path::new(THERMAL_CLASS).join(zone), "mode")
+            .await?;
 
-    match mode.trim() {
+    match mode.as_str() {
         "enabled" => Some(true),
         "disabled" => Some(false),
         _ => None,
@@ -358,32 +361,8 @@ pub async fn resume_all_governors() {
 /// top step. `None` when the zone declares none, in which case there is no
 /// temperature this module can argue is too hot and the ceiling does nothing.
 async fn hottest_active_trip(zone: &str) -> Option<i64> {
-    let dir = Path::new(THERMAL_CLASS).join(zone);
-    let mut entries = tokio::fs::read_dir(&dir).await.ok()?;
-    let mut hottest = None;
-
-    while let Some(entry) = entries.next_entry().await.unwrap_or(None) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix("_type") else {
-            continue;
-        };
-        if !stem.starts_with("trip_point_") {
-            continue;
-        }
-        let kind = tokio::fs::read_to_string(entry.path()).await.ok();
-        if kind.as_deref().map(str::trim) != Some("active") {
-            continue;
-        }
-        let temp = tokio::fs::read_to_string(dir.join(format!("{}_temp", stem)))
-            .await
-            .ok()
-            .and_then(|t| t.trim().parse::<i64>().ok());
-        if let Some(temp) = temp {
-            hottest = Some(hottest.map_or(temp, |h: i64| h.max(temp)));
-        }
-    }
-
-    hottest
+    crate::app::thermal_info::hottest_active_trip_millidegrees(&Path::new(THERMAL_CLASS).join(zone))
+        .await
 }
 
 /// Take the fan back from an override the board has grown too hot to afford.
@@ -408,10 +387,8 @@ pub async fn enforce_override_ceiling() {
         };
 
         let temperature =
-            tokio::fs::read_to_string(Path::new(THERMAL_CLASS).join(zone).join("temp"))
-                .await
-                .ok()
-                .and_then(|t| t.trim().parse::<i64>().ok());
+            crate::app::thermal_info::zone_temp_millidegrees(&Path::new(THERMAL_CLASS).join(zone))
+                .await;
 
         let Some(temperature) = temperature else {
             continue;

@@ -18,6 +18,7 @@
 //! hold a firmware at any time and the daemon has never said which is which.
 //! Everything here is read; nothing in this module writes, boots or promotes
 //! anything.
+use crate::app::sysfs::{read_attribute, read_attribute_string};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::io::SeekFrom;
@@ -507,18 +508,6 @@ fn parse_promotion(line: &str) -> Option<Promotion> {
         timestamp: timestamp.to_string(),
         message: message.to_string(),
     })
-}
-
-/// Reads one sysfs attribute as trimmed text. A missing file, an unreadable
-/// one and an empty one are all `None`.
-async fn read_attribute_string(dir: &Path, attribute: &str) -> Option<String> {
-    let value = tokio::fs::read_to_string(dir.join(attribute)).await.ok()?;
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
-}
-
-async fn read_attribute<T: std::str::FromStr>(dir: &Path, attribute: &str) -> Option<T> {
-    read_attribute_string(dir, attribute).await?.parse().ok()
 }
 
 #[cfg(test)]

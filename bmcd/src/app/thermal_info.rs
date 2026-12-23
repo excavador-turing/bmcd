@@ -151,7 +151,7 @@ async fn read_thermal(sysfs: &Path) -> Thermal {
 /// open, yields two empty lists rather than an error: on this board that is
 /// what a kernel without thermal support looks like, and it is a fact about
 /// the board worth reporting, not a failure of the request.
-async fn entries(thermal_class: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+pub(crate) async fn entries(thermal_class: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut zones: Vec<(u32, PathBuf)> = Vec::new();
     let mut coolers: Vec<(u32, PathBuf)> = Vec::new();
 
@@ -398,6 +398,73 @@ async fn read_be_u32_property(path: &Path) -> Option<Vec<u32>> {
     )
 }
 
+/// Zone directories in a thermal class, in index order.
+///
+/// The index sort lives in [`entries`]. This is only the zone half, for a
+/// caller that wants temperatures and not the cooling devices.
+pub(crate) async fn zone_directories(thermal_class: &Path) -> Vec<PathBuf> {
+    entries(thermal_class).await.0
+}
+
+/// Each zone's name and temperature, in index order, in degrees to one
+/// decimal. A zone that will not answer keeps its name and loses its
+/// temperature. Trip points are not read: [`get_thermal_state`] is the
+/// caller that wants them.
+pub(crate) async fn zone_temperatures(thermal_class: &Path) -> Vec<(String, Option<f64>)> {
+    let zones = zone_directories(thermal_class).await;
+    let mut readings = Vec::with_capacity(zones.len());
+    for zone in zones {
+        let name = read_name(&zone).await;
+        let temperature_c = read_attribute::<i64>(&zone, "temp")
+            .await
+            .map(millidegrees_to_celsius);
+        readings.push((name, temperature_c));
+    }
+    readings
+}
+
+/// Hottest `active` trip in a zone directory, in the millidegrees sysfs
+/// stores. The cooling ceiling compares this with the zone's raw `temp`.
+/// Rounding to Celsius first would move that threshold.
+///
+/// The trip files the directory actually has. A gap, or an index past the
+/// first few dozen, is still a trip: the previous scan accepted any
+/// `trip_point_*_type`, and stopping at the first missing pair hid a later
+/// active one. Order does not matter. The ceiling is the maximum.
+pub(crate) async fn hottest_active_trip_millidegrees(zone_dir: &Path) -> Option<i64> {
+    let mut hottest = None;
+
+    let Ok(mut dir) = tokio::fs::read_dir(zone_dir).await else {
+        return None;
+    };
+
+    while let Some(entry) = dir.next_entry().await.unwrap_or(None) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(stem) = name.strip_suffix("_type") else {
+            continue;
+        };
+        if !stem.starts_with("trip_point_") {
+            continue;
+        }
+
+        if read_attribute_string(zone_dir, &name).await.as_deref() != Some("active") {
+            continue;
+        }
+        let Some(temp) = read_attribute::<i64>(zone_dir, &format!("{stem}_temp")).await else {
+            continue;
+        };
+        hottest = Some(hottest.map_or(temp, |seen: i64| seen.max(temp)));
+    }
+
+    hottest
+}
+
+/// A zone's `temp` attribute, still in millidegrees.
+pub(crate) async fn zone_temp_millidegrees(zone_dir: &Path) -> Option<i64> {
+    read_attribute(zone_dir, "temp").await
+}
+
 /// Sysfs reports zone temperatures in millidegrees Celsius; the board reads
 /// `52539`. Raw millidegrees would be a number nobody can read at a glance and
 /// a whole degree throws away detail the sensor has, so this is one decimal:
@@ -527,6 +594,45 @@ mod tests {
         );
         assert_eq!(millidegrees_to_celsius(-5250), -5.3);
         assert_eq!(millidegrees_to_celsius(100_000), 100.0);
+    }
+
+    /// The cooling ceiling asks for the hottest active trip in millidegrees.
+    /// A later active trip can be hotter. A `hot` trip is not a ceiling.
+    #[tokio::test]
+    async fn the_hottest_active_trip_stays_in_millidegrees() {
+        let dir = tempfile::TempDir::with_prefix("zone").expect("tempdir");
+        let zone = dir.path();
+        fs::write(zone.join("trip_point_0_temp"), "70000\n").expect("temp");
+        fs::write(zone.join("trip_point_0_type"), "active\n").expect("type");
+        fs::write(zone.join("trip_point_1_temp"), "95000\n").expect("temp");
+        fs::write(zone.join("trip_point_1_type"), "hot\n").expect("type");
+        fs::write(zone.join("trip_point_2_temp"), "80000\n").expect("temp");
+        fs::write(zone.join("trip_point_2_type"), "active\n").expect("type");
+        fs::write(zone.join("temp"), "52539\n").expect("temp");
+
+        assert_eq!(hottest_active_trip_millidegrees(zone).await, Some(80000));
+        assert_eq!(zone_temp_millidegrees(zone).await, Some(52539));
+    }
+
+    /// A missing index is a hole, not the end of the list, and an index past
+    /// 31 is still a trip. A `hot` trip does not raise the ceiling. A
+    /// contiguous board is the test above: the same millidegree maximum.
+    #[tokio::test]
+    async fn a_gap_does_not_hide_a_later_active_trip() {
+        let dir = tempfile::TempDir::with_prefix("zone").expect("tempdir");
+        let zone = dir.path();
+        fs::write(zone.join("trip_point_0_temp"), "70000\n").expect("temp");
+        fs::write(zone.join("trip_point_0_type"), "active\n").expect("type");
+        fs::write(zone.join("trip_point_2_temp"), "80000\n").expect("temp");
+        fs::write(zone.join("trip_point_2_type"), "active\n").expect("type");
+        fs::write(zone.join("trip_point_32_temp"), "81000\n").expect("temp");
+        fs::write(zone.join("trip_point_32_type"), "active\n").expect("type");
+        fs::write(zone.join("trip_point_33_temp"), "99000\n").expect("temp");
+        fs::write(zone.join("trip_point_33_type"), "hot\n").expect("type");
+        fs::write(zone.join("type"), "active\n").expect("decoy");
+        fs::write(zone.join("cdev0_trip_point"), "0\n").expect("decoy");
+
+        assert_eq!(hottest_active_trip_millidegrees(zone).await, Some(81000));
     }
 
     /// The cells are big-endian, and a little-endian read of them is the whole

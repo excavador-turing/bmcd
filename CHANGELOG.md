@@ -30,6 +30,14 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Changed
+- **Temperature and cooling reads go through one sysfs reader and one thermal
+  walk.** Metrics, firmware volumes, NAND accounting and the fan control used
+  to each open `/sys` themselves. They now use `app/sysfs` and, for zones and
+  trip points, `app/thermal_info`. The numbers on `/metrics`, `/thermal` and
+  the fan control stay the same.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
