@@ -30,6 +30,14 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Fixed
+- **The hostname, the NTP sources, the firmware sources and the firmware
+  catalogue cache are written so a power cut cannot leave a truncated file.**
+  Each goes through the same temp-file, fsync and rename the other persisted
+  files already use. The live hostname in `/proc` stays a direct write: it is
+  not a file that survives a reboot.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
