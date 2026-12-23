@@ -30,6 +30,14 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Changed
+- **The constant-time compare, the 64-character token, an X.509 name and a
+  document refusal each exist once.** Login and the local token share
+  `authentication/secret`. Access and TLS share `api/x509_name`. A switch
+  refusal and an address refusal are `app/refusal::Refusal`. The bytes of a
+  token, a compare and a refusal are unchanged.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and

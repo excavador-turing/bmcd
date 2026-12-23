@@ -107,16 +107,7 @@ fn actor_name(request: &HttpRequest) -> String {
 }
 
 fn name_to_string(name: &openssl::x509::X509NameRef) -> String {
-    name.entries()
-        .map(|e| {
-            format!(
-                "{}={}",
-                e.object().nid().short_name().unwrap_or("?"),
-                e.data().to_string().unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    crate::api::x509_name::name_to_string(name)
 }
 
 /// Every name and address a certificate asserts, in the form a person would

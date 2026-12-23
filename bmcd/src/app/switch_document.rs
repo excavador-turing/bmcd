@@ -447,20 +447,7 @@ pub(crate) fn infer_second_uplink(document: &SwitchDocument) -> SecondUplink {
     }
 }
 
-/// Why a document will not be applied. Not a warning: the board says no.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct Refusal {
-    /// One sentence, addressed to the person who asked for it.
-    pub reason: String,
-}
-
-impl Refusal {
-    fn new(reason: impl Into<String>) -> Self {
-        Refusal {
-            reason: reason.into(),
-        }
-    }
-}
+pub use crate::app::refusal::Refusal;
 
 /// Something worth saying that is not worth refusing over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]

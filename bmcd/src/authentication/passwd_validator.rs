@@ -46,13 +46,7 @@ impl PasswordValidator for UnixValidator {
             AuthenticationError::CheckFailed("the stored hash is not in a known format".into())
         })?;
         // Constant time over the bytes, as `pwhash::unix::verify` does.
-        let differ = computed.len() != hash.len()
-            || computed
-                .bytes()
-                .zip(hash.bytes())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                != 0;
-        if differ {
+        if !super::secret::constant_time_eq(&computed, hash) {
             Err(AuthenticationError::IncorrectCredentials)
         } else {
             Ok(())

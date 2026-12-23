@@ -81,11 +81,7 @@ pub struct StaticAddress {
     pub search: Option<String>,
 }
 
-/// One sentence saying why the board will not apply a document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct Refusal {
-    pub reason: String,
-}
+pub use crate::app::refusal::Refusal;
 
 /// Something the board would apply but the person should know about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]

@@ -28,6 +28,7 @@ pub mod health_info;
 pub mod hostname;
 pub mod network_interfaces;
 pub mod ntp;
+pub mod refusal;
 pub mod sdcard_files;
 pub mod staging_lock;
 pub mod storage_status;
