@@ -30,6 +30,14 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Changed
+- **`tpi-selfupdate` and `osunstage` are run from one place.** The catalog,
+  the update check, the install path and unstage share `app/selfupdate.rs`.
+  The catalog still gives up at its deadline and still reads the exit status
+  before stdout. The update check still trusts a `{` line before the exit
+  status. The sentences and status codes a caller returns are unchanged.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and

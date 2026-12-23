@@ -36,8 +36,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-const SELFUPDATE: &str = "/sbin/tpi-selfupdate";
-
 /// How long a source's answer stays good. Unauthenticated GitHub allows 60
 /// requests an hour per address, and a browser left on the firmware page would
 /// otherwise spend them.
@@ -197,141 +195,28 @@ fn is_retry_later(error: &str) -> bool {
     error.starts_with("timed out after ") || error == STILL_BUSY || error == UNMOUNTED_CARD
 }
 
-/// Runs `command` to completion like `Command::output`, but gives up at
-/// `deadline`. `Ok(None)` means the deadline passed: the child's process
-/// group has been sent SIGKILL and the child reaped.
-///
-/// `spawn_blocking` cannot be cancelled, so a deadline on the task alone would
-/// leave the work behind: `tpi-selfupdate` is a shell script that runs `curl`,
-/// and a `curl` that hangs would otherwise live on for as long as the TCP
-/// connection does, one more for every refresh, on a board with 116 MB of RAM.
-/// So the child is started in its own process group and the whole group is
-/// killed on expiry -- killing only the script would leave its `curl` holding
-/// the pipes.
-///
-/// The order matters in two places. The child is NOT reaped until both pipes
-/// have reached end-of-file or the deadline has passed, because the pipes are
-/// what a grandchild still running keeps open, and a reaped child's group id
-/// can be reused: `killpg` is only ever sent while the child is still a
-/// zombie, which keeps the id reserved. And everything after the pipes closes
-/// is bounded by the same deadline.
-///
-/// What is not covered: a process that left the group on purpose (`setsid`)
-/// and holds the pipes keeps the two reader threads alive until it lets go;
-/// the caller does not wait for them.
-fn output_within(
-    mut command: Command,
-    deadline: Duration,
-) -> std::io::Result<Option<std::process::Output>> {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    use std::process::Stdio;
-    use std::sync::mpsc::{channel, RecvTimeoutError};
-
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let mut child = command.spawn()?;
-    let started = Instant::now();
-    let remaining = || deadline.saturating_sub(started.elapsed());
-
-    // Drained on threads so a full pipe cannot stall the child, and each
-    // reports once, at end-of-file, so the wait below has a timeout to use.
-    let (done, finished) = channel::<(bool, Vec<u8>)>();
-    fn drain<R: Read + Send + 'static>(
-        is_stdout: bool,
-        pipe: Option<R>,
-        done: std::sync::mpsc::Sender<(bool, Vec<u8>)>,
-    ) {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buffer);
-            }
-            let _ = done.send((is_stdout, buffer));
-        });
-    }
-    drain(true, child.stdout.take(), done.clone());
-    drain(false, child.stderr.take(), done);
-
-    // The group id is the child's pid (`process_group(0)`). Sent while the
-    // child is unreaped; `kill` and `wait` on the child itself follow whatever
-    // `killpg` said, so nothing is left as a zombie.
-    let kill = |child: &mut std::process::Child| {
-        let group = nix::unistd::Pid::from_raw(child.id() as i32);
-        let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
-        let _ = child.kill();
-        let _ = child.wait();
-    };
-
-    let (mut stdout, mut stderr) = (None, None);
-    while stdout.is_none() || stderr.is_none() {
-        match finished.recv_timeout(remaining()) {
-            Ok((true, bytes)) => stdout = Some(bytes),
-            Ok((false, bytes)) => stderr = Some(bytes),
-            Err(RecvTimeoutError::Timeout) => {
-                kill(&mut child);
-                return Ok(None);
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                kill(&mut child);
-                return Err(std::io::Error::other(
-                    "a reader of the child's output ended without a result",
-                ));
-            }
-        }
-    }
-
-    // Both pipes are closed: the child is finished or about to be.
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Ok(Some(std::process::Output {
-                    status,
-                    stdout: stdout.unwrap_or_default(),
-                    stderr: stderr.unwrap_or_default(),
-                }));
-            }
-            Ok(None) if remaining().is_zero() => {
-                kill(&mut child);
-                return Ok(None);
-            }
-            Ok(None) => std::thread::sleep(remaining().min(Duration::from_millis(50))),
-            Err(e) => {
-                kill(&mut child);
-                return Err(e);
-            }
-        }
-    }
-}
-
 /// Runs the updater's listing for one remote source.
 ///
 /// Blocking on purpose, called from `spawn_blocking`; the script bounds its own
 /// network calls with `curl --max-time`.
 fn list_remote(source: &Source, deadline: Duration) -> Result<Listing, String> {
-    let mut command = Command::new(SELFUPDATE);
+    let mut command = Command::new(crate::app::selfupdate::SELFUPDATE);
     command.arg("--list");
-    match source.kind {
-        SourceKind::Github => {
-            command.args(["--repo", &source.location]);
-        }
-        SourceKind::Http => {
-            command.args(["--url", &source.location]);
-        }
-        SourceKind::Local => unreachable!("local sources are read directly"),
-    }
+    let Some(flag) = crate::app::selfupdate::location_flag(&source.kind) else {
+        unreachable!("local sources are read directly");
+    };
+    command.args([flag, source.location.as_str()]);
 
-    let output = match output_within(command, deadline) {
+    let output = match crate::app::selfupdate::run(command, Some(deadline)) {
         Ok(Some(output)) => output,
         Ok(None) => return Err(timed_out(deadline)),
-        Err(e) => return Err(format!("cannot run {SELFUPDATE}: {e}")),
+        Err(e) => {
+            return Err(format!(
+                "cannot run {}: {e}",
+                crate::app::selfupdate::SELFUPDATE
+            ))
+        }
     };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
 
     // THE EXIT STATUS IS READ BEFORE THE OUTPUT, and that order is the whole
     // point. Until now this looked only at stdout: a `{` line was taken as a
@@ -347,32 +232,19 @@ fn list_remote(source: &Source, deadline: Duration) -> Result<Listing, String> {
     // v2.36.0, tests/listing.sh). This is the other half: an empty list is
     // believed only from a process that said it succeeded, so the next
     // script that fails cheerfully cannot put the page back to lying.
-    if !output.status.success() {
-        return Err(failure_reason(&stderr, output.status.code()));
-    }
-
-    let line = stdout.lines().find(|l| l.trim_start().starts_with('{'));
-    match line {
-        Some(line) => serde_json::from_str(line)
+    match crate::app::selfupdate::classify(
+        &output,
+        crate::app::selfupdate::ExitRule::StatusFirst,
+        crate::app::selfupdate::StderrReason::OrStatus {
+            program: crate::app::selfupdate::SELFUPDATE,
+        },
+    ) {
+        crate::app::selfupdate::Classified::Json(line) => serde_json::from_str(&line)
             .map_err(|e| format!("cannot parse the updater's listing: {e}")),
-        None => Err(failure_reason(&stderr, output.status.code())),
-    }
-}
-
-/// What to show for a listing that did not happen: the updater's own last
-/// word, or the exit status when it said nothing at all.
-///
-/// "no output" was what this used to say in both cases, which told a reader
-/// nothing they could act on -- and on the page it is the only sentence they
-/// get.
-fn failure_reason(stderr: &str, code: Option<i32>) -> String {
-    let last = stderr.lines().last().unwrap_or_default().trim();
-    if !last.is_empty() {
-        return last.to_string();
-    }
-    match code {
-        Some(code) => format!("{SELFUPDATE} exited {code} without saying why"),
-        None => format!("{SELFUPDATE} was killed by a signal"),
+        crate::app::selfupdate::Classified::Failed(reason) => Err(reason),
+        crate::app::selfupdate::Classified::Succeeded => {
+            unreachable!("status-first returns the object or a failure")
+        }
     }
 }
 
@@ -804,7 +676,7 @@ impl Drop for InFlight {
 ///
 /// The resolver is a parameter so a test can use a source that sleeps. A
 /// resolver that starts a child process must enforce `deadline` on it itself
-/// (see [`output_within`]): the blocking thread cannot be cancelled from here,
+/// (see [`crate::app::selfupdate::output_within`]): the blocking thread cannot be cancelled from here,
 /// only abandoned, and an in-process read that never returns simply has its
 /// result dropped.
 async fn gather<F>(
@@ -1116,31 +988,6 @@ async fn cold() -> Catalog {
 
 #[cfg(test)]
 mod tests {
-    use super::failure_reason;
-
-    /// The page shows this sentence and nothing else, so it has to be the
-    /// updater's own words when it has any.
-    #[test]
-    fn a_failed_listing_is_explained_by_the_updater_when_it_said_anything() {
-        assert_eq!(
-            failure_reason(
-                "tpi-selfupdate: cannot reach the GitHub API\ncurl: (6) Could not resolve host: api.github.com\n",
-                Some(6)
-            ),
-            "curl: (6) Could not resolve host: api.github.com"
-        );
-    }
-
-    /// And when it said nothing, the status is all there is -- but "no
-    /// output" was not something a reader could act on.
-    #[test]
-    fn a_silent_failure_names_the_exit_code_rather_than_saying_no_output() {
-        let said = failure_reason("", Some(2));
-        assert!(said.contains("exited 2"), "{said}");
-        assert!(!said.contains("no output"), "{said}");
-        assert!(failure_reason("", None).contains("signal"));
-    }
-
     use super::*;
     use tempfile::TempDir;
 
@@ -1300,101 +1147,6 @@ mod tests {
         assert!(slow_candidates.is_empty());
         let message = slow_error.as_deref().unwrap_or_default();
         assert!(message.starts_with("timed out after"), "{message}");
-    }
-
-    /// The pid a shell wrote, waiting (bounded) for it to be there.
-    fn pid_written_to(pidfile: &std::path::Path) -> i32 {
-        for _ in 0..100 {
-            if let Some(pid) = std::fs::read_to_string(pidfile)
-                .ok()
-                .and_then(|text| text.trim().parse().ok())
-            {
-                return pid;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("the shell never wrote {}", pidfile.display());
-    }
-
-    /// Dead means gone, or a zombie waiting for an init that has not got to it
-    /// yet (a container's pid 1 may never). Gives the kernel a moment.
-    fn is_gone(pid: i32) -> bool {
-        let running = |pid: i32| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| {
-                    stat.rsplit_once(')')
-                        .and_then(|(_, rest)| rest.trim_start().chars().next())
-                })
-                .is_some_and(|state| state != 'Z' && state != 'X')
-        };
-        for _ in 0..50 {
-            if !running(pid) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        false
-    }
-
-    /// The child, not just the wait, ends at the deadline. A shell that runs a
-    /// long `sleep` is the shape of `tpi-selfupdate` running `curl`: killing
-    /// only the shell would leave the `sleep` holding the pipes.
-    #[test]
-    fn a_hung_child_and_its_children_are_killed_at_the_deadline() {
-        let marker = TempDir::with_prefix("hung").expect("tempdir");
-        let pidfile = marker.path().join("pid");
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(format!("sleep 30 & echo $! > {}; wait", pidfile.display()));
-
-        let started = Instant::now();
-        let out = output_within(command, Duration::from_secs(2)).expect("spawns");
-        assert!(out.is_none(), "it should have timed out");
-        assert!(started.elapsed() < Duration::from_secs(10));
-
-        assert!(
-            is_gone(pid_written_to(&pidfile)),
-            "the grandchild is still running"
-        );
-    }
-
-    /// The script exits at once and leaves its `curl` holding the pipes. The
-    /// output is not complete until they close, so the wait is bounded by the
-    /// deadline, not by the grandchild, and the group is still killed -- which
-    /// only works because the exited script has not been reaped yet.
-    #[test]
-    fn a_grandchild_holding_the_pipes_after_the_child_exits_is_bounded_and_killed() {
-        let marker = TempDir::with_prefix("holder").expect("tempdir");
-        let pidfile = marker.path().join("pid");
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(format!(
-            "sleep 30 & echo $! > {}; exit 0",
-            pidfile.display()
-        ));
-
-        let started = Instant::now();
-        let out = output_within(command, Duration::from_secs(2)).expect("spawns");
-        assert!(out.is_none(), "the pipes never closed, so it timed out");
-        assert!(started.elapsed() < Duration::from_secs(10));
-
-        assert!(
-            is_gone(pid_written_to(&pidfile)),
-            "the grandchild is still running"
-        );
-    }
-
-    #[test]
-    fn a_child_that_finishes_in_time_returns_its_output() {
-        let mut command = Command::new("sh");
-        command.arg("-c").arg("echo out; echo err >&2; exit 3");
-        let out = output_within(command, Duration::from_secs(10))
-            .expect("spawns")
-            .expect("finishes");
-        assert_eq!(out.status.code(), Some(3));
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
-        assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");
     }
 
     /// A source whose call never returned is skipped on the next fan-out, not

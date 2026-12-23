@@ -22,6 +22,7 @@ use crate::app::firmware_info::{get_firmware_slots, FirmwareSlots};
 use crate::app::firmware_sources;
 use crate::app::firmware_unstage;
 use crate::app::health_info::get_health;
+use crate::app::selfupdate;
 use crate::app::staging_lock::{StageLock, StageLockError};
 use crate::app::switch_info::get_switch_ports;
 use crate::app::thermal_info::get_thermal_state;
@@ -669,54 +670,53 @@ async fn install_firmware(query: Query) -> LegacyResponse {
     }
 
     let mut args: Vec<String> = vec!["--tag".into(), version.clone()];
-    match source.kind {
-        firmware_sources::SourceKind::Github => {
-            args.push("--repo".into());
-            args.push(source.location.clone());
-        }
-        firmware_sources::SourceKind::Http => {
-            args.push("--url".into());
-            args.push(source.location.clone());
-        }
-        firmware_sources::SourceKind::Local => {
-            return LegacyResponse::bad_request(
-                "a local image is installed through opt=set&type=firmware with local=1",
-            );
-        }
-    }
+    let Some(flag) = selfupdate::location_flag(&source.kind) else {
+        return LegacyResponse::bad_request(
+            "a local image is installed through opt=set&type=firmware with local=1",
+        );
+    };
+    args.push(flag.into());
+    args.push(source.location.clone());
     // Installing a version that is not newer is a deliberate act the caller
     // has already been warned about; the updater refuses it otherwise.
     if query.contains_key("allow_downgrade") {
         args.push("--allow-downgrade".into());
     }
 
-    let mut command = std::process::Command::new("/sbin/tpi-selfupdate");
+    let mut command = std::process::Command::new(selfupdate::SELFUPDATE);
     command.args(&args);
     lock.mark_held(&mut command);
-    let result = tokio::task::spawn_blocking(move || command.output()).await;
+    let result = selfupdate::run_task(command, None).await;
 
     match result {
-        Ok(Ok(output)) if output.status.success() => LegacyResponse::ok(json!({
-            "staged": version,
-            "source": source_id,
-        })),
-        Ok(Ok(output)) => {
-            // The updater logs to stderr; its last line is the reason it
-            // stopped, and is far more useful than an exit code.
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr
-                .lines()
-                .last()
-                .unwrap_or("no output")
-                .trim()
-                .to_string();
-            LegacyResponse::Error(StatusCode::BAD_REQUEST, detail.into())
+        Ok(Some(output)) => {
+            match selfupdate::classify(
+                &output,
+                selfupdate::ExitRule::StatusOnly,
+                selfupdate::StderrReason::Trailing {
+                    when_empty: "no output",
+                },
+            ) {
+                // The updater logs to stderr; its last line is the reason it
+                // stopped, and is far more useful than an exit code.
+                selfupdate::Classified::Succeeded => LegacyResponse::ok(json!({
+                    "staged": version,
+                    "source": source_id,
+                })),
+                selfupdate::Classified::Failed(detail) => {
+                    LegacyResponse::Error(StatusCode::BAD_REQUEST, detail.into())
+                }
+                selfupdate::Classified::Json(_) => {
+                    unreachable!("the install path does not read stdout")
+                }
+            }
         }
-        Ok(Err(e)) => LegacyResponse::Error(
+        Ok(None) => unreachable!("the install path has no deadline"),
+        Err(selfupdate::TaskError::Spawn(e)) => LegacyResponse::Error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("cannot run the updater: {e}").into(),
         ),
-        Err(e) => LegacyResponse::Error(
+        Err(selfupdate::TaskError::Join(e)) => LegacyResponse::Error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("install task failed: {e}").into(),
         ),

@@ -29,6 +29,7 @@ pub mod hostname;
 pub mod network_interfaces;
 pub mod ntp;
 pub mod sdcard_files;
+pub mod selfupdate;
 pub mod staging_lock;
 pub mod storage_status;
 pub mod switch_applier;

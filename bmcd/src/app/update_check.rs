@@ -31,15 +31,13 @@
 //! browser with the firmware page open would otherwise spend them. The board
 //! also has 116 MB of RAM and one slow core, so spawning two processes per
 //! page render is not free either.
+use crate::app::selfupdate::SELFUPDATE;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-
-/// The updater, which owns release resolution.
-const SELFUPDATE: &str = "/sbin/tpi-selfupdate";
 
 /// How long a successful answer stays good. Releases are cut by hand; an
 /// hour-old answer has never been wrong in a way that mattered.
@@ -91,24 +89,27 @@ fn cache() -> &'static Mutex<Option<Cached>> {
 /// own network calls with `curl --max-time`, so this cannot hang for longer
 /// than the updater itself would.
 fn resolve(channel: &str) -> Result<ChannelState, String> {
-    let output = Command::new(SELFUPDATE)
-        .args(["--check", "--json", "--channel", channel])
-        .output()
-        .map_err(|e| format!("cannot run {SELFUPDATE}: {e}"))?;
+    let mut command = Command::new(SELFUPDATE);
+    command.args(["--check", "--json", "--channel", channel]);
+    let output = crate::app::selfupdate::run(command, None)
+        .map_err(|e| format!("cannot run {SELFUPDATE}: {e}"))?
+        .expect("no deadline, so the child is waited on");
 
     // stdout carries the object and nothing else; every log line the script
     // writes goes to stderr. A non-zero exit with parseable stdout is still
     // an answer, so stdout is tried before the status is judged.
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.lines().find(|l| l.trim_start().starts_with('{'));
-
-    match line {
-        Some(line) => serde_json::from_str::<ChannelState>(line)
+    match crate::app::selfupdate::classify(
+        &output,
+        crate::app::selfupdate::ExitRule::StdoutFirst,
+        crate::app::selfupdate::StderrReason::Trailing {
+            when_empty: "no output",
+        },
+    ) {
+        crate::app::selfupdate::Classified::Json(line) => serde_json::from_str(&line)
             .map_err(|e| format!("{channel}: cannot parse the updater's output: {e}")),
-        None => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr.lines().last().unwrap_or("no output").trim();
-            Err(format!("{channel}: {detail}"))
+        crate::app::selfupdate::Classified::Failed(detail) => Err(format!("{channel}: {detail}")),
+        crate::app::selfupdate::Classified::Succeeded => {
+            unreachable!("stdout-first returns the object or a failure")
         }
     }
 }
