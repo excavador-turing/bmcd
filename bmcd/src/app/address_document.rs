@@ -211,69 +211,27 @@ impl AddressDocument {
         out
     }
 
-    /// The `/etc/network/interfaces` this document means.
+    /// The `/etc/network/interfaces` this document means, as the flat preset
+    /// with the bond executor off.
     ///
-    /// The DHCP stanza is the image's own, line for line, so a board put back
-    /// on DHCP has the file it shipped with plus the marker. The static one
-    /// keeps every line ifupdown-ng needs to bring the bridge up the same way
-    /// -- the ports, the NFS check, the wait -- and adds the address. The
-    /// resolvers go in as an `up` hook, because this image has no resolvconf
-    /// and its ifupdown-ng has no executor that would write them; the same
-    /// line is also kept as `dns-nameservers` so it can be read back without
-    /// parsing a shell command.
+    /// The file the board writes comes from [`crate::app::switch_interfaces::render_with`].
+    /// This is the same function, so the br0 stanza cannot drift from it.
+    /// The flat preset against itself emits no `post-up` lines. Stock-file
+    /// recognition compares significant lines only, and those lines are still
+    /// the image's DHCP stanza: the ports, the NFS check, the wait, and the
+    /// hostname. The resolvers of a static address go in as an `up` hook,
+    /// because this image has no resolvconf.
     pub fn render(&self) -> String {
-        let mut out = format!(
-            "{MARKER}\n\
-             # Edit through the API or the Network tab; this file is replaced whole on\n\
-             # every confirmed change. `mode` here is what the board boots with.\n\
-             \n\
-             auto lo\n\
-             iface lo inet loopback\n\
-             \n\
-             auto {INTERFACE}\n"
+        let text = crate::app::switch_interfaces::render_with(
+            self,
+            &crate::app::switch_document::Preset::flat().expand(),
+            false,
         );
-        match self {
-            AddressDocument::Dhcp => {
-                out.push_str(&format!(
-                    "iface {INTERFACE} inet dhcp\n\
-                     \x20 bridge-ports {BRIDGE_PORTS}\n\
-                     \x20 pre-up /etc/network/nfs_check\n\
-                     \x20 wait-delay 15\n\
-                     \x20 hostname $(hostname)\n"
-                ));
-            }
-            AddressDocument::Static(s) => {
-                out.push_str(&format!(
-                    "iface {INTERFACE} inet static\n\
-                     \x20 address {}\n\
-                     \x20 netmask {}\n",
-                    s.address,
-                    s.netmask()
-                ));
-                if let Some(gw) = s.gateway {
-                    out.push_str(&format!("  gateway {gw}\n"));
-                }
-                out.push_str(&format!(
-                    "  bridge-ports {BRIDGE_PORTS}\n\
-                     \x20 pre-up /etc/network/nfs_check\n\
-                     \x20 wait-delay 15\n"
-                ));
-                if !s.dns.is_empty() || s.search.is_some() {
-                    let names: Vec<String> = s.dns.iter().map(ToString::to_string).collect();
-                    if !names.is_empty() {
-                        out.push_str(&format!("  dns-nameservers {}\n", names.join(" ")));
-                    }
-                    if let Some(search) = &s.search {
-                        out.push_str(&format!("  dns-search {search}\n"));
-                    }
-                    out.push_str(&format!(
-                        "  up printf '{}' > /etc/resolv.conf\n",
-                        hook_argument(&resolv_conf(&s.dns, s.search.as_deref()))
-                    ));
-                }
-            }
-        }
-        out
+        debug_assert!(
+            !matches!(self, AddressDocument::Dhcp) || text.contains(BRIDGE_PORTS),
+            "flat DHCP must still list the image's bridge ports"
+        );
+        text
     }
 }
 
@@ -467,11 +425,25 @@ mod tests {
     }
 
     #[test]
+    fn render_is_the_flat_file_and_emits_no_post_up() {
+        use crate::app::switch_document::Preset;
+        use crate::app::switch_interfaces::render_with;
+        for doc in [AddressDocument::Dhcp, AddressDocument::Static(lan())] {
+            let text = doc.render();
+            assert_eq!(text, render_with(&doc, &Preset::flat().expand(), false));
+            assert!(
+                !text.lines().any(|line| line.trim().starts_with("post-up")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn the_dhcp_stanza_is_the_images_own_plus_the_marker() {
         let text = AddressDocument::Dhcp.render();
         assert!(text.starts_with(MARKER));
         assert!(text.contains("iface br0 inet dhcp\n"));
-        assert!(text.contains("  bridge-ports node1 node2 node3 node4 ge0 ge1\n"));
+        assert!(text.contains(&format!("  bridge-ports {BRIDGE_PORTS}\n")));
         assert!(text.contains("  pre-up /etc/network/nfs_check\n"));
         assert!(text.contains("  hostname $(hostname)\n"));
     }

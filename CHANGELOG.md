@@ -30,6 +30,14 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Changed
+- **The address document renders the bridge through the same function as the
+  file the board writes.** `AddressDocument::render` calls `render_with` with
+  the flat preset and the bond executor off, so the br0 stanza is not written
+  twice. That call emits no `post-up` lines. A stock DHCP file still matches
+  on significant lines. The bytes written at confirm are unchanged.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
