@@ -30,6 +30,13 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Fixed
+- **`type=reload` logs it when the restart cannot be started.** The handler
+  answers success. It spawns `S94bmcd` and does not wait for it, so the
+  script's exit is not logged. A failure to spawn the restart, or a panic
+  in the task that spawns it, is an error in the log.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
