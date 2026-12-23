@@ -490,7 +490,7 @@ pub(crate) fn tag_from_ota_name(file_name: &str) -> Option<&str> {
 /// overlay (where the gate and `firmware_info` read it) before it arms
 /// `nextboot`, and adds the mark that says the gateway note came first.
 async fn write_staged_note(path: &Path, file_name: &str) -> std::io::Result<()> {
-    let running = crate::api::legacy::firmware_version().await;
+    let running = crate::app::bmc_info::firmware_version().await;
     tokio::fs::write(path, staged_note(file_name, running.as_deref())).await
 }
 

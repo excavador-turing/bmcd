@@ -894,9 +894,9 @@ where
 async fn fan_out() -> Catalog {
     let invalidations = INVALIDATIONS.load(AtomicOrdering::Acquire);
     let sources = crate::app::firmware_sources::load().await;
-    // The api layer already reads /etc/os-release for this; a second reader
+    // bmc_info already reads /etc/os-release for this; a second reader
     // here could drift from the one the About page uses.
-    let running_hint = crate::api::legacy::firmware_version()
+    let running_hint = crate::app::bmc_info::firmware_version()
         .await
         .unwrap_or_else(|| "unknown".to_string());
 

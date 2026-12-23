@@ -244,7 +244,7 @@ async fn collect(bmc: &BmcApplication, certificate: Certificate) -> Snapshot {
         nodes,
         usb,
         health: get_health().await,
-        firmware: get_firmware_slots(super::legacy::firmware_version().await).await,
+        firmware: get_firmware_slots(crate::app::bmc_info::firmware_version().await).await,
         certificate,
     }
 }

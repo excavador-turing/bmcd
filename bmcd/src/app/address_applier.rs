@@ -46,7 +46,6 @@ use std::sync::Arc;
 const UDHCPC: &str = "/sbin/udhcpc";
 const UDHCPC_PID: &str = "/var/run/udhcpc.br0.pid";
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
-const HOSTNAME_FILE: &str = "/etc/hostname";
 /// Where the kernel lists network interfaces.
 pub const NET_CLASS: &str = "/sys/class/net";
 const IP: &str = "ip";
@@ -135,7 +134,7 @@ impl Applier {
             exec: Arc::new(SystemExec),
             udhcpc_pid: UDHCPC_PID.into(),
             resolv_conf: RESOLV_CONF.into(),
-            hostname: HOSTNAME_FILE.into(),
+            hostname: crate::app::hostname::HOSTNAME_FILE.into(),
             net_class: NET_CLASS.into(),
         }
     }

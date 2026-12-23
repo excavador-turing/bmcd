@@ -30,6 +30,16 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Changed
+- **The firmware version, the kernel release, the EEPROM identity and the live
+  hostname are read in `app`.** About, system information, the catalog, the
+  upgrade worker, metrics and a settings export ask `app/bmc_info` and
+  `app/hostname`. The persisted hostname file is `hostname::HOSTNAME_FILE`.
+  About still drops only a trailing NUL or newline. The hostname endpoint
+  and a settings export still trim whitespace and leave a trailing NUL.
+  The strings on `/api/bmc` stay the same.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and

@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use board_info::BoardInfoAttribute;
+use std::collections::HashMap;
+use std::io;
+use std::io::BufRead;
 use std::path::Path;
 
 use crate::app::address_applier::SystemExec;
@@ -182,6 +186,108 @@ pub fn get_storage_info() -> Vec<StorageInfo> {
         }
     }
     info
+}
+
+/// What the running image says about itself, and what the EEPROM says about
+/// the board. The API layer asks here; `app` does not ask the API.
+pub(crate) async fn read_os_release() -> std::io::Result<HashMap<String, String>> {
+    let buffer = tokio::fs::read("/etc/os-release").await?;
+    let mut results = HashMap::new();
+    for line in buffer.as_slice().lines() {
+        let line = line?;
+        if let Some((key, value)) = line.split_once('=') {
+            results.insert(key.to_string(), value.to_string());
+        }
+    }
+    Ok(results)
+}
+
+/// The firmware version of the running image, out of /etc/os-release. Same
+/// key `get_about` sends as `version`, with the quotes os-release puts around
+/// a value stripped -- `get_about` passes them through, and something may be
+/// matching on that, so it is left as it is.
+pub(crate) async fn firmware_version() -> Option<String> {
+    let os_release = read_os_release().await.ok()?;
+    os_release
+        .get("VERSION")
+        .map(|version| version.trim_matches('"').to_string())
+}
+
+/// The Buildroot release the image was built from, out of a parsed
+/// /etc/os-release.
+///
+/// `PRETTY_NAME` carries the Turing Pi firmware release, not the Buildroot
+/// one, so a board built on Buildroot 2025.02.17 reported "Turing Pi v2.2.0"
+/// as its buildroot release. post_build.sh writes the actual release to
+/// `BUILDROOT_VERSION`; images built before that key existed still only have
+/// `PRETTY_NAME` to offer.
+pub(crate) fn buildroot_release(os_release: &HashMap<String, String>) -> Option<String> {
+    os_release
+        .get("BUILDROOT_VERSION")
+        .or_else(|| os_release.get("PRETTY_NAME"))
+        .map(|release| release.trim_matches('"').to_string())
+}
+
+/// The kernel release, as `uname -r` reports it -- `6.12.109`.
+///
+/// `/proc/sys/kernel/osrelease` holds exactly the release, so there is
+/// nothing to parse. The
+/// alternative, `/proc/version`, wraps the same string in a banner carrying
+/// the build host and a build timestamp; an About page needs neither, and
+/// `/info` has already been one unauthenticated surface too many.
+pub(crate) async fn read_kernel_release() -> io::Result<String> {
+    let release = tokio::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .await?
+        .trim_end_matches(['\0', '\n'])
+        .to_string();
+
+    Ok(release)
+}
+
+/// Model, hardware revision and factory serial, all three out of the board's
+/// 24c02 EEPROM at i2c 0x50. `board_info` already reads and lays out that
+/// EEPROM for the first two; the serial is the next field along in the same
+/// 50-byte header, so this is one more `value_of` and not a second reader.
+pub(crate) async fn read_board_info() -> io::Result<(String, String, Option<String>)> {
+    let info = ::board_info::BoardInfo::load()?;
+    // The model and the revision are strings in the answer, empty when the
+    // EEPROM has nothing readable in them, as for a board that cannot be read
+    // at all. The serial can be told apart, so it is `None`.
+    let board_model =
+        trim_eeprom_field(info.value_of(&BoardInfoAttribute::ProductName)).unwrap_or_default();
+    let board_revision = clean_board_revision(info.value_of(&BoardInfoAttribute::HwVersion));
+    let board_serial = trim_eeprom_field(info.value_of(&BoardInfoAttribute::FactorySerial));
+    Ok((board_model, board_revision, board_serial))
+}
+
+/// Strips the padding off a fixed-width EEPROM text field. The factory writes
+/// 16 bytes whatever the serial is, padded with NUL, and an erased EEPROM
+/// reads back as 0xff, which `from_utf8_lossy` turns into replacement
+/// characters. A field with nothing left after that is `None`: a board whose
+/// EEPROM was never programmed should say it has no serial, not report a
+/// string of padding as one.
+///
+/// The field is text up to its first NUL, as a C string is. What is left must
+/// be printable: bytes that decode to replacement or control characters in the
+/// middle of the text mean the field is not text at all (a half-programmed or
+/// corrupted EEPROM), and showing them is showing noise.
+pub(crate) fn trim_eeprom_field(value: String) -> Option<String> {
+    let text = value.split('\0').next().unwrap_or_default();
+    let trimmed = text.trim_matches(|c: char| c == '\u{fffd}' || c.is_whitespace());
+    let readable =
+        !trimmed.is_empty() && !trimmed.chars().any(|c| c == '\u{fffd}' || c.is_control());
+    readable.then(|| trimmed.to_string())
+}
+
+/// What `board_info` makes of a hardware version that was never written: the
+/// version is 16 bits, `v<5 bits>.<5 bits>.<6 bits>`, so an erased EEPROM
+/// (all 0xff) reads as the largest version there is and a zeroed one as
+/// `v0.0.0`. Neither is a revision a board has.
+pub(crate) fn clean_board_revision(revision: String) -> String {
+    match revision.as_str() {
+        "v31.31.63" | "v0.0.0" => String::new(),
+        _ => revision,
+    }
 }
 
 #[cfg(test)]

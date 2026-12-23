@@ -41,7 +41,6 @@ use actix_web::http::{header, StatusCode};
 use actix_web::{post, web, HttpMessage, HttpRequest, HttpResponse, Responder};
 use anyhow::Context;
 use async_compression::Level;
-use board_info::{self, BoardInfoAttribute};
 use humansize::{format_size, DECIMAL};
 use serde_json::json;
 use std::collections::HashMap;
@@ -52,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
 
@@ -486,8 +485,10 @@ async fn set_config(bmc: &BmcApplication, query: Query) -> LegacyResponse {
 /// page that shows only one of them cannot explain why the board answers to a
 /// name the settings do not show.
 async fn get_hostname() -> impl Into<LegacyResponse> {
-    let live = crate::app::hostname::current().await;
-    let persisted = tokio::fs::read_to_string("/etc/hostname")
+    let live = crate::app::hostname::current()
+        .await
+        .map(|raw| crate::app::hostname::trimmed(&raw));
+    let persisted = tokio::fs::read_to_string(crate::app::hostname::HOSTNAME_FILE)
         .await
         .ok()
         .map(|s| s.trim().to_string());
@@ -766,7 +767,7 @@ fn stage_lock_refusal(error: StageLockError) -> LegacyResponse {
 /// "replace", and it leaves the board booting what it runs, never an image
 /// that was half written.
 async fn unstage_for_force(lock: &StageLock, force: bool) -> Result<(), LegacyResponse> {
-    let slots = get_firmware_slots(firmware_version().await).await;
+    let slots = get_firmware_slots(crate::app::bmc_info::firmware_version().await).await;
     if slots.update_staged != Some(true) {
         return Ok(());
     }
@@ -801,7 +802,7 @@ async fn unstage_firmware() -> LegacyResponse {
         return LegacyResponse::Error(refusal.status, refusal.message.into());
     }
     drop(lock);
-    json!(get_firmware_slots(firmware_version().await).await).into()
+    json!(get_firmware_slots(crate::app::bmc_info::firmware_version().await).await).into()
 }
 
 /// Whether a newer firmware release exists on either channel.
@@ -822,8 +823,8 @@ async fn get_about() -> impl Into<LegacyResponse> {
     let mut buildroot = "unknown".to_string();
     let mut version = "unknown".to_string();
 
-    if let Ok(os_release) = read_os_release().await {
-        if let Some(release) = buildroot_release(&os_release) {
+    if let Ok(os_release) = crate::app::bmc_info::read_os_release().await {
+        if let Some(release) = crate::app::bmc_info::buildroot_release(&os_release) {
             buildroot = release;
         }
         if let Some(ver) = os_release.get("VERSION") {
@@ -831,13 +832,18 @@ async fn get_about() -> impl Into<LegacyResponse> {
         }
     }
 
-    let hostname = read_hostname().await.unwrap_or_default();
+    let hostname = crate::app::hostname::current()
+        .await
+        .map(|raw| crate::app::hostname::normalize(&raw))
+        .unwrap_or_default();
     // A board that cannot read this still has an About page worth rendering,
     // so an unreadable kernel is "unknown" rather than a failed request.
-    let kernel = read_kernel_release()
+    let kernel = crate::app::bmc_info::read_kernel_release()
         .await
         .unwrap_or_else(|_| "unknown".to_string());
-    let (board_model, board_revision, board_serial) = read_board_info().await.unwrap_or_default();
+    let (board_model, board_revision, board_serial) = crate::app::bmc_info::read_board_info()
+        .await
+        .unwrap_or_default();
 
     json!(crate::api::responses::About {
         board_model,
@@ -873,7 +879,7 @@ async fn get_info() -> impl Into<LegacyResponse> {
 /// running firmware upload -- and a client polling an upgrade it started must
 /// keep getting that answer.
 async fn get_firmware_slot_info() -> impl Into<LegacyResponse> {
-    json!(get_firmware_slots(firmware_version().await).await)
+    json!(get_firmware_slots(crate::app::bmc_info::firmware_version().await).await)
 }
 
 /// The condition of the BMC itself: uptime, load, memory, what is left of
@@ -973,116 +979,6 @@ async fn set_node_to_msd(bmc: &BmcApplication, query: Query) -> LegacyResult<()>
     Ok(())
 }
 
-async fn read_os_release() -> std::io::Result<HashMap<String, String>> {
-    let buffer = tokio::fs::read("/etc/os-release").await?;
-    let mut lines = buffer.lines();
-    let mut results = HashMap::new();
-
-    while let Some(line) = lines.next_line().await? {
-        if let Some((key, value)) = line.split_once('=') {
-            results.insert(key.to_string(), value.to_string());
-        }
-    }
-    Ok(results)
-}
-
-/// The firmware version of the running image, out of /etc/os-release. Same
-/// key `get_about` sends as `version`, with the quotes os-release puts around
-/// a value stripped -- `get_about` passes them through, and something may be
-/// matching on that, so it is left as it is.
-pub(crate) async fn firmware_version() -> Option<String> {
-    let os_release = read_os_release().await.ok()?;
-    os_release
-        .get("VERSION")
-        .map(|version| version.trim_matches('"').to_string())
-}
-
-/// The Buildroot release the image was built from, out of a parsed
-/// /etc/os-release.
-///
-/// `PRETTY_NAME` carries the Turing Pi firmware release, not the Buildroot
-/// one, so a board built on Buildroot 2025.02.17 reported "Turing Pi v2.2.0"
-/// as its buildroot release. post_build.sh writes the actual release to
-/// `BUILDROOT_VERSION`; images built before that key existed still only have
-/// `PRETTY_NAME` to offer.
-fn buildroot_release(os_release: &HashMap<String, String>) -> Option<String> {
-    os_release
-        .get("BUILDROOT_VERSION")
-        .or_else(|| os_release.get("PRETTY_NAME"))
-        .map(|release| release.trim_matches('"').to_string())
-}
-
-/// The kernel release, as `uname -r` reports it -- `6.12.109`.
-///
-/// `/proc/sys/kernel/osrelease` is the sibling of the hostname file read
-/// below and holds exactly the release, so there is nothing to parse. The
-/// alternative, `/proc/version`, wraps the same string in a banner carrying
-/// the build host and a build timestamp; an About page needs neither, and
-/// `/info` has already been one unauthenticated surface too many.
-async fn read_kernel_release() -> io::Result<String> {
-    let release = tokio::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .await?
-        .trim_end_matches(['\0', '\n'])
-        .to_string();
-
-    Ok(release)
-}
-
-async fn read_hostname() -> io::Result<String> {
-    let hostname = tokio::fs::read_to_string("/proc/sys/kernel/hostname")
-        .await?
-        .trim_end_matches(['\0', '\n'])
-        .to_string();
-
-    Ok(hostname)
-}
-
-/// Model, hardware revision and factory serial, all three out of the board's
-/// 24c02 EEPROM at i2c 0x50. `board_info` already reads and lays out that
-/// EEPROM for the first two; the serial is the next field along in the same
-/// 50-byte header, so this is one more `value_of` and not a second reader.
-pub(crate) async fn read_board_info() -> io::Result<(String, String, Option<String>)> {
-    let info = ::board_info::BoardInfo::load()?;
-    // The model and the revision are strings in the answer, empty when the
-    // EEPROM has nothing readable in them, as for a board that cannot be read
-    // at all. The serial can be told apart, so it is `None`.
-    let board_model =
-        trim_eeprom_field(info.value_of(&BoardInfoAttribute::ProductName)).unwrap_or_default();
-    let board_revision = clean_board_revision(info.value_of(&BoardInfoAttribute::HwVersion));
-    let board_serial = trim_eeprom_field(info.value_of(&BoardInfoAttribute::FactorySerial));
-    Ok((board_model, board_revision, board_serial))
-}
-
-/// Strips the padding off a fixed-width EEPROM text field. The factory writes
-/// 16 bytes whatever the serial is, padded with NUL, and an erased EEPROM
-/// reads back as 0xff, which `from_utf8_lossy` turns into replacement
-/// characters. A field with nothing left after that is `None`: a board whose
-/// EEPROM was never programmed should say it has no serial, not report a
-/// string of padding as one.
-///
-/// The field is text up to its first NUL, as a C string is. What is left must
-/// be printable: bytes that decode to replacement or control characters in the
-/// middle of the text mean the field is not text at all (a half-programmed or
-/// corrupted EEPROM), and showing them is showing noise.
-fn trim_eeprom_field(value: String) -> Option<String> {
-    let text = value.split('\0').next().unwrap_or_default();
-    let trimmed = text.trim_matches(|c: char| c == '\u{fffd}' || c.is_whitespace());
-    let readable =
-        !trimmed.is_empty() && !trimmed.chars().any(|c| c == '\u{fffd}' || c.is_control());
-    readable.then(|| trimmed.to_string())
-}
-
-/// What `board_info` makes of a hardware version that was never written: the
-/// version is 16 bits, `v<5 bits>.<5 bits>.<6 bits>`, so an erased EEPROM
-/// (all 0xff) reads as the largest version there is and a zeroed one as
-/// `v0.0.0`. Neither is a revision a board has.
-fn clean_board_revision(revision: String) -> String {
-    match revision.as_str() {
-        "v31.31.63" | "v0.0.0" => String::new(),
-        _ => revision,
-    }
-}
-
 /// function is here for backwards compliance. Data is mostly a duplication of [`get_about`]
 async fn get_system_information() -> impl Into<LegacyResponse> {
     let build_time = build_time::build_time_utc!("%Y-%m-%d %H:%M:%S-00:00");
@@ -1098,9 +994,9 @@ async fn get_system_information() -> impl Into<LegacyResponse> {
         }
     );
 
-    if let Ok(os_release) = read_os_release().await {
+    if let Ok(os_release) = crate::app::bmc_info::read_os_release().await {
         let obj = info.as_object_mut().unwrap();
-        if let Some(release) = buildroot_release(&os_release) {
+        if let Some(release) = crate::app::bmc_info::buildroot_release(&os_release) {
             obj.insert(
                 "buildroot".to_string(),
                 serde_json::value::to_value(release).unwrap(),
@@ -2061,7 +1957,7 @@ mod test {
             ),
         ]);
         assert_eq!(
-            buildroot_release(&os_release),
+            crate::app::bmc_info::buildroot_release(&os_release),
             Some("2025.02.17".to_string())
         );
     }
@@ -2073,25 +1969,34 @@ mod test {
             "\"Turing Pi v2.2.0\"".to_string(),
         )]);
         assert_eq!(
-            buildroot_release(&os_release),
+            crate::app::bmc_info::buildroot_release(&os_release),
             Some("Turing Pi v2.2.0".to_string())
         );
-        assert_eq!(buildroot_release(&HashMap::new()), None);
+        assert_eq!(
+            crate::app::bmc_info::buildroot_release(&HashMap::new()),
+            None
+        );
     }
 
     #[test]
     fn eeprom_fields_lose_their_padding() {
         assert_eq!(
-            trim_eeprom_field("XZCT250200139\0\0\0".to_string()),
+            crate::app::bmc_info::trim_eeprom_field("XZCT250200139\0\0\0".to_string()),
             Some("XZCT250200139".to_string())
         );
         assert_eq!(
-            trim_eeprom_field("TuringPi2\0\0\0\0\0\0\0".to_string()),
+            crate::app::bmc_info::trim_eeprom_field("TuringPi2\0\0\0\0\0\0\0".to_string()),
             Some("TuringPi2".to_string())
         );
         // never programmed: all NUL, or an erased EEPROM read as 0xff
-        assert_eq!(trim_eeprom_field("\0".repeat(16)), None);
-        assert_eq!(trim_eeprom_field("\u{fffd}".repeat(16)), None);
+        assert_eq!(
+            crate::app::bmc_info::trim_eeprom_field("\0".repeat(16)),
+            None
+        );
+        assert_eq!(
+            crate::app::bmc_info::trim_eeprom_field("\u{fffd}".repeat(16)),
+            None
+        );
     }
 
     #[test]
@@ -2099,32 +2004,47 @@ mod test {
         // 16 bytes of 0xff, as `from_utf8_lossy` hands them over: what
         // `tpi about` showed as `board ����`.
         let erased = String::from_utf8_lossy(&[0xffu8; 16]).to_string();
-        assert_eq!(trim_eeprom_field(erased), None);
+        assert_eq!(crate::app::bmc_info::trim_eeprom_field(erased), None);
         // 0xffff in the version field
-        assert_eq!(clean_board_revision("v31.31.63".to_string()), "");
-        assert_eq!(clean_board_revision("v0.0.0".to_string()), "");
-        assert_eq!(clean_board_revision("v2.5.2".to_string()), "v2.5.2");
+        assert_eq!(
+            crate::app::bmc_info::clean_board_revision("v31.31.63".to_string()),
+            ""
+        );
+        assert_eq!(
+            crate::app::bmc_info::clean_board_revision("v0.0.0".to_string()),
+            ""
+        );
+        assert_eq!(
+            crate::app::bmc_info::clean_board_revision("v2.5.2".to_string()),
+            "v2.5.2"
+        );
     }
 
     #[test]
     fn a_model_is_text_up_to_its_first_nul() {
         assert_eq!(
-            trim_eeprom_field("Turing Pi 2\0\0\0\0\0".to_string()),
+            crate::app::bmc_info::trim_eeprom_field("Turing Pi 2\0\0\0\0\0".to_string()),
             Some("Turing Pi 2".to_string())
         );
         // padding that is not NUL is trimmed too
         assert_eq!(
-            trim_eeprom_field("  TuringPi2 \u{fffd}\u{fffd}".to_string()),
+            crate::app::bmc_info::trim_eeprom_field("  TuringPi2 \u{fffd}\u{fffd}".to_string()),
             Some("TuringPi2".to_string())
         );
         // bytes left behind after the text are not part of it
         assert_eq!(
-            trim_eeprom_field("TuringPi2\0\u{fffd}\u{fffd}".to_string()),
+            crate::app::bmc_info::trim_eeprom_field("TuringPi2\0\u{fffd}\u{fffd}".to_string()),
             Some("TuringPi2".to_string())
         );
         // noise inside the text: not a name
-        assert_eq!(trim_eeprom_field("Tur\u{fffd}ng".to_string()), None);
-        assert_eq!(trim_eeprom_field("Tur\x07ng".to_string()), None);
+        assert_eq!(
+            crate::app::bmc_info::trim_eeprom_field("Tur\u{fffd}ng".to_string()),
+            None
+        );
+        assert_eq!(
+            crate::app::bmc_info::trim_eeprom_field("Tur\x07ng".to_string()),
+            None
+        );
     }
 
     use crate::app::firmware_info::{FirmwareSlots, Promotion, Slot, StagedImage};
