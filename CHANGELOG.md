@@ -30,6 +30,16 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
+
+### Fixed
+- **An upload longer than its declared length is refused.** The byte count
+  used to wrap when it was subtracted from the declared length, so a body
+  that overshot could be reported as a huge shortfall. The extra bytes are
+  not written, and a genuine shortfall uses a saturating subtraction. A
+  cancel that is already pending wins over the end of the copy, so those
+  bytes are not parked, installed, or booted. A copy that ends short of the
+  declared length is deleted the same way.
+
 ## [2.52.1] — 2026-12-18
 
 Thank you, Ed Marshall ([@logic](https://github.com/logic)), for finding and
