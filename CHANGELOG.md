@@ -82,8 +82,11 @@ CM5 modules and the change that came out of them
   the limit. The count is now forgotten a day after the last miss, and at most
   1024 are kept. New is a second counter for all addresses together, four times
   the limit (20 by default): once it is full, addresses that have not logged in
-  during the last day wait one minute before they can try a password. An
-  address that has, and any open session, is not affected by it.
+  during the last day wait one minute before they can try a password. If wrong
+  passwords keep arriving, that wait starts again, so it can last longer than a
+  minute. An address that has logged in, and any open session, is not affected
+  by it. Sessions and that list are kept in memory, so a daemon restart, this
+  update included, clears both.
 - **The time of a refusal no longer tells which accounts exist.** An unknown
   name and a locked account cost the same hash as a wrong password.
 - **`force`, `allow_downgrade`, `refresh`, `fel`, `alternative_port` and
@@ -114,11 +117,14 @@ CM5 modules and the change that came out of them
   `{"response":[{"result":"…"}]}`. The document said `problem+json`, so a
   generated client looked for `detail` and missed the reason. The bytes on
   the wire are unchanged.
-- **A settings backup no longer keeps SSH private keys or shell history.**
+- **A settings backup leaves out the usual SSH private keys and shell
+  history.**
   `*/.ssh/id_*` and `.ash_history`, `.bash_history` and `.zsh_history` are
   skipped, in any case, and so are the `.bak` and `~` copies of those history
   files. A `.ssh` symlink, relative or absolute, is not followed; `id_*` in the
-  directory it points at is still left out. A fifo in the overlay, such as
+  directory it points at is still left out. This does not find every key: one
+  with another name, or one reached through a chain of links, can still be in
+  the archive, so keep a backup as private as the board itself. A fifo in the overlay, such as
   `/run/initctl`, no longer cuts the archive short after its first bytes. The shadow files, TLS keys and host keys were already
   left out. `authorized_keys`, `config` and `known_hosts` still go.
 - **An upload longer than its declared length is refused.** The byte count
