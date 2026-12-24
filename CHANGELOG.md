@@ -17,6 +17,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   to each open `/sys` themselves. They now use `app/sysfs` and, for zones and
   trip points, `app/thermal_info`. The numbers on `/metrics`, `/thermal` and
   the fan control stay the same.
+- **The address document renders the bridge through the same function as the
+  file the board writes.** `AddressDocument::render` calls `render_with` with
+  the flat preset and the bond executor off, so the br0 stanza is not written
+  twice. That call emits no `post-up` lines. A stock DHCP file still matches
+  on significant lines. The bytes written at confirm are unchanged.
 
 ## [2.53.0] — 2026-12-24
 

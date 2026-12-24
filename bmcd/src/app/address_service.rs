@@ -800,21 +800,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), hand);
 
         let dhcp = dir.path().join("interfaces-dhcp");
-        std::fs::write(&dhcp, AddressDocument::Dhcp.render()).unwrap();
+        let written = AddressDocument::Dhcp.render();
+        std::fs::write(&dhcp, &written).unwrap();
+        let wanted = render(&AddressDocument::Dhcp, &Preset::flat().expand());
         let done = AddressService::load(&dhcp).repair(&resolv).await;
-        // Address-only render is rewritten to the dual-write twin; resolvers stay empty.
-        assert_eq!(
-            done,
-            Repair {
-                file_rewritten: true,
-                resolvers_written: false
-            }
-        );
+        // `render` is the flat file with the bond executor off. A start
+        // rewrites it only when this image would add the bond stanza.
+        assert!(!done.resolvers_written);
+        assert_eq!(done.file_rewritten, written != wanted);
         assert_eq!(std::fs::read_to_string(&resolv).unwrap(), "");
-        assert_eq!(
-            std::fs::read_to_string(&dhcp).unwrap(),
-            render(&AddressDocument::Dhcp, &Preset::flat().expand())
-        );
+        assert_eq!(std::fs::read_to_string(&dhcp).unwrap(), wanted);
     }
 
     #[test]
