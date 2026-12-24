@@ -295,15 +295,22 @@ wait at least that long for it. An address that logged in within 24 hours, a
 session, and a password change made from a session are not slowed. A client that
 hangs up while it waits gives its place back within half a second.
 
-Loopback never sees it: that exemption is taken before the ban is consulted.
+Loopback has no exemption: a password from the board itself is counted, banned
+and slowed down like any other. The local token below is not a password, and a
+ban does not stop it.
 
-### One thing answers without authentication
+### Nothing under `/api/bmc` answers without a credential
 
-The loopback exemption, and nothing else. Requests whose peer address is
-loopback skip the authentication middleware entirely — that is how anything on
-the board talks to the daemon.
+That includes requests from the board itself. A loopback address used to be
+enough. Now a program on the board sends the local token, as
+`Authorization: Bearer <token>`. The daemon writes a new one to
+`/run/bmcd/local-token` at every start, readable by its own user only
+(`local_token.rs`), and accepts it from a loopback peer only. It does not
+expire, and a password change does not drop it. The on-board `tpi` uses it.
+With neither the token nor another credential, loopback gets the same 401 as
+everybody else.
 
-There used to be a second, and this section used to say so. When `redirect_http`
+There used to be another way in. When `redirect_http`
 is true the daemon runs a plain-HTTP server on port 80 whose only job is to
 redirect to HTTPS, and `/info` was registered on it **without** the
 authentication wrapper the HTTPS server gets — so `http://<board>/info` returned
