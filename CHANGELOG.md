@@ -63,6 +63,10 @@ CM5 modules and the change that came out of them
   token used to be interpolated into `error_description` and the body. Both
   now say `token is not registered`. A header this daemon cannot parse says
   `malformed Authorization header`.
+- **`type=reload` logs it when the restart cannot be started.** The handler
+  answers success. It spawns `S94bmcd` and does not wait for it, so the
+  script's exit is not logged. A failure to spawn the restart, or a panic
+  in the task that spawns it, is an error in the log.
 
 ## [2.52.1] — 2026-12-18
 

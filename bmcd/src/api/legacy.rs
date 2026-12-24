@@ -49,7 +49,7 @@ use std::ffi::c_ulong;
 use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -439,14 +439,47 @@ async fn dispatch_inner(
 
 #[allow(clippy::unused_unit)]
 fn reload_self() -> impl Into<LegacyResponse> {
-    tokio::task::spawn_blocking(move || {
-        Command::new("sh")
-            .arg("-c")
-            .arg("/etc/init.d/S94bmcd restart")
-            .status()
+    // Detached on purpose. A restart that starts stops this process, so this
+    // process cannot wait for the script and still answer. The child is
+    // spawned and dropped without waiting: the script's exit is not read and
+    // not logged. A failure to spawn the restart, or a panic in the task that
+    // spawns it, is the outcome that can be reported, and only to the log.
+    // The HTTP answer is already success, because a started restart never
+    // gets to send a failure.
+    tokio::spawn(async {
+        let started = tokio::task::spawn_blocking(|| spawn_restart(daemon_restart_command())).await;
+        if let Some(error) = daemon_restart_start_error(started) {
+            tracing::error!("{error}");
+        }
     });
 
     ()
+}
+
+/// `sh -c /etc/init.d/S94bmcd restart`, unrun, so a test can read it.
+fn daemon_restart_command() -> Command {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg("/etc/init.d/S94bmcd restart");
+    command
+}
+
+/// Starts `command` and returns the child. Does not wait for it to exit.
+fn spawn_restart(mut command: Command) -> io::Result<Child> {
+    command.spawn()
+}
+
+/// The log line when the restart never started.
+///
+/// `Ok(Ok(_))` is a child that is already running. Dropping it does not wait,
+/// and its exit is not this process's to report.
+fn daemon_restart_start_error(
+    started: Result<io::Result<Child>, tokio::task::JoinError>,
+) -> Option<String> {
+    match started {
+        Err(error) => Some(format!("could not start the daemon restart: {error}")),
+        Ok(Err(error)) => Some(format!("could not start the daemon restart: {error}")),
+        Ok(Ok(_child)) => None,
+    }
 }
 
 /// Everything a person has configured, as one document.
@@ -2727,5 +2760,74 @@ mod test {
         .await;
         assert_eq!(allowed, Ok(false));
         assert!(unstaged.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_restart_command_is_the_init_script() {
+        let command = daemon_restart_command();
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_owned()).collect();
+        assert_eq!(command.get_program(), "sh");
+        assert_eq!(args, ["-c", "/etc/init.d/S94bmcd restart"]);
+    }
+
+    /// `spawn` returns while the child is still running. `status` would not.
+    #[test]
+    fn a_spawned_restart_is_not_waited_for() {
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let started = std::time::Instant::now();
+        let mut child = Reap(spawn_restart(command).expect("sleep can be spawned"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "spawn waited for the process"
+        );
+        assert!(
+            child.0.try_wait().expect("try_wait").is_none(),
+            "the child had already exited"
+        );
+    }
+
+    #[test]
+    fn a_restart_that_cannot_be_spawned_is_logged() {
+        let error = spawn_restart(Command::new("/no/such/bmcd-restart"))
+            .expect_err("a missing program does not start");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let message = daemon_restart_start_error(Ok(Err(error))).expect("logged");
+        assert!(
+            message.starts_with("could not start the daemon restart: "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_restart_that_exits_is_not_logged() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 7"]);
+        let mut child = spawn_restart(command).expect("sh starts");
+        let status = child.wait().expect("reap");
+        assert!(!status.success());
+        assert!(daemon_restart_start_error(Ok(Ok(child))).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_panic_while_starting_the_restart_is_logged() {
+        let started = tokio::task::spawn_blocking(|| -> io::Result<Child> {
+            panic!("blocking task");
+        })
+        .await;
+        let message = daemon_restart_start_error(started).expect("logged");
+        assert!(
+            message.starts_with("could not start the daemon restart: "),
+            "{message}"
+        );
+        assert!(message.contains("panicked"), "{message}");
     }
 }
