@@ -203,7 +203,12 @@ fn name_to_string(name: &openssl::x509::X509NameRef) -> String {
 fn trial_load(pem: &[u8]) -> Result<(), String> {
     use openssl::ssl::{SslAcceptor, SslMethod};
 
-    let path = std::env::temp_dir().join(format!("bmcd-ca-trial-{}.pem", std::process::id()));
+    // One file per call: with a name per process, two uploads at once could
+    // each be judged by the other's bytes.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("bmcd-ca-trial-{}-{call}.pem", std::process::id()));
     std::fs::write(&path, pem).map_err(|e| e.to_string())?;
 
     let result = SslAcceptor::mozilla_modern_v5(SslMethod::tls())
