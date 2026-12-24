@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.54.0] — 2026-12-24
+
 ### Changed
 
 - **Temperature and cooling reads go through one sysfs reader and one thermal
@@ -93,6 +95,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is missing, and hidden files on Windows. The image always has that folder, so
   no board is known to be affected. An empty `www:` in the configuration now
   means the pages of the image.
+
+### Dependencies
+
+- `actix-files` 0.6.10 to 0.7.10
+- `v_escape-base` 0.1.0, new
+- `v_htmlescape` 0.15.8 to 0.17.0
+- `winapi-util` 0.1.11, new
 
 ## [2.53.0] — 2026-12-24
 
