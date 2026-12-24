@@ -50,7 +50,10 @@ pub enum SourceKind {
     Local,
 }
 
+/// `FirmwareSource` in the OpenAPI document. The chrony source is `NtpSource`;
+/// both used to be named `Source`, and the document kept only one of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "FirmwareSource")]
 pub struct Source {
     /// Stable identifier, used by the install call. Not the label: renaming a
     /// source in the interface must not change what an install refers to.

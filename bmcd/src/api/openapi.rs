@@ -507,8 +507,9 @@ fn access_paths() -> Vec<(String, Value)> {
                                 read from, and how THIS request was authenticated. \
                                 `client_ca_pinned_in_config` means config.yaml chose it and the \
                                 daemon will not overwrite that choice. Also `factory_password`: true while the board is still on `root` / `turing`, \
-                                which is when this endpoint and the password change are the only \
-                                two that answer.",
+                                which is when `/api/bmc/authenticate`, `/api/bmc/logout`, this \
+                                endpoint, `/api/bmc/access/password`, `GET /api/bmc/storage` and \
+                                `POST /api/bmc/storage/repair` are the only calls that answer.",
                 "responses": {
                     "200": { "description": "The board's access configuration.",
                              "content": { "application/json": { "schema": component_ref("AccessState") } } },
@@ -1189,7 +1190,8 @@ pub fn document() -> Value {
                 "names": { "type": "array", "items": { "type": "string" },
                            "description": "Every name and address the certificate asserts." },
                 "chain_length": { "type": "integer", "description": "Intermediates sent with the leaf." }
-            }
+            },
+            "required": ["subject", "issuer", "not_before", "not_after", "fingerprint", "key", "source", "names", "chain_length"]
         }),
     );
     schema_components.insert(
@@ -1236,7 +1238,12 @@ pub fn document() -> Value {
                         "not_after": { "type": "string" },
                         "fingerprint": { "type": "string", "description": "SHA-256 over the DER, colon-separated." },
                         "count": { "type": "integer", "description": "Certificates in the bundle; all are trusted." }
-                    }
+                    },
+                    "required": ["subject", "issuer", "not_after", "fingerprint", "count"]
+                },
+                "factory_password": {
+                    "type": "boolean",
+                    "description": "True while the board is still on root / turing. `/api/bmc/authenticate`, `/api/bmc/logout`, `/api/bmc/access`, `/api/bmc/access/password`, `GET /api/bmc/storage` and `POST /api/bmc/storage/repair` are then the only calls that answer."
                 },
                 "identity_header": {
                     "type": "object",
@@ -1248,7 +1255,7 @@ pub fn document() -> Value {
                 },
                 "client_ca_pinned_in_config": { "type": "boolean" }
             },
-            "required": ["actor", "local_account", "identity_header", "client_ca_pinned_in_config"]
+            "required": ["actor", "local_account", "client_ca", "identity_header", "client_ca_pinned_in_config", "factory_password"]
         }),
     );
     schema_components.insert(
@@ -1953,6 +1960,74 @@ mod tests {
                 !cooler["properties"][field].is_null(),
                 "Cooler's schema is missing `{field}`"
             );
+        }
+    }
+
+    /// The firmware source and the chrony source were both named `Source`, and
+    /// the document kept whichever was inserted first. They are different
+    /// objects. A field is required only when this daemon always sends it.
+    #[test]
+    fn firmware_and_ntp_sources_have_their_own_names() {
+        let doc = document();
+        let schemas = doc["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas is an object");
+
+        assert!(schemas.get("Source").is_none(), "Source still collides");
+
+        let firmware = &schemas["FirmwareSource"];
+        assert!(firmware["properties"]["id"].is_object());
+        assert!(firmware["properties"]["location"].is_object());
+        assert!(schemas["Sources"]["properties"]["sources"]["items"]["$ref"]
+            .as_str()
+            .unwrap()
+            .ends_with("/FirmwareSource"));
+
+        let ntp = &schemas["NtpSource"];
+        assert!(ntp["properties"]["name"].is_object());
+        assert!(ntp["properties"]["stratum"].is_object());
+        assert!(schemas["Ntp"]["properties"]["sources"]["items"]["$ref"]
+            .as_str()
+            .unwrap()
+            .ends_with("/NtpSource"));
+
+        let access = &schemas["AccessState"];
+        assert_eq!(access["properties"]["factory_password"]["type"], "boolean");
+        let access_required: Vec<&str> = access["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for field in [
+            "actor",
+            "local_account",
+            "client_ca",
+            "identity_header",
+            "client_ca_pinned_in_config",
+            "factory_password",
+        ] {
+            assert!(access_required.contains(&field), "{field}");
+        }
+
+        let tls_required: Vec<&str> = schemas["TlsCertificate"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for field in [
+            "subject",
+            "issuer",
+            "not_before",
+            "not_after",
+            "fingerprint",
+            "key",
+            "source",
+            "names",
+            "chain_length",
+        ] {
+            assert!(tls_required.contains(&field), "{field}");
         }
     }
 }

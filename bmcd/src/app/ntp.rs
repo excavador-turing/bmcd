@@ -227,7 +227,9 @@ pub fn sourcedir_configured() -> bool {
 /// server never answered, or answered and was refused for reporting itself
 /// unsynchronised -- and every field here is chrony's own column, never a
 /// guess about it.
+/// `NtpSource` in the OpenAPI document, so it is not the firmware `Source`.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[schemars(rename = "NtpSource")]
 pub struct Source {
     /// The address or name chrony uses for it.
     pub name: String,
