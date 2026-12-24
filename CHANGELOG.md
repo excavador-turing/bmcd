@@ -81,6 +81,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   after a minute at the most once it is in line. At most 20 checks wait; one
   more is a 429 with `Retry-After`. Sessions and addresses that logged in
   within a day are not slowed, and the ban of a single address is as before.
+- **A login forgives only the misses against the same account.** It cleared
+  every miss of its address, so somebody with an account could guess another
+  one from there without ever being banned. A miss with a mistyped user name
+  now stays on the count too, for a day after the last miss.
 
 ## [2.53.0] — 2026-12-24
 

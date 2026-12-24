@@ -388,7 +388,7 @@ where
         self.ban_patrol.patrole_ban(peer)?;
         match outcome {
             Ok(()) => {
-                self.ban_patrol.clear_penalties(peer);
+                self.ban_patrol.forgive(peer, account);
                 self.know(peer);
                 Ok(())
             }
@@ -946,6 +946,40 @@ pub mod tests {
             context.password_change_succeeded(&guesser, "ada");
             assert!(context.note_wrong_password(&guesser, "root").is_ok());
             assert!(context.note_wrong_password(&guesser, "root").is_err());
+        }
+    }
+
+    /// Guess root's password, log in to an account of one's own before the
+    /// limit, and again. The login takes back only its own misses.
+    #[tokio::test]
+    async fn a_login_keeps_the_misses_against_another_account() {
+        let own = pwhash::sha512_crypt::hash("own").unwrap();
+        for scheme in ["login", "basic"] {
+            let mut context = context_with_attempts(5);
+            context.passwds.insert("ada".into(), own.clone());
+            let mut offer = async |user: &str, password: &str| {
+                if scheme == "login" {
+                    let body = format!(r#"{{"username":"{user}","password":"{password}"}}"#);
+                    let session = context.authenticate_request("peer", body.as_bytes()).await;
+                    session.map(|_| ())
+                } else {
+                    let line = general_purpose::STANDARD.encode(format!("{user}:{password}"));
+                    let actor = context
+                        .authorize_request("peer", &format!("Basic {line}"))
+                        .await;
+                    actor.map(|_| ()).map_err(|e| e.1)
+                }
+            };
+            let miss = Err(AuthenticationError::IncorrectCredentials);
+            for _ in 0..3 {
+                assert_eq!(offer("root", "guess").await, miss, "{scheme}");
+                assert_eq!(offer("ada", "own").await, Ok(()), "{scheme}");
+                assert_eq!(offer("ada", "typo").await, miss, "{scheme}");
+                assert_eq!(offer("ada", "own").await, Ok(()), "{scheme}");
+            }
+            assert_eq!(offer("root", "guess").await, miss, "{scheme}");
+            let fifth = offer("root", "guess").await.unwrap_err();
+            assert!(fifth.retry_after().is_some(), "{scheme}: {fifth}");
         }
     }
 

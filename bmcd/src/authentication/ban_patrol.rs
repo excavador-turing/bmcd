@@ -75,8 +75,9 @@ impl Penalty {
 /// authenticate itself. When a given threshold is exceeded, every consecutive
 /// failed attempt exponentially increases the cool down period in which the
 /// peer is blocked from authenticate itself up to a limit declared in
-/// [`BAN_LEVELS`]. The count is forgotten after a success, or [`MEMORY`] after
-/// the last miss, not when a ban ends.
+/// [`BAN_LEVELS`]. A correct password takes back the misses against that
+/// account. The rest is forgotten [`MEMORY`] after the last miss, not when a
+/// ban ends.
 ///
 /// It also remembers which addresses gave a correct password within
 /// [`MEMORY`]. What the others share, so that a new source address does not
@@ -136,11 +137,6 @@ impl BanPatrol {
         }
     }
 
-    /// This address gave a correct password: drops its counter.
-    pub fn clear_penalties(&mut self, peer: &str) {
-        self.penalties.remove(peer);
-    }
-
     /// Whether this address gave a correct password within [`MEMORY`].
     pub fn is_known(&mut self, peer: &str) -> bool {
         self.expire(Instant::now());
@@ -166,9 +162,10 @@ impl BanPatrol {
     /// This key proved the password of `account`: the misses it made against
     /// that account are forgotten, and nothing else.
     ///
-    /// The misses against other accounts stay, with the ban they earned. A
-    /// session could otherwise guess somebody else's password for ever, and
-    /// change its own each time the limit came near.
+    /// The misses against other accounts stay, with the ban they earned.
+    /// Somebody with an account could otherwise guess another one for ever, and
+    /// log in or change their own password each time the limit came near. A
+    /// mistyped user name is another account here.
     pub fn forgive(&mut self, key: &str, account: &str) {
         let account = self.names.hash_one(account);
         if let Some(penalty) = self.penalties.get_mut(key) {
@@ -272,7 +269,7 @@ mod test {
         );
 
         // clear peer1
-        patrol.clear_penalties("peer1");
+        patrol.forgive("peer1", "root");
         assert!(patrol.patrole_ban("peer1").is_ok());
         let denied = patrol.patrole_ban("peer").unwrap_err();
         assert!(

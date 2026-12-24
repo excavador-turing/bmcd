@@ -254,8 +254,10 @@ peer is banned for 1 minute, and each further failure doubles the ban —
 2, 4, 8, … minutes — with the multiplier capped at `1 << 10`, so **1024 minutes,
 about 17 hours**. Requests made *while* a ban stands are refused without
 counting against it, so what walks the ladder is the next failure after each
-ban lapses, not the retries during it. One correct password clears the peer's
-counter outright; a request with a session token does not. A password change
+ban lapses, not the retries during it. A correct password, for a login or a
+password change, takes back the misses against that account and no others; a
+miss with a mistyped user name stays until a day after the peer's last miss. A
+request with a session token takes nothing back. A password change
 counts the person as well, and behind a gateway the person only. The bookkeeping is in memory only: restarting the daemon forgives
 everyone.
 
