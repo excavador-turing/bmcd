@@ -84,6 +84,23 @@ impl BanPatrol {
 
         Ok(())
     }
+
+    /// Count one failed attempt against every key.
+    ///
+    /// Each key is penalized, including the ones after a ban has already been
+    /// reached, and the first ban is what the caller hears. One call is one
+    /// attempt: a counter of attempts, rather than of keys, moves once here.
+    pub fn penalize_attempt(&mut self, keys: &[&str]) -> Result<(), AuthenticationError> {
+        let mut first_ban = None;
+        for key in keys {
+            if let Err(error) = self.penalize(key) {
+                if first_ban.is_none() {
+                    first_ban = Some(error);
+                }
+            }
+        }
+        first_ban.map_or(Ok(()), Err)
+    }
 }
 
 #[cfg(test)]
@@ -161,5 +178,24 @@ mod test {
         assert!(
             matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry > expected && expiry < upper_limit)
         );
+    }
+
+    /// Both keys move, and the first ban is the one reported. Stopping at the
+    /// first `Err` would leave the actor uncounted.
+    #[test]
+    fn one_attempt_counts_every_key_and_returns_the_first_ban() {
+        let mut patrol = BanPatrol::new(2);
+        assert!(patrol.penalize_attempt(&["peer", "actor"]).is_ok());
+        assert!(patrol.patrole_ban("peer").is_ok());
+        assert!(patrol.patrole_ban("actor").is_ok());
+
+        let denied = patrol.penalize_attempt(&["peer", "actor"]).unwrap_err();
+        assert!(denied.retry_after().is_some());
+        assert!(patrol.patrole_ban("peer").is_err());
+        assert!(
+            patrol.patrole_ban("actor").is_err(),
+            "the actor is counted even though the peer was already banned"
+        );
+        assert!(patrol.patrole_ban("other").is_ok());
     }
 }

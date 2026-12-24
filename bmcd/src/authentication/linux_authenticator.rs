@@ -26,7 +26,7 @@ use inotify::{EventMask, Inotify};
 use std::{
     future::{ready, Ready},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use std::{rc::Rc, sync::Arc};
@@ -55,6 +55,10 @@ pub struct LinuxAuthenticator {
     /// makes it worth believing. Configured, because the proxy in front
     /// decides what it sets and that is not ours to hard-code.
     identity_header: std::sync::Arc<str>,
+    /// The shadow file a password change reads. [`Self::new`] sets it to
+    /// [`SHADOW_FILE`]. Tests point a detached authenticator at a scratch
+    /// copy so the handler can run without the board's file.
+    shadow_file: PathBuf,
 }
 
 impl LinuxAuthenticator {
@@ -95,6 +99,7 @@ impl LinuxAuthenticator {
             authentication_path,
             realm,
             identity_header: identity_header.as_ref().into(),
+            shadow_file: PathBuf::from(SHADOW_FILE),
         };
 
         if let Err(e) = instance.auto_reload().await {
@@ -110,6 +115,56 @@ impl LinuxAuthenticator {
 
     pub async fn clear_sessions(&self) {
         self.context.lock().await.clear_sessions();
+    }
+
+    /// Whether a password change may check a current password for this caller.
+    pub async fn password_guess_allowed(
+        &self,
+        peer: &str,
+        actor: &str,
+    ) -> Result<(), crate::authentication::authentication_errors::AuthenticationError> {
+        self.context
+            .lock()
+            .await
+            .password_guess_allowed(peer, actor)
+    }
+
+    /// Record a wrong current password against the peer address and the actor.
+    pub async fn note_wrong_password(
+        &self,
+        peer: &str,
+        actor: &str,
+    ) -> Result<(), crate::authentication::authentication_errors::AuthenticationError> {
+        self.context.lock().await.note_wrong_password(peer, actor)
+    }
+
+    /// The shadow file a password change reads.
+    pub fn shadow_file(&self) -> &Path {
+        &self.shadow_file
+    }
+
+    /// An authenticator that does not read `/etc/shadow` and does not watch it.
+    ///
+    /// Password-change tests point `shadow_file` at a scratch copy and call
+    /// the handler directly. There is no password cache and no watcher.
+    #[cfg(test)]
+    pub fn detached(attempts: usize, shadow_file: impl Into<PathBuf>) -> Self {
+        Self {
+            context: Arc::new(Mutex::new(LinuxContext::with_unix_validator(
+                std::iter::empty(),
+                Duration::from_secs(3600),
+                attempts,
+            ))),
+            factory: Arc::new(
+                crate::authentication::factory_password::FactoryPassword::new(
+                    "/nonexistent/shadow",
+                ),
+            ),
+            authentication_path: "/api/bmc/authenticate",
+            realm: "bmcd",
+            identity_header: std::sync::Arc::<str>::from("unused"),
+            shadow_file: shadow_file.into(),
+        }
     }
 }
 

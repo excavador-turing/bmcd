@@ -230,6 +230,44 @@ where
             .unwrap_or_else(|e| Err(AuthenticationError::CheckFailed(e.to_string())))
     }
 
+    /// The ban key for the person asking, as distinct from their source address.
+    ///
+    /// A password change is already authenticated, so rotating the source
+    /// address would otherwise start the attempt count over. The prefix keeps
+    /// the key from colliding with a peer address of the same spelling.
+    pub fn actor_penalty_key(actor: &str) -> String {
+        format!("actor:{actor}")
+    }
+
+    /// Whether this peer and this actor may offer a current password.
+    ///
+    /// Checked before the hash, so a ban that is already standing is not
+    /// extended by another guess.
+    pub fn password_guess_allowed(
+        &mut self,
+        peer: &str,
+        actor: &str,
+    ) -> Result<(), AuthenticationError> {
+        self.ban_patrol.patrole_ban(peer)?;
+        self.ban_patrol.patrole_ban(&Self::actor_penalty_key(actor))
+    }
+
+    /// Count a wrong current password against the peer and against the actor.
+    ///
+    /// Both are counted even when the first one has just crossed into a ban,
+    /// so the actor cannot continue from a fresh address on the next try.
+    /// `Ok` means the guess was counted and neither key is banned yet. One
+    /// call into the patrol: the two keys are one attempt.
+    pub fn note_wrong_password(
+        &mut self,
+        peer: &str,
+        actor: &str,
+    ) -> Result<(), AuthenticationError> {
+        let actor_key = Self::actor_penalty_key(actor);
+        self.ban_patrol
+            .penalize_attempt(&[peer, actor_key.as_str()])
+    }
+
     /// The ban and penalty bookkeeping for a finished password check.
     ///
     /// Only a wrong password is a penalty. A check that could not run
@@ -591,5 +629,40 @@ pub mod tests {
                 .unwrap_err(),
             AuthenticationError::IncorrectCredentials
         );
+    }
+
+    fn context_with_attempts(attempts: usize) -> AuthenticationContext<UnixValidator> {
+        AuthenticationContext {
+            token_store: HashMap::new(),
+            passwds: HashMap::new(),
+            password_validator: PhantomData,
+            expire_timeout: Duration::from_secs(20),
+            ban_patrol: BanPatrol::new(attempts),
+            local_token: None,
+        }
+    }
+
+    /// Two wrong current passwords ban the address and the actor. A new
+    /// address does not reset the actor, and a different actor does not
+    /// reset the address.
+    #[test]
+    fn a_wrong_password_change_counts_against_the_peer_and_the_actor() {
+        let mut context = context_with_attempts(2);
+        assert!(context.password_guess_allowed("10.0.0.1:1", "root").is_ok());
+        assert!(context.note_wrong_password("10.0.0.1:1", "root").is_ok());
+        assert!(context
+            .note_wrong_password("10.0.0.1:1", "root")
+            .unwrap_err()
+            .retry_after()
+            .is_some());
+        assert!(context
+            .password_guess_allowed("10.0.0.2:1", "root")
+            .is_err());
+        assert!(context
+            .password_guess_allowed("10.0.0.2:1", "other")
+            .is_ok());
+        assert!(context
+            .password_guess_allowed("10.0.0.1:1", "other")
+            .is_err());
     }
 }
