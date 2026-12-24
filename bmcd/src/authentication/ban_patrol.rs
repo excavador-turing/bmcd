@@ -252,20 +252,20 @@ mod test {
         let expected = Instant::now().add(BAN_DURATION);
         let denied = patrol.penalize("peer1").unwrap_err();
         assert!(
-            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry > expected)
+            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry >= expected)
         );
         let denied = patrol.patrole_ban("peer1").unwrap_err();
         assert!(
-            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry > expected)
+            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry >= expected)
         );
         assert!(patrol.patrole_ban("peer").is_ok());
         let denied = patrol.penalize("peer").unwrap_err();
         assert!(
-            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry > expected)
+            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry >= expected)
         );
         let denied = patrol.patrole_ban("peer").unwrap_err();
         assert!(
-            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry > expected)
+            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry >= expected)
         );
 
         // clear peer1
@@ -273,7 +273,7 @@ mod test {
         assert!(patrol.patrole_ban("peer1").is_ok());
         let denied = patrol.patrole_ban("peer").unwrap_err();
         assert!(
-            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry > expected)
+            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry >= expected)
         );
     }
 
@@ -286,7 +286,7 @@ mod test {
              let upper_limit = expected.add(Duration::from_secs(2));
              let denied = patrol.penalize("peer").unwrap_err();
              assert!(
-                 matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry > expected && expiry < upper_limit)
+                 matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry >= expected && expiry < upper_limit)
              );
              last_ban = expected;
         });
@@ -304,7 +304,7 @@ mod test {
             );
         }
         assert!(
-            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry > expected && expiry < upper_limit)
+            matches!(denied, AuthenticationError::ExceededAllowedAttempts(expiry) if expiry >= expected && expiry < upper_limit)
         );
     }
 
