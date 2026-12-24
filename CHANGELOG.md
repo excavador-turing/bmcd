@@ -22,6 +22,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the flat preset and the bond executor off, so the br0 stanza is not written
   twice. That call emits no `post-up` lines. A stock DHCP file still matches
   on significant lines. The bytes written at confirm are unchanged.
+- **Switch and address share one confirm-window state machine.** Apply,
+  confirm, revert and the timer live in `app/change_window.rs`. The address
+  still counts from the apply. The switch still waits until its uplink
+  forwards, and still gives up at the start ceiling. A successful switch
+  confirm now clears the previous revert record, which an address confirm
+  already did. An actor the request does not name is logged as
+  `unattributed` on the address handlers as well as the switch. The token
+  generator and the significant-line comparison of an interfaces file are
+  each one function.
 
 ## [2.53.0] — 2026-12-24
 

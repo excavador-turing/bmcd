@@ -142,19 +142,17 @@ struct ClientCaUpload {
 }
 
 fn actor_of(request: &HttpRequest) -> ActorView {
-    match request.extensions().get::<Actor>() {
-        Some(Actor::User { name, scheme }) => ActorView {
-            name: name.clone(),
-            scheme: (*scheme).to_string(),
-        },
-        Some(Actor::Loopback) => ActorView {
-            name: "loopback".to_string(),
-            scheme: "loopback".to_string(),
-        },
-        None => ActorView {
-            name: "unattributed".to_string(),
-            scheme: "none".to_string(),
-        },
+    use crate::authentication::authentication_context::actor_label;
+    let extensions = request.extensions();
+    let actor = extensions.get::<Actor>();
+    let scheme = match actor {
+        Some(Actor::User { scheme, .. }) => (*scheme).to_string(),
+        Some(Actor::Loopback) => "loopback".to_string(),
+        None => "none".to_string(),
+    };
+    ActorView {
+        name: actor_label(actor),
+        scheme,
     }
 }
 

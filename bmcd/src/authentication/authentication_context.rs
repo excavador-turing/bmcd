@@ -471,6 +471,17 @@ impl std::fmt::Display for Actor {
     }
 }
 
+/// The short name an audit line uses. A request that carries no actor is
+/// `unattributed`. Display stays the longer form; this is the one the
+/// confirm and TLS handlers share.
+pub fn actor_label(actor: Option<&Actor>) -> String {
+    match actor {
+        Some(Actor::User { name, .. }) => name.clone(),
+        Some(Actor::Loopback) => "loopback".to_string(),
+        None => "unattributed".to_string(),
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Session {
     pub id: String,

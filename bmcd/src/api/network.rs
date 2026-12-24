@@ -28,6 +28,7 @@
 //! instead of letting somebody press it and be refused. The rules live in
 //! [`crate::app::switch_document`]; this is the way to ask them a question.
 
+use crate::api::address::from_the_board_itself;
 use crate::api::into_legacy_response::LegacyResponse;
 use crate::app::switch_change::{DEFAULT_WINDOW, MAX_WINDOW, MIN_WINDOW};
 use crate::app::switch_document::{
@@ -234,22 +235,8 @@ struct ConfirmRequest {
 }
 
 fn actor_name(request: &HttpRequest) -> String {
-    use crate::authentication::authentication_context::Actor;
-    match request.extensions().get::<Actor>() {
-        Some(Actor::User { name, .. }) => name.clone(),
-        Some(Actor::Loopback) => "loopback".to_string(),
-        None => "unattributed".to_string(),
-    }
-}
-
-/// Did this request come from the board itself?
-///
-/// A confirmation from the board itself (the on-board local token, from
-/// loopback) proves nothing about whether the address that was just applied
-/// is reachable from the network, so it is refused.
-fn from_the_board_itself(request: &HttpRequest) -> bool {
-    use crate::authentication::authentication_context::Actor;
-    matches!(request.extensions().get::<Actor>(), Some(Actor::Loopback))
+    use crate::authentication::authentication_context::{actor_label, Actor};
+    actor_label(request.extensions().get::<Actor>())
 }
 
 /// What the board says to a confirmation that came from its own shell.
@@ -269,7 +256,10 @@ fn refuse(e: SwitchError) -> LegacyResponse {
         SwitchError::NoBridge(_) | SwitchError::HandWritten(_) | SwitchError::BondExists(_) => {
             LegacyResponse::Error(actix_web::http::StatusCode::CONFLICT, e.to_string().into())
         }
-        other => LegacyResponse::from(anyhow::anyhow!("{other}")),
+        SwitchError::Command { .. } | SwitchError::Io(_) => LegacyResponse::Error(
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string().into(),
+        ),
     }
 }
 
