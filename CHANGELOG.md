@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.55.0] — 2026-12-24
+
 Thank you, Ayuei ([@Ayuei](https://github.com/Ayuei)), for the
 flashing of a CM5 ([#69](https://github.com/excavador-turing/bmcd/pull/69)) and
 the fix to the restart of the daemon on a v2.4 board
