@@ -86,6 +86,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   one from there without ever being banned. A miss with a mistyped user name
   now stays on the count too, for a day after the last miss.
 
+### Security
+
+- **actix-files 0.7.10**, the library that serves the web interface. It had two
+  notices: files next to the daemon could be read when the folder of the pages
+  is missing, and hidden files on Windows. The image always has that folder, so
+  no board is known to be affected. An empty `www:` in the configuration now
+  means the pages of the image.
+
 ## [2.53.0] — 2026-12-24
 
 Most of this release is the work of Daniel Steinhauf

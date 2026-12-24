@@ -19,6 +19,9 @@ use actix_web::http::header::{
 use actix_web::{web, Error, HttpRequest, HttpResponse};
 use std::path::{Path, PathBuf};
 
+/// Where the image has the pages (`default_config.yaml`).
+const DEFAULT_WWW: &str = "/srv/bmcd/www/";
+
 const REVALIDATE: &str = "no-cache";
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const ASSETS: &str = "/assets/";
@@ -84,7 +87,7 @@ async fn fallback(req: HttpRequest, www: PathBuf) -> Result<HttpResponse, Error>
         browser_guards(response.headers_mut());
         return Ok(response);
     }
-    let index = NamedFile::open_async(www.join("index.html")).await?;
+    let index = NamedFile::open(www.join("index.html"))?;
     let mut response = index.into_response(&req);
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static(REVALIDATE));
@@ -92,9 +95,20 @@ async fn fallback(req: HttpRequest, www: PathBuf) -> Result<HttpResponse, Error>
     Ok(response)
 }
 
+/// Where the pages are. An empty `www:` in the configuration used to serve the
+/// working directory of the daemon; actix-files now panics on it, which would
+/// leave a board without its API. It means the pages of the image.
+fn pages(www: &Path) -> PathBuf {
+    if www.as_os_str().is_empty() {
+        tracing::error!("`www` is empty in the configuration, using {DEFAULT_WWW}");
+        return PathBuf::from(DEFAULT_WWW);
+    }
+    www.to_path_buf()
+}
+
 /// Must be the last item of the app: it answers every path left over.
 pub fn config(www: &Path) -> impl FnOnce(&mut web::ServiceConfig) {
-    let www = www.to_path_buf();
+    let www = pages(www);
     move |cfg| {
         let for_files = www.clone();
         cfg.service(
@@ -196,6 +210,24 @@ mod tests {
                 (parts.next().unwrap(), parts.collect())
             })
             .collect()
+    }
+
+    /// The API answers on a board that has lost its pages.
+    #[actix_web::test]
+    async fn a_missing_or_empty_web_folder_leaves_the_api() {
+        for www in ["/nonexistent/bmcd-www", ""] {
+            let app = test::init_service(
+                App::new()
+                    .service(web::resource("/api/ping").to(|| async { "pong" }))
+                    .configure(config(Path::new(www))),
+            )
+            .await;
+            let call = |p: &str| test::TestRequest::get().uri(p).to_request();
+            let api = test::call_service(&app, call("/api/ping")).await;
+            assert_eq!(api.status(), StatusCode::OK, "{www:?}");
+            let page = test::try_call_service(&app, call("/Cargo.toml")).await;
+            assert!(!page.is_ok_and(|r| r.status().is_success()), "{www:?}");
+        }
     }
 
     #[actix_web::test]
