@@ -67,6 +67,11 @@ CM5 modules and the change that came out of them
   answers success. It spawns `S94bmcd` and does not wait for it, so the
   script's exit is not logged. A failure to spawn the restart, or a panic
   in the task that spawns it, is an error in the log.
+- **The OpenAPI document describes switch, address, access and TLS refusals
+  as the legacy envelope.** Those handlers return
+  `{"response":[{"result":"…"}]}`. The document said `problem+json`, so a
+  generated client looked for `detail` and missed the reason. The bytes on
+  the wire are unchanged.
 
 ## [2.52.1] — 2026-12-18
 
