@@ -144,6 +144,18 @@ const OVERLAY_UPPER: &str = "/mnt/overlay/upper";
 /// daemon's private key and any other), and the SSH host keys:
 /// `etc/ssh/ssh_host_*` (OpenSSH) and everything under `etc/dropbear/`.
 ///
+/// An operator's own keys are a `.ssh` component, in any case, immediately
+/// followed by a name with the prefix `id_` (`id_ed25519`, `ID_ed25519.pub`).
+/// Shell history is a final component `.ash_history`, `.bash_history` or
+/// `.zsh_history`, in any case, including the `.bak` and `~` copies a shell
+/// writes beside those names. `authorized_keys`, `config` and `known_hosts`
+/// are not on this list.
+///
+/// The decision uses the path components as stored. It does not resolve
+/// symlinks: an earlier component that was archived as a link still leaves a
+/// following `.ssh`/`id_` pair secret. Resolving the path first would drop a
+/// `.ssh` symlink and the key would no longer match.
+///
 /// A restore only writes what the archive holds, so the board it is restored
 /// onto keeps the keys it has; a backup is not a way to clone a board's
 /// identity onto another.
@@ -174,7 +186,34 @@ fn is_backup_secret(rel: &Path) -> bool {
             .last()
             .is_some_and(|name| name.starts_with("ssh_host_"));
     }
+    // `root/.ssh/id_ed25519` and `root/.SSH/ID_ed25519`. The public half
+    // travels with the private one. Not the host keys above, and not
+    // `authorized_keys`, `config` or `known_hosts`.
+    if parts
+        .windows(2)
+        .any(|pair| pair[0].eq_ignore_ascii_case(".ssh") && has_id_prefix(&pair[1]))
+    {
+        return true;
+    }
+    if parts.last().is_some_and(|name| is_shell_history(name)) {
+        return true;
+    }
     false
+}
+
+fn has_id_prefix(name: &str) -> bool {
+    name.get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("id_"))
+}
+
+/// `.ash_history`, `.bash_history`, `.zsh_history`, in any case, plus the
+/// `.bak` and `~` copies. Not a substring: `history` and `.bash_history.old`
+/// stay.
+fn is_shell_history(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [".ash_history", ".bash_history", ".zsh_history"]
+        .into_iter()
+        .any(|stem| matches!(name.strip_prefix(stem), Some("" | ".bak" | "~")))
 }
 
 /// Everything under `root` except [`is_backup_secret`], as the overlay holds
@@ -182,8 +221,15 @@ fn is_backup_secret(rel: &Path) -> bool {
 /// from outside the overlay into the archive), and the overlay's whiteouts
 /// (character devices 0:0, which record a deleted file) are kept so a
 /// restore deletes what was deleted.
+///
+/// A symlink whose name is `.ssh` (any case) is left out and not descended
+/// into. Leaving that link out is not enough when the directory it points at
+/// is also in the tree: the walk would archive `id_*` there under the other
+/// name. Those names are omitted too. The link is read only to learn that
+/// path; its bytes are not copied into the archive.
 fn append_tree<W: io::Write>(builder: &mut tar::Builder<W>, root: &Path) -> io::Result<()> {
     builder.follow_symlinks(false);
+    let linked_ssh = ssh_link_targets(root)?;
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let mut entries = std::fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
@@ -191,18 +237,193 @@ fn append_tree<W: io::Write>(builder: &mut tar::Builder<W>, root: &Path) -> io::
         for entry in entries {
             let path = entry.path();
             let rel = path.strip_prefix(root).unwrap_or(&path);
-            if is_backup_secret(rel) {
+            let ft = entry.file_type()?;
+            if ft.is_symlink() && is_dot_ssh(&entry.file_name()) {
                 continue;
             }
-            if entry.file_type()?.is_dir() {
+            if is_backup_secret(rel) || is_id_under_linked_ssh(rel, &linked_ssh) {
+                continue;
+            }
+            if ft.is_dir() {
                 builder.append_dir(rel, &path)?;
                 dirs.push(path);
             } else {
-                builder.append_path_with_name(&path, rel)?;
+                append_entry(builder, &path, rel)?;
             }
         }
     }
     Ok(())
+}
+
+/// Store one non-directory under `rel`.
+///
+/// `tar`'s `append_path_with_name` honours the archive name for a file, a
+/// directory and a symlink, and then ignores it for a fifo, a socket or a
+/// device: those go through `append_special`, which writes the path it was
+/// given. The walk passes the absolute path, the tar crate refuses an
+/// absolute name, and the gzip stream stops after its header. The board's
+/// overlay has `/run/initctl`, a fifo, so every backup ended that way.
+/// Whiteouts are character devices and have to stay, under the relative name,
+/// or a restore would not delete what was deleted.
+fn append_entry<W: io::Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    rel: &Path,
+) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let ft = meta.file_type();
+    if ft.is_file() || ft.is_symlink() {
+        return builder.append_path_with_name(path, rel);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if ft.is_socket() {
+            // A socket cannot be archived, and a settings restore does not
+            // need the runtime one that happened to be in the overlay.
+            return Ok(());
+        }
+        let entry_type = if ft.is_fifo() {
+            tar::EntryType::Fifo
+        } else if ft.is_char_device() {
+            tar::EntryType::Char
+        } else if ft.is_block_device() {
+            tar::EntryType::Block
+        } else {
+            return Err(io::Error::other(format!(
+                "{} has a file type a backup cannot store",
+                rel.display()
+            )));
+        };
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata_in_mode(&meta, tar::HeaderMode::Deterministic);
+        header.set_entry_type(entry_type);
+        header.set_size(0);
+        let dev = meta.rdev();
+        header.set_device_major((((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000)) as u32)?;
+        header.set_device_minor(((dev & 0xff) | ((dev >> 12) & 0xfffff00)) as u32)?;
+        // `append_data` writes `rel`. The tar crate's own special-file path
+        // writes the filesystem path, which is absolute here.
+        builder.append_data(&mut header, rel, io::empty())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        builder.append_path_with_name(path, rel)
+    }
+}
+
+fn is_dot_ssh(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|value| value.eq_ignore_ascii_case(".ssh"))
+}
+
+/// Paths inside `root` named by a `.ssh` symlink: a directory the link points
+/// at, or an `id_*` file it points at directly. The archive walk does not
+/// follow the link.
+fn ssh_link_targets(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut targets = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
+        for entry in entries {
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                dirs.push(entry.path());
+                continue;
+            }
+            if ft.is_symlink() && is_dot_ssh(&entry.file_name()) {
+                if let Some(rel) = ssh_link_target(root, &entry.path())? {
+                    targets.push(rel);
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// The overlay-relative path a `.ssh` symlink names, following a chain of
+/// links only far enough to name the directory (or `id_*` file) the walk
+/// will meet under that other name. A target outside `root` is ignored.
+fn ssh_link_target(root: &Path, link: &Path) -> io::Result<Option<PathBuf>> {
+    let mut current = link.to_path_buf();
+    for _ in 0..8 {
+        let raw = std::fs::read_link(&current)?;
+        let joined = if raw.is_absolute() {
+            raw
+        } else {
+            let Some(parent) = current.parent() else {
+                return Ok(None);
+            };
+            parent.join(raw)
+        };
+        let Some(rel) = rel_under_root(root, &joined) else {
+            return Ok(None);
+        };
+        let abs = if rel.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&rel)
+        };
+        let meta = match std::fs::symlink_metadata(&abs) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if meta.file_type().is_symlink() {
+            current = abs;
+            continue;
+        }
+        if meta.is_dir() {
+            return Ok(Some(rel));
+        }
+        if rel
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(has_id_prefix)
+        {
+            return Ok(Some(rel));
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+fn rel_under_root(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = lexical_normalize(root);
+    let path = lexical_normalize(path);
+    path.strip_prefix(&root).ok().map(Path::to_path_buf)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `id_*` whose parent is a directory a `.ssh` symlink points at, or the
+/// `id_*` file the link points at. The path has no `.ssh` component; the
+/// walk met the same files under the target's name.
+fn is_id_under_linked_ssh(rel: &Path, targets: &[PathBuf]) -> bool {
+    let Some(name) = rel.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !has_id_prefix(name) {
+        return false;
+    }
+    let parent = rel.parent().unwrap_or(Path::new(""));
+    targets
+        .iter()
+        .any(|target| target == rel || target == parent)
 }
 
 /// Write the gzip'd archive of `root` to `out`. On an error the gzip stream
@@ -244,7 +465,7 @@ fn backup_stream(root: PathBuf) -> impl futures::Stream<Item = io::Result<bytes:
 }
 
 /// `POST /api/bmc/backup`: the overlay, streamed, without the account hashes,
-/// the TLS keys or the SSH host keys.
+/// the TLS keys, the SSH host keys, an operator's `id_*` keys or shell history.
 #[post("/backup")]
 async fn backup_handler() -> HttpResponse {
     let now = chrono::Local::now();
@@ -1835,28 +2056,181 @@ mod test {
             std::fs::write(ssh.join(host), "host").unwrap();
         }
         std::fs::write(ssh.join("sshd_config"), "Port 22").unwrap();
+        let home_ssh = root.path().join("root/.ssh");
+        std::fs::create_dir_all(&home_ssh).unwrap();
+        std::fs::write(home_ssh.join("id_ed25519"), "private").unwrap();
+        std::fs::write(home_ssh.join("id_ed25519.pub"), "public").unwrap();
+        std::fs::write(home_ssh.join("config"), "Host *").unwrap();
+        std::fs::write(home_ssh.join("authorized_keys"), "ssh-ed25519 A").unwrap();
+        std::fs::write(home_ssh.join("known_hosts"), "host").unwrap();
+        std::fs::write(root.path().join("root/.ash_history"), "history").unwrap();
+        std::fs::write(root.path().join("root/.bash_history"), "history").unwrap();
+        std::fs::write(root.path().join("root/.zsh_history"), "history").unwrap();
+        // Case and the backup names a shell actually writes. A file that only
+        // contains the substring stays.
+        let hist = root.path().join("home/hist");
+        std::fs::create_dir_all(&hist).unwrap();
+        std::fs::write(hist.join(".Bash_history"), "history").unwrap();
+        for name in [
+            ".ash_history.bak",
+            ".ash_history~",
+            ".bash_history.bak",
+            ".bash_history~",
+            ".zsh_history.bak",
+            ".zsh_history~",
+        ] {
+            std::fs::write(hist.join(name), "history").unwrap();
+        }
+        std::fs::write(hist.join("history"), "notes").unwrap();
+        std::fs::write(hist.join(".bash_history.old"), "notes").unwrap();
+        let id_case = root.path().join("home/idcase/.ssh");
+        let dir_case = root.path().join("home/dircase/.SSH");
+        std::fs::create_dir_all(&id_case).unwrap();
+        std::fs::create_dir_all(&dir_case).unwrap();
+        std::fs::write(id_case.join("ID_ed25519"), "private").unwrap();
+        std::fs::write(id_case.join("known_hosts"), "host").unwrap();
+        std::fs::write(dir_case.join("id_ed25519"), "private").unwrap();
+        std::fs::write(dir_case.join("config"), "Host *").unwrap();
+        // `.ssh` is a symlink at a directory that is also in the tree. The
+        // keys there must not be archived under that other name; config stays.
+        let operator = root.path().join("home/operator");
+        std::fs::create_dir_all(&operator).unwrap();
+        std::fs::write(operator.join("id_ed25519"), "private").unwrap();
+        std::fs::write(operator.join("id_ed25519.pub"), "public").unwrap();
+        std::fs::write(operator.join("config"), "Host *").unwrap();
+        std::fs::write(operator.join("authorized_keys"), "ssh-ed25519 A").unwrap();
+        std::fs::write(operator.join("known_hosts"), "host").unwrap();
+        std::fs::create_dir_all(root.path().join("home/user")).unwrap();
+        std::os::unix::fs::symlink("../operator", root.path().join("home/user/.ssh")).unwrap();
+        // And a link straight at a key file, not a directory.
+        std::fs::write(root.path().join("home/id_ed25519"), "private").unwrap();
+        std::fs::create_dir_all(root.path().join("home/loose")).unwrap();
+        std::os::unix::fs::symlink("../id_ed25519", root.path().join("home/loose/.ssh")).unwrap();
         std::fs::write(dropbear.join("dropbear_ed25519_host_key"), "host").unwrap();
         std::fs::write(dropbear.join("dropbear.conf"), "conf").unwrap();
         // A link to a secret outside the overlay is stored as a link, not
-        // followed into the archive.
+        // followed into the archive. A `.ssh` link to the outside is omitted
+        // rather than followed.
         std::os::unix::fs::symlink("/etc/passwd", etc.join("localtime")).unwrap();
+        let outside = tempfile::TempDir::with_prefix("overlay-outside").unwrap();
+        std::fs::write(outside.path().join("id_ed25519"), "outside").unwrap();
+        std::fs::create_dir_all(root.path().join("home/escape")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("home/escape/.ssh")).unwrap();
 
         let mut builder = tar::Builder::new(Vec::new());
         append_tree(&mut builder, root.path()).unwrap();
         let names = archive_names(builder.into_inner().unwrap());
 
-        assert!(names.iter().any(|(n, _)| n == "etc/hostname"));
-        assert!(names.iter().any(|(n, _)| n == "etc/ssh/sshd_config"));
+        for kept in [
+            "etc/hostname",
+            "etc/ssh/sshd_config",
+            "root/.ssh/config",
+            "root/.ssh/authorized_keys",
+            "root/.ssh/known_hosts",
+            "home/dircase/.SSH/config",
+            "home/idcase/.ssh/known_hosts",
+            "home/operator/config",
+            "home/operator/authorized_keys",
+            "home/operator/known_hosts",
+            "home/hist/history",
+            "home/hist/.bash_history.old",
+        ] {
+            assert!(
+                names.iter().any(|(name, _)| name == kept),
+                "{kept} should stay, archive was {names:?}"
+            );
+        }
         assert!(names
             .iter()
             .any(|(n, t)| n == "etc/localtime" && *t == tar::EntryType::Symlink));
+        for secret in [
+            "root/.ssh/id_ed25519",
+            "root/.ssh/id_ed25519.pub",
+            "home/idcase/.ssh/ID_ed25519",
+            "home/dircase/.SSH/id_ed25519",
+            "root/.ash_history",
+            "root/.bash_history",
+            "root/.zsh_history",
+            "home/hist/.Bash_history",
+            "home/hist/.ash_history.bak",
+            "home/hist/.ash_history~",
+            "home/hist/.bash_history.bak",
+            "home/hist/.bash_history~",
+            "home/hist/.zsh_history.bak",
+            "home/hist/.zsh_history~",
+            "home/user/.ssh",
+            "home/operator/id_ed25519",
+            "home/operator/id_ed25519.pub",
+            "home/id_ed25519",
+            "home/loose/.ssh",
+            "home/escape/.ssh",
+            "home/escape/.ssh/id_ed25519",
+        ] {
+            assert!(
+                !names.iter().any(|(name, _)| name == secret),
+                "{secret} was archived"
+            );
+        }
         for (name, _) in &names {
             assert!(!name.contains("shadow"), "{name}");
             assert!(!name.ends_with(".pem"), "{name}");
-            assert!(!name.contains("key"), "{name}");
+            assert!(
+                !name.contains("key") || name.ends_with("/authorized_keys"),
+                "{name}"
+            );
             assert!(!name.contains("ssh_host_"), "{name}");
             assert!(!name.starts_with("etc/dropbear/"), "{name}");
+            let lower = name.to_ascii_lowercase();
+            let bits: Vec<&str> = lower.split('/').collect();
+            assert!(
+                !bits
+                    .windows(2)
+                    .any(|pair| pair[0] == ".ssh" && pair[1].starts_with("id_")),
+                "{name}"
+            );
+            if let Some(base) = bits.last() {
+                for stem in [".ash_history", ".bash_history", ".zsh_history"] {
+                    if let Some(rest) = base.strip_prefix(stem) {
+                        assert!(!rest.is_empty() && rest != ".bak" && rest != "~", "{name}");
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn backup_secrets_match_case_and_history_suffixes_only() {
+        assert!(is_backup_secret(Path::new("root/.SSH/id_ed25519")));
+        assert!(is_backup_secret(Path::new("root/.ssh/ID_ed25519")));
+        assert!(is_backup_secret(Path::new("root/.ssh/ID_ed25519.pub")));
+        assert!(is_backup_secret(Path::new(".Bash_history")));
+        assert!(is_backup_secret(Path::new("root/.ash_history.bak")));
+        assert!(is_backup_secret(Path::new("root/.bash_history~")));
+        assert!(is_backup_secret(Path::new("root/.ZSH_HISTORY.BAK")));
+        assert!(is_backup_secret(Path::new("link/.ssh/id_ed25519")));
+        assert!(!is_backup_secret(Path::new("root/history")));
+        assert!(!is_backup_secret(Path::new("root/.bash_history.old")));
+        assert!(!is_backup_secret(Path::new("root/my.bash_history")));
+        assert!(!is_backup_secret(Path::new("root/.ssh/authorized_keys")));
+        assert!(!is_backup_secret(Path::new("root/.ssh/config")));
+        assert!(!is_backup_secret(Path::new("root/.ssh/known_hosts")));
+        assert!(!is_backup_secret(Path::new("root/.SSH/config")));
+        assert!(!is_backup_secret(Path::new("id_ed25519")));
+    }
+
+    #[test]
+    fn a_backup_link_outside_the_overlay_is_not_an_inside_path() {
+        assert_eq!(
+            rel_under_root(
+                Path::new("/overlay"),
+                Path::new("/overlay/home/user/../keys")
+            ),
+            Some(PathBuf::from("home/keys"))
+        );
+        assert_eq!(
+            rel_under_root(Path::new("/overlay"), Path::new("/overlay/../../etc")),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1887,6 +2261,34 @@ mod test {
         .expect("a finished gzip stream");
         let names = archive_names(tar_bytes);
         assert!(names.iter().any(|(n, _)| n == "hostname"));
+    }
+
+    /// The overlay holds `/run/initctl`, a fifo. The tar crate writes a fifo
+    /// under the path it is given, not under the archive name, and an absolute
+    /// path makes it refuse. The backup then stops after the gzip header.
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_stores_a_fifo_under_its_relative_name() {
+        let root = tempfile::TempDir::with_prefix("overlay-fifo").unwrap();
+        std::fs::create_dir(root.path().join("run")).unwrap();
+        nix::unistd::mkfifo(
+            &root.path().join("run/initctl"),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("hostname"), "bmc").unwrap();
+
+        let mut builder = tar::Builder::new(Vec::new());
+        append_tree(&mut builder, root.path()).unwrap();
+        let names = archive_names(builder.into_inner().unwrap());
+        assert!(
+            names
+                .iter()
+                .any(|(n, t)| n == "run/initctl" && *t == tar::EntryType::Fifo),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|(n, _)| n == "hostname"));
+        assert!(names.iter().all(|(n, _)| !n.starts_with('/')), "{names:?}");
     }
 
     fn q(pairs: &[(&str, &str)]) -> Query {

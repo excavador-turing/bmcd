@@ -72,6 +72,12 @@ CM5 modules and the change that came out of them
   `{"response":[{"result":"…"}]}`. The document said `problem+json`, so a
   generated client looked for `detail` and missed the reason. The bytes on
   the wire are unchanged.
+- **A settings backup no longer keeps SSH private keys or shell history.**
+  `*/.ssh/id_*` and `.ash_history`, `.bash_history` and `.zsh_history` are
+  skipped, in any case, and so are the `.bak` and `~` copies of those history
+  files. A `.ssh` symlink is not followed; `id_*` in the directory it points
+  at is still left out. The shadow files, TLS keys and host keys were already
+  left out. `authorized_keys`, `config` and `known_hosts` still go.
 
 ## [2.52.1] — 2026-12-18
 
