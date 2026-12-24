@@ -31,6 +31,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `unattributed` on the address handlers as well as the switch. The token
   generator and the significant-line comparison of an interfaces file are
   each one function.
+- **`tpi-selfupdate` and `osunstage` are run from one place.** The catalog,
+  the update check, the install path and unstage share `app/selfupdate.rs`.
+  The catalog still gives up at its deadline and still reads the exit status
+  before stdout. The update check still trusts a `{` line before the exit
+  status. The sentences and status codes a caller returns are unchanged.
 
 ## [2.53.0] — 2026-12-24
 
