@@ -39,6 +39,7 @@ use crate::app::cooling_device::CoolingDevice;
 use crate::app::firmware_info::{get_firmware_slots, FirmwareSlots, Freshness};
 use crate::app::health_info::{get_health, Health};
 use crate::app::switch_info::{get_switch_ports, PortKind, SwitchPort};
+use crate::app::thermal_info::zone_temperatures;
 use crate::hal::{NodeId, UsbMode, UsbRoute};
 use actix_web::{web, HttpResponse, Responder};
 use std::fmt::Write;
@@ -53,9 +54,7 @@ const THERMAL_CLASS: &str = "/sys/class/thermal";
 
 /// One temperature the kernel can read.
 ///
-/// This is the same source `opt=get&type=thermal` reads, and when that
-/// endpoint lands on this branch these three lines become a call to
-/// `app::thermal_info` rather than a second reader of the same directory.
+/// The same zones `opt=get&type=thermal` reads, through `app::thermal_info`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sensor {
     pub name: String,
@@ -219,10 +218,9 @@ async fn collect(bmc: &BmcApplication, certificate: Certificate) -> Snapshot {
         });
     }
 
-    // readdir order is arbitrary and `get_cooling_state` passes it through,
-    // so the same board renders its cooling devices in a different order from
-    // one scrape to the next. Prometheus does not mind; anyone diffing two
-    // scrapes by hand does.
+    // The label is the platform name for the system fan and the directory
+    // name otherwise, so index order is not the order a person reads.
+    // Prometheus does not mind; anyone diffing two scrapes by hand does.
     let mut cooling = BmcApplication::get_cooling_devices()
         .await
         .unwrap_or_default();
@@ -255,57 +253,17 @@ async fn collect(bmc: &BmcApplication, certificate: Certificate) -> Snapshot {
 }
 
 /// Reads every `thermal_zone*` under a thermal class directory, in zone
-/// order. Millidegrees become degrees to one decimal, the way
-/// `opt=get&type=thermal` reports them; a zone that will not answer keeps its
-/// name and loses its temperature rather than reporting a zero.
+/// order. The walk, the name fallback and the millidegree conversion are
+/// `app::thermal_info`'s, which is what `opt=get&type=thermal` uses.
 async fn read_sensors(thermal_class: &Path) -> Vec<Sensor> {
-    let Ok(mut entries) = tokio::fs::read_dir(thermal_class).await else {
-        return Vec::new();
-    };
-
-    let mut zones = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let entry_name = entry.file_name().to_string_lossy().into_owned();
-        let Some(index) = entry_name
-            .strip_prefix("thermal_zone")
-            .and_then(|index| index.parse::<u32>().ok())
-        else {
-            continue;
-        };
-
-        let zone = thermal_class.join(&entry_name);
-        let name = read_attribute(&zone, "type")
-            .await
-            .unwrap_or_else(|| entry_name.clone());
-        let temperature_c = read_attribute(&zone, "temp")
-            .await
-            .and_then(|temp| temp.parse::<i64>().ok())
-            .map(millidegrees_to_degrees);
-
-        zones.push((
-            index,
-            Sensor {
-                name,
-                temperature_c,
-            },
-        ));
-    }
-
-    // readdir order is arbitrary, and sorting by name puts thermal_zone10
-    // before thermal_zone2.
-    zones.sort_by_key(|(index, _)| *index);
-    zones.into_iter().map(|(_, sensor)| sensor).collect()
-}
-
-/// 52539 is 52.5. Rounded rather than truncated, so 52999 is 53.0.
-fn millidegrees_to_degrees(millidegrees: i64) -> f64 {
-    (millidegrees as f64 / 100.0).round() / 10.0
-}
-
-async fn read_attribute(dir: &Path, attribute: &str) -> Option<String> {
-    let value = tokio::fs::read_to_string(dir.join(attribute)).await.ok()?;
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
+    zone_temperatures(thermal_class)
+        .await
+        .into_iter()
+        .map(|(name, temperature_c)| Sensor {
+            name,
+            temperature_c,
+        })
+        .collect()
 }
 
 /// One line of the exposition: a label set and a value.
@@ -1679,13 +1637,6 @@ mod tests {
         assert_eq!(format_value(52.5), "52.5");
         assert_eq!(format_value(-0.000003077), "-0.000003077");
         assert_eq!(format_value(1e9), "1000000000");
-    }
-
-    #[test]
-    fn millidegrees_become_degrees_to_one_decimal() {
-        assert_eq!(millidegrees_to_degrees(52539), 52.5);
-        assert_eq!(millidegrees_to_degrees(52999), 53.0);
-        assert_eq!(millidegrees_to_degrees(0), 0.0);
     }
 
     /// A `# HELP` line is published to every scraper and shown in dashboard

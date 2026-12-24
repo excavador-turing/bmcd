@@ -8,6 +8,16 @@ version here only reaches hardware once `BMC-Firmware` bumps that pin.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- **Temperature and cooling reads go through one sysfs reader and one thermal
+  walk.** Metrics, firmware volumes, NAND accounting and the fan control used
+  to each open `/sys` themselves. They now use `app/sysfs` and, for zones and
+  trip points, `app/thermal_info`. The numbers on `/metrics`, `/thermal` and
+  the fan control stay the same.
+
 ## [2.53.0] — 2026-12-24
 
 Most of this release is the work of Daniel Steinhauf

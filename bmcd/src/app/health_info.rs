@@ -19,6 +19,7 @@
 //! about the board's peripherals. Nothing is about the board that runs the
 //! daemon, which has 116 MB of RAM, a NAND with a countable number of spare
 //! eraseblocks, and no battery on one of its two clocks.
+use crate::app::sysfs::{read_attribute, read_attribute_string};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::path::Path;
@@ -437,18 +438,6 @@ fn parse_system_time(value: &str) -> Option<f64> {
     } else {
         magnitude
     })
-}
-
-/// Reads one sysfs attribute as trimmed text. A missing file, an unreadable
-/// one and an empty one are all `None`.
-async fn read_attribute_string(dir: &Path, attribute: &str) -> Option<String> {
-    let value = tokio::fs::read_to_string(dir.join(attribute)).await.ok()?;
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
-}
-
-async fn read_attribute<T: std::str::FromStr>(dir: &Path, attribute: &str) -> Option<T> {
-    read_attribute_string(dir, attribute).await?.parse().ok()
 }
 
 #[cfg(test)]
