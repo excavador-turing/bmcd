@@ -8,9 +8,8 @@
 # and Debian's static busybox, because upstream's is 55 MB of systemd and the
 # BMC has about 24 MB to spare.
 #
-# Needs curl, tar, xz, zstd, cpio, sfdisk, mkfs.fat, mtools, and apt with the
-# arm64 architecture for busybox-static; run.sh runs this in a Debian
-# container that has them.
+# Needs curl, tar, xz, zstd, cpio, sfdisk, mkfs.fat, mtools and dpkg-deb;
+# run.sh runs this in a Debian container that has them.
 #
 #   build.sh [OUT_DIR]      default: ./out/rpiboot-2712
 set -eu
@@ -22,19 +21,25 @@ SHA_BOOTFILES=c51ef4d816bc2968ca5eef215ca58ce8e2cd4d68d75eae58b4d450f1b5d3d2a6
 SHA_BOOT_IMG=e68d4614a0cbdb8404670e350b2ab261f4233dfba5e05e6d7dd691fd33bf254f
 SHA_CONFIG=f74a9db07cd32f418e25754134840b138486e39cda2a4e536042b86c5c67b687
 
+# From snapshot.debian.org, because the Debian mirrors drop a package version
+# once a newer one replaces it.
+BUSYBOX_URL="https://snapshot.debian.org/archive/debian/20261201T000000Z/pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_arm64.deb"
+SHA_BUSYBOX=732c9135564fc71337e0e05fb4da4d11e6c28c1834bce3e405e575afef2a52f5
+
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/out/rpiboot-2712}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-fetch() { # path name sha256
+fetch() { # url name sha256
     echo "fetching $1"
-    curl -fsSL -o "$work/$2" "$BASE/$1"
+    curl -fsSL -o "$work/$2" "$1"
     echo "$3  $work/$2" | sha256sum -c --quiet -
 }
-fetch firmware/bootfiles.bin bootfiles.bin "$SHA_BOOTFILES"
-fetch mass-storage-gadget64/boot.img upstream.img "$SHA_BOOT_IMG"
-fetch mass-storage-gadget64/config.txt config.txt "$SHA_CONFIG"
+fetch "$BASE/firmware/bootfiles.bin" bootfiles.bin "$SHA_BOOTFILES"
+fetch "$BASE/mass-storage-gadget64/boot.img" upstream.img "$SHA_BOOT_IMG"
+fetch "$BASE/mass-storage-gadget64/config.txt" config.txt "$SHA_CONFIG"
+fetch "$BUSYBOX_URL" busybox-static.deb "$SHA_BUSYBOX"
 
 stage="$work/payload"
 mkdir -p "$stage"
@@ -59,9 +64,7 @@ mv "$work/kernel8.img" "$work/boot/"
 # ./init. Static, because PID 1 cannot report that its loader found no
 # libraries: upstream's dynamic busybox ran in a chroot and died with 127 as
 # init, its error lost in the panic that follows.
-(cd "$work" && apt-get download -q=2 busybox-static:arm64)
-busybox_deb=$(ls "$work"/busybox-static_*_arm64.deb)
-dpkg-deb -x "$busybox_deb" "$work/busybox-static"
+dpkg-deb -x "$work/busybox-static.deb" "$work/busybox-static"
 (cd "$work/upstream-root" && zstd -dc "$work/rootfs.cpio.zst" | cpio -idm --quiet)
 kver=$(ls "$work/upstream-root/usr/lib/modules")
 mods="$work/upstream-root/usr/lib/modules/$kver/kernel/drivers/usb"
@@ -111,7 +114,7 @@ mcopy -s -i "$img@@512" "$work/boot/"* ::
 {
     echo "rpiboot-2712 payload for bmcd"
     echo "usbboot $USBBOOT_COMMIT"
-    echo "busybox $(basename "$busybox_deb") $(sha256sum "$busybox_deb" | cut -d' ' -f1)"
+    echo "busybox $(basename "$BUSYBOX_URL") $SHA_BUSYBOX"
     echo "kernel $kver"
     echo
     (cd "$stage" && find . -type f ! -name MANIFEST | sort | xargs sha256sum)
