@@ -59,6 +59,10 @@ CM5 modules and the change that came out of them
   Each goes through the same temp-file, fsync and rename the other persisted
   files already use. The live hostname in `/proc` stays a direct write: it is
   not a file that survives a reboot.
+- **A 401 no longer repeats the bearer token the client sent.** An unknown
+  token used to be interpolated into `error_description` and the body. Both
+  now say `token is not registered`. A header this daemon cannot parse says
+  `malformed Authorization header`.
 
 ## [2.52.1] — 2026-12-18
 

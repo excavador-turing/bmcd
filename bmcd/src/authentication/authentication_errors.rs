@@ -39,9 +39,12 @@ pub enum AuthenticationError {
     #[error("token expired {} ago",
             format_duration(Instant::now().duration_since(*.0)))]
     TokenExpired(Instant),
-    #[error("token {0} is not registered")]
+    /// The token stays in the value for the logs we choose to write. It is
+    /// not part of the message: that message is copied into `WWW-Authenticate`
+    /// and into the 401 body.
+    #[error("token is not registered")]
     NoMatch(String),
-    #[error("cannot parse authorization header: {0}")]
+    #[error("malformed Authorization header")]
     HttpParseError(String),
     #[error("{0} authentication not supported")]
     SchemeNotSupported(String),
@@ -214,5 +217,25 @@ mod tests {
             message.contains(&format_duration(Duration::from_secs(seconds))),
             "{message:?} does not quote {seconds}s"
         );
+    }
+
+    /// The caller's token is not a token this daemon issued, and it must not
+    /// be copied into a header a log would keep.
+    #[test]
+    fn a_401_does_not_repeat_the_callers_token() {
+        let token = "ab\"c\\d";
+        let unknown = SchemedAuthError(
+            Some(Scheme::Bearer),
+            AuthenticationError::NoMatch(token.to_string()),
+        );
+        let challenge = unknown.challenge("bmcd");
+        assert!(!challenge.contains(token), "{challenge}");
+        assert!(challenge.contains("token is not registered"), "{challenge}");
+        assert_eq!(unknown.to_string(), "token is not registered");
+
+        let header = format!("Bearer {token}");
+        let malformed = AuthenticationError::HttpParseError(header);
+        assert_eq!(malformed.to_string(), "malformed Authorization header");
+        assert!(!malformed.to_string().contains(token));
     }
 }
