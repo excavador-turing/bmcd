@@ -726,7 +726,7 @@ mod tests {
         let done = AddressService::load(&dhcp).repair(&resolv).await;
         // `render` is the flat file with the bond executor off. A start
         // rewrites it only when this image would add the bond stanza.
-        assert_eq!(done.resolvers_written, false);
+        assert!(!done.resolvers_written);
         assert_eq!(done.file_rewritten, written != wanted);
         assert_eq!(std::fs::read_to_string(&resolv).unwrap(), "");
         assert_eq!(std::fs::read_to_string(&dhcp).unwrap(), wanted);
