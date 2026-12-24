@@ -18,7 +18,7 @@ use crate::app::bmc_application::NodeInfoUpdate;
 use crate::app::bmc_application::{BmcApplication, UsbConfig};
 use crate::app::bmc_info::{get_fs_stat, get_net_interfaces, get_primary_info, get_storage_info};
 use crate::app::firmware_catalog;
-use crate::app::firmware_info::{get_firmware_slots, FirmwareSlots};
+use crate::app::firmware_info::{get_firmware_slots, FirmwareSlots, Freshness};
 use crate::app::firmware_sources;
 use crate::app::firmware_unstage;
 use crate::app::health_info::get_health;
@@ -946,7 +946,7 @@ async fn install_firmware(query: Query) -> LegacyResponse {
     // The same refusal the transfer endpoint makes, for the same reason:
     // osupdate writes into the volume nextboot points at. Flags first: an
     // unknown `allow_downgrade` must not cancel and then return 400.
-    let slots = get_firmware_slots(firmware_version().await).await;
+    let slots = get_firmware_slots(firmware_version().await, Freshness::Now).await;
     let allow_downgrade = match install_flags_then_unstage(&query, &slots, async {
         firmware_unstage::unstage(&lock)
             .await
@@ -1062,7 +1062,7 @@ fn stage_lock_refusal(error: StageLockError) -> LegacyResponse {
 /// a 400, and this function must not have run: a refusal leaves the staged
 /// update in place.
 async fn unstage_for_force(lock: &StageLock, force: bool) -> Result<(), LegacyResponse> {
-    let slots = get_firmware_slots(firmware_version().await).await;
+    let slots = get_firmware_slots(firmware_version().await, Freshness::Now).await;
     apply_staged_force(&slots, force, async {
         firmware_unstage::unstage(lock)
             .await
@@ -1129,7 +1129,7 @@ async fn unstage_firmware() -> LegacyResponse {
         return LegacyResponse::Error(refusal.status, refusal.message.into());
     }
     drop(lock);
-    json!(get_firmware_slots(firmware_version().await).await).into()
+    json!(get_firmware_slots(firmware_version().await, Freshness::Now).await).into()
 }
 
 /// Whether a newer firmware release exists on either channel.
@@ -1201,7 +1201,7 @@ async fn get_info() -> impl Into<LegacyResponse> {
 /// running firmware upload -- and a client polling an upgrade it started must
 /// keep getting that answer.
 async fn get_firmware_slot_info() -> impl Into<LegacyResponse> {
-    json!(get_firmware_slots(firmware_version().await).await)
+    json!(get_firmware_slots(firmware_version().await, Freshness::Now).await)
 }
 
 /// The condition of the BMC itself: uptime, load, memory, what is left of
