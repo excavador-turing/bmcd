@@ -61,6 +61,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   hash at once. Now one runs at a time and the others wait, at most eight for
   one address; one more is a 429 that says to try again in a second. A check
   that waited is not run if its address has been banned in the meantime.
+- **A settings backup finds SSH keys behind more links.** A `.ssh` link is now
+  followed the way the board follows it: through a link in the middle of its
+  path, and with more `..` than there are directories. The file that an `id_*`
+  link in a `.ssh` directory points at is left out too, whatever its name.
 
 ## [2.53.0] — 2026-12-24
 
