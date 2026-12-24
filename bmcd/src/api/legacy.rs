@@ -420,7 +420,7 @@ async fn dispatch_inner(
         ("update_check", false) => get_update_check().await.into(),
         ("firmware_sources", false) => get_firmware_sources().await.into(),
         ("firmware_sources", true) => set_firmware_sources(query).await,
-        ("firmware_available", false) => get_firmware_available(query).await.into(),
+        ("firmware_available", false) => get_firmware_available(query).await,
         ("firmware_install", true) => install_firmware(query).await,
         ("firmware_unstage", true) => unstage_firmware().await,
         ("ntp", false) => get_ntp().await.into(),
@@ -611,12 +611,16 @@ async fn set_firmware_sources(query: Query) -> LegacyResponse {
 
 /// What every enabled source is offering.
 ///
-/// `refresh=1` skips the cache, which is what a "check now" control needs: a
-/// page that can only report what it thought half an hour ago cannot confirm a
-/// release published since.
-async fn get_firmware_available(query: Query) -> impl Into<LegacyResponse> {
-    let force = query.contains_key("refresh");
-    json!(firmware_catalog::get(force).await)
+/// `refresh=1` (also `true`, `yes`, `on`, or a bare `refresh`) starts a
+/// re-poll behind this answer. The body is still the cached catalogue;
+/// `refreshing` says whether that poll is running. `refresh=0`, `false`,
+/// `no` and `off` do not start one. Omitting `refresh` does not either.
+async fn get_firmware_available(query: Query) -> LegacyResponse {
+    let force = match flag(&query, "refresh") {
+        Ok(force) => force,
+        Err(error) => return error,
+    };
+    json!(firmware_catalog::get(force).await).into()
 }
 
 /// Stages a chosen version from a configured source.
@@ -637,6 +641,9 @@ async fn get_firmware_available(query: Query) -> impl Into<LegacyResponse> {
 /// then stage this (see [`unstage_for_force`]). It used to skip bmcd's own
 /// check and run `tpi-selfupdate`, which has no force option and refused, so
 /// the 409 offered something the daemon then declined (BMC-Firmware#128).
+///
+/// `force` and `allow_downgrade` are read before that cancel. An unknown
+/// value is a 400, and the staged update stays.
 ///
 /// Local candidates do NOT come through here: those are a file that already
 /// exists, and the existing transfer endpoint installs them without a
@@ -662,11 +669,29 @@ async fn install_firmware(query: Query) -> LegacyResponse {
         Err(e) => return stage_lock_refusal(e),
     };
 
-    // The same refusal the transfer endpoint makes, for the same reason:
-    // osupdate writes into the volume nextboot points at.
-    if let Err(refusal) = unstage_for_force(&lock, query.contains_key("force")).await {
-        return refusal;
+    // A local source is a 400 that does not depend on the board. Refuse it
+    // before cancelling, or `force=1` would drop the staged update and then
+    // reject the request.
+    if matches!(source.kind, firmware_sources::SourceKind::Local) {
+        return LegacyResponse::bad_request(
+            "a local image is installed through opt=set&type=firmware with local=1",
+        );
     }
+
+    // The same refusal the transfer endpoint makes, for the same reason:
+    // osupdate writes into the volume nextboot points at. Flags first: an
+    // unknown `allow_downgrade` must not cancel and then return 400.
+    let slots = get_firmware_slots(firmware_version().await).await;
+    let allow_downgrade = match install_flags_then_unstage(&query, &slots, async {
+        firmware_unstage::unstage(&lock)
+            .await
+            .map_err(|refusal| LegacyResponse::Error(refusal.status, refusal.message.into()))
+    })
+    .await
+    {
+        Ok(allow) => allow,
+        Err(error) => return error,
+    };
 
     let mut args: Vec<String> = vec!["--tag".into(), version.clone()];
     match source.kind {
@@ -686,7 +711,7 @@ async fn install_firmware(query: Query) -> LegacyResponse {
     }
     // Installing a version that is not newer is a deliberate act the caller
     // has already been warned about; the updater refuses it otherwise.
-    if query.contains_key("allow_downgrade") {
+    if allow_downgrade {
         args.push("--allow-downgrade".into());
     }
 
@@ -757,28 +782,66 @@ fn stage_lock_refusal(error: StageLockError) -> LegacyResponse {
 /// names the three ways out -- or, with `force`, cancel it first and let the
 /// caller go on to stage the new image.
 ///
-/// `force=1` is "unstage, then install", on both paths, and the two paths
-/// agree because this is the one place that decides it. The alternative -- skip
+/// `force=1` is "unstage, then install", on both paths. They agree because
+/// [`apply_staged_force`] is the one place that decides it: this function for
+/// the upload, [`install_flags_then_unstage`] for `firmware_install`. The
+/// alternative -- skip
 /// the check and write over the staged volume -- is what the upload path used
 /// to do: `osupdate` then removed `rootfs_new` while `nextboot` still pointed
 /// at it, the one moment of the design with nothing sound to boot. If the
 /// install that follows fails, nothing is staged: that is the price of
 /// "replace", and it leaves the board booting what it runs, never an image
 /// that was half written.
+///
+/// Callers read every flag they can before calling this. An unknown value is
+/// a 400, and this function must not have run: a refusal leaves the staged
+/// update in place.
 async fn unstage_for_force(lock: &StageLock, force: bool) -> Result<(), LegacyResponse> {
     let slots = get_firmware_slots(firmware_version().await).await;
+    apply_staged_force(&slots, force, async {
+        firmware_unstage::unstage(lock)
+            .await
+            .map_err(|refusal| LegacyResponse::Error(refusal.status, refusal.message.into()))
+    })
+    .await
+}
+
+/// What [`unstage_for_force`] decides, with the slots and the cancel supplied
+/// by the caller so a test can see whether the cancel ran.
+///
+/// Nothing staged: the cancel is not polled. Something staged and no `force`:
+/// 409, and the cancel is not polled. `force` with something staged: poll it.
+async fn apply_staged_force(
+    slots: &FirmwareSlots,
+    force: bool,
+    unstage: impl std::future::Future<Output = Result<(), LegacyResponse>>,
+) -> Result<(), LegacyResponse> {
     if slots.update_staged != Some(true) {
         return Ok(());
     }
     if !force {
         return Err(LegacyResponse::Error(
             StatusCode::CONFLICT,
-            already_staged_message(&slots).into(),
+            already_staged_message(slots).into(),
         ));
     }
-    firmware_unstage::unstage(lock)
-        .await
-        .map_err(|refusal| LegacyResponse::Error(refusal.status, refusal.message.into()))
+    unstage.await
+}
+
+/// `firmware_install`'s flags, then the cancel [`apply_staged_force`] performs.
+///
+/// An unknown `force` or `allow_downgrade` is a 400 and `unstage` is not
+/// polled, including when `force` itself would have cancelled. A 400 leaves
+/// the staged update in place.
+async fn install_flags_then_unstage(
+    query: &Query,
+    slots: &FirmwareSlots,
+    unstage: impl std::future::Future<Output = Result<(), LegacyResponse>>,
+) -> Result<bool, LegacyResponse> {
+    let force = flag(query, "force")?;
+    let allow_downgrade = flag(query, "allow_downgrade")?;
+    apply_staged_force(slots, force, unstage).await?;
+    Ok(allow_downgrade)
 }
 
 /// Cancels a staged update: the next boot starts the firmware that is
@@ -904,9 +967,7 @@ async fn get_thermal_info() -> impl Into<LegacyResponse> {
 }
 
 async fn reboot(bmc: &BmcApplication, query: Query) -> LegacyResult<()> {
-    bmc.reboot(query.contains_key("fel"))
-        .await
-        .map_err(Into::into)
+    bmc.reboot(flag(&query, "fel")?).await.map_err(Into::into)
 }
 
 async fn reset_node(bmc: &BmcApplication, query: Query) -> LegacyResult<()> {
@@ -1217,7 +1278,7 @@ fn get_sdcard_info() -> LegacyResponse {
 }
 
 async fn set_node1_usb_mode(bmc: &BmcApplication, query: Query) -> LegacyResult<()> {
-    bmc.set_node1_usb_route(query.contains_key("alternative_port"))
+    bmc.set_node1_usb_route(flag(&query, "alternative_port")?)
         .await
         .map_err(Into::into)
 }
@@ -1356,14 +1417,13 @@ async fn handle_transfer_request(
     bmc: web::Data<BmcApplication>,
     query: Query,
 ) -> LegacyResult<String> {
+    let park = flag(&query, "park")?;
     let (process_name, upgrade_command) = match query.get("type").map(|c| c.as_str()) {
         // Park the image instead of installing it: write it to the card and
         // stop. Nothing is staged, so none of the refusals below apply -- a
         // board with an image already armed can still be given another to
         // choose from later.
-        Some("firmware") if query.contains_key("park") => {
-            ("firmware park service".to_string(), UpgradeCommand::OsPark)
-        }
+        Some("firmware") if park => ("firmware park service".to_string(), UpgradeCommand::OsPark),
         Some("firmware") => {
             // One stager at a time (BMC-Firmware#127): taken here, before a
             // byte is sent, and held by the transfer's worker until the image
@@ -1393,7 +1453,15 @@ async fn handle_transfer_request(
             // is not a reboot onto it. It cancels the staged update first
             // (`firmware_unstage`), then stages this one: the same meaning
             // on `firmware_install`.
-            unstage_for_force(&lock, query.contains_key("force")).await?;
+            //
+            // Every flag this request can refuse is read first. `force=1`
+            // with an unknown `skip_crc`, `local` or `sdcard` must be a 400
+            // that leaves the staged update in place, not a cancel followed
+            // by the refusal.
+            let force = flag(&query, "force")?;
+            flag(&query, "skip_crc")?;
+            local_and_sdcard(&query)?;
+            unstage_for_force(&lock, force).await?;
             (
                 "firmware upgrade service".to_string(),
                 UpgradeCommand::OsUpgrade(lock),
@@ -1429,6 +1497,19 @@ async fn handle_transfer_request(
     };
     let json = json!({"handle": handle});
     Ok(json.to_string())
+}
+
+/// `local` and `sdcard` as [`flag`] reads them. Both set is the same 400
+/// either caller already returned; nothing has been cancelled yet.
+fn local_and_sdcard(query: &Query) -> LegacyResult<(bool, bool)> {
+    let local = flag(query, "local")?;
+    let sdcard = flag(query, "sdcard")?;
+    if local && sdcard {
+        return Err(LegacyResponse::bad_request(
+            "`sdcard` and `local` cannot be combined",
+        ));
+    }
+    Ok((local, sdcard))
 }
 
 /// Read a switch-like query parameter.
@@ -1550,7 +1631,7 @@ async fn create_data_transfer_in(
     ))?;
 
     let sha256 = try_map_sha256(query.get("sha256"))?;
-    let local = flag(query, "local")?;
+    let (local, sdcard) = local_and_sdcard(query)?;
     let firmware = query.get("type").map(String::as_str) == Some("firmware");
     let check_name = |name: &str| -> LegacyResult<()> {
         if firmware {
@@ -1560,12 +1641,7 @@ async fn create_data_transfer_in(
         Ok(())
     };
 
-    if flag(query, "sdcard")? {
-        if local {
-            return Err(LegacyResponse::bad_request(
-                "`sdcard` and `local` cannot be combined",
-            ));
-        }
+    if sdcard {
         if is_url(file) {
             return Err(LegacyResponse::bad_request(
                 "`sdcard` takes a path on the microSD card, not a url",
@@ -2541,5 +2617,115 @@ mod test {
             query_param(query, "type"),
             Some("flash" | "firmware")
         ));
+    }
+
+    fn query_of(pairs: &[(&str, &str)]) -> Query {
+        // `Query` is a type alias, so it cannot be used as the constructor.
+        web::Query(
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
+        )
+    }
+
+    /// `0` and `false` used to mean true, because the handler only asked
+    /// whether the key was present.
+    #[test]
+    fn zero_and_false_turn_each_legacy_flag_off() {
+        for name in [
+            "refresh",
+            "force",
+            "allow_downgrade",
+            "fel",
+            "alternative_port",
+            "park",
+        ] {
+            assert!(!flag(&query_of(&[]), name).unwrap(), "{name} absent");
+            for value in ["0", "false", "no", "off", "FALSE"] {
+                assert!(
+                    !flag(&query_of(&[(name, value)]), name).unwrap(),
+                    "{name}={value}"
+                );
+            }
+            for value in ["", "1", "true", "yes", "on", "TRUE"] {
+                assert!(
+                    flag(&query_of(&[(name, value)]), name).unwrap(),
+                    "{name}={value}"
+                );
+            }
+            assert!(flag(&query_of(&[(name, "maybe")]), name).is_err(), "{name}");
+        }
+    }
+
+    /// `merge_body` turns a JSON `false` into the string `false` and leaves
+    /// the key present. `flag` must still read that as false.
+    #[test]
+    fn a_json_false_is_false_after_the_body_is_merged() {
+        let mut params = std::collections::HashMap::new();
+        crate::api::paths::merge_body(
+            &mut params,
+            br#"{"force":false,"allow_downgrade":false,"refresh":false,"fel":false,"alternative_port":false,"park":false}"#,
+            "application/json",
+            None,
+        )
+        .unwrap();
+        let query = web::Query(params);
+        for name in [
+            "force",
+            "allow_downgrade",
+            "refresh",
+            "fel",
+            "alternative_port",
+            "park",
+        ] {
+            assert_eq!(query.get(name).map(String::as_str), Some("false"), "{name}");
+            assert!(!flag(&query, name).unwrap(), "{name}");
+        }
+    }
+
+    /// `force=1` used to cancel the staged update and only then read
+    /// `allow_downgrade`, so an unknown value was a 400 that had already
+    /// dropped the image. The refusal comes first.
+    #[tokio::test]
+    async fn an_invalid_allow_downgrade_does_not_unstage_when_force_is_set() {
+        let slots = slots_with_staged(Some("v2.57.0"));
+        let unstaged = std::sync::atomic::AtomicBool::new(false);
+        let refused = install_flags_then_unstage(
+            &query_of(&[("force", "1"), ("allow_downgrade", "maybe")]),
+            &slots,
+            async {
+                unstaged.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        match refused {
+            Err(LegacyResponse::Error(status, message)) => {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(message, "Invalid `allow_downgrade` value");
+            }
+            other => panic!("expected a 400, got {other:?}"),
+        }
+        assert!(
+            !unstaged.load(std::sync::atomic::Ordering::SeqCst),
+            "a 400 cancelled the staged update"
+        );
+
+        // A value `flag` accepts still cancels. Without this, the assertion
+        // above would pass even if unstage were never called.
+        let unstaged = std::sync::atomic::AtomicBool::new(false);
+        let allowed = install_flags_then_unstage(
+            &query_of(&[("force", "1"), ("allow_downgrade", "0")]),
+            &slots,
+            async {
+                unstaged.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(allowed, Ok(false));
+        assert!(unstaged.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

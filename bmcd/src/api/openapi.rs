@@ -33,17 +33,31 @@ use serde_json::{json, Value};
 /// Parameters this release knows for an operation, by legacy `type` and
 /// method. Anything not listed here is still accepted by the handler; the
 /// spec marks every operation `additionalProperties: true` for that reason.
+///
+/// `park` is not an alias. `opt=set&type=firmware` is the transfer branch,
+/// described by hand in [`flash_path`]: absent, `0`, `false`, `no` and `off`
+/// install the image; a bare key, an empty value, `1`, `true`, `yes` and
+/// `on` park it. Anything else is refused. `force` on that same branch is
+/// described there too, with the same reading as `firmware_install`.
 fn known_params(alias: &Alias) -> &'static [(&'static str, &'static str)] {
     match (alias.ty, alias.method) {
         ("firmware_available", Method::Get) => &[(
             "refresh",
-            "`1` starts a re-poll of every source behind the answer; the answer itself is what was cached",
+            "starts a re-poll behind the cached answer. Absent, `0`, `false`, `no` and `off` do not. A bare key, an empty value, `1`, `true`, `yes` and `on` do. Anything else is refused",
         )],
         ("reset", Method::Post) => &[("node", "1-4")],
+        ("reboot", Method::Post) => &[(
+            "fel",
+            "boot the recovery image. Absent, `0`, `false`, `no` and `off` reboot normally. A bare key, an empty value, `1`, `true`, `yes` and `on` select it. Anything else is refused",
+        )],
         ("usb", Method::Post) => &[
             ("node", "1-4: which node the bus is routed to"),
             ("mode", "0 host, 1 device, 2 flash"),
         ],
+        ("usb_node1", Method::Post) => &[(
+            "alternative_port",
+            "routes node 1's USB to the alternative port. Absent, `0`, `false`, `no` and `off` do not. A bare key, an empty value, `1`, `true`, `yes` and `on` do. Anything else is refused",
+        )],
         ("usb_boot", Method::Post) | ("node_to_msd", Method::Post) => &[("node", "1-4")],
         ("cooling", Method::Post) => &[("device", "as reported by GET /cooling"), ("speed", "a step, 0 to max_speed")],
         ("hostname", Method::Post) => &[("name", "one DNS label: letters, digits, hyphens; no dots")],
@@ -53,8 +67,8 @@ fn known_params(alias: &Alias) -> &'static [(&'static str, &'static str)] {
         ("firmware_install", Method::Post) => &[
             ("source", "a source id from GET /firmware/sources"),
             ("version", "a version that source offers"),
-            ("force", "`1` cancels an update that is already staged (as `POST /firmware/unstage` does) and then stages this one; without it a staged update is a 409"),
-            ("allow_downgrade", "`1` for a version that is not newer than the running one"),
+            ("force", "cancels a staged update and then stages this one. Absent, `0`, `false`, `no` and `off` leave a staged update as a 409. A bare key, an empty value, `1`, `true`, `yes` and `on` cancel it. Anything else is refused"),
+            ("allow_downgrade", "installs a version that is not newer. Absent, `0`, `false`, `no` and `off` refuse it. A bare key, an empty value, `1`, `true`, `yes` and `on` allow it. Anything else is refused"),
         ],
         ("power", Method::Post) => &[
             ("node1", "0 or 1"),
@@ -346,7 +360,8 @@ fn flash_path() -> Value {
             progress is `GET /api/bmc?opt=get&type=flash`. The image comes from one of: \
             `sdcard` (a file on the microSD card), `local` (an absolute path on the BMC), \
             an `http…` `file` (the BMC downloads it), or an upload to `/api/bmc/upload/{handle}` \
-            with `length`. `type=firmware` takes the same image parameters. A refusal is \
+            with `length`. `type=firmware` takes the same image parameters, plus `park` and \
+            `force` (see those parameters: `0` and `false` are false). A refusal is \
             `{\"response\":[{\"result\":\"…\"}]}` with status 400 (bad or conflicting \
             parameter) or 411 (an upload without `length`).",
         "parameters": [
@@ -368,6 +383,13 @@ fn flash_path() -> Value {
             param("skip_crc", "Skip verifying the written image. Skipped when present with \
                 an empty value or `1`, `true`, `yes`, `on` (any case); verified when absent or \
                 `0`, `false`, `no`, `off`. Any other value is 400 `Invalid `skip_crc` value`."),
+            param("force", "On `type=firmware`, when the image is installed rather than parked: \
+                cancels a staged update and then stages this one. Absent, `0`, `false`, `no` and \
+                `off` leave a staged update as a 409. A bare key, an empty value, `1`, `true`, \
+                `yes` and `on` cancel it. Anything else is refused."),
+            param("park", "On `type=firmware`, writes the image to the card and does not stage it. \
+                Absent, `0`, `false`, `no` and `off` install it. A bare key, an empty value, `1`, \
+                `true`, `yes` and `on` park it. Anything else is refused."),
         ],
         "responses": {
             "200": { "description": "`{\"handle\": N}`",
@@ -1422,6 +1444,35 @@ mod tests {
     #[test]
     fn the_document_is_openapi_3_1() {
         assert_eq!(document()["openapi"], "3.1.0");
+    }
+
+    /// `park` lives on the hand-written transfer operation. `alternative_port`
+    /// lives on `usb_node1`. Both say what [`crate::api::legacy`] `flag` does:
+    /// `0` and `false` are false.
+    #[test]
+    fn park_and_alternative_port_are_documented_as_flags() {
+        let doc = document();
+        let says_zero_and_false = |description: &str, name: &str| {
+            assert!(
+                description.contains("`0`") && description.contains("`false`"),
+                "{name}: {description}"
+            );
+        };
+
+        let alternative = doc["paths"]["/api/bmc/usb/node1"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["alternative_port"]["description"]
+            .as_str()
+            .expect("alternative_port");
+        says_zero_and_false(alternative, "alternative_port");
+
+        let parameters = doc["paths"]["/api/bmc"]["post"]["parameters"]
+            .as_array()
+            .expect("transfer parameters");
+        let park = parameters
+            .iter()
+            .find(|param| param["name"] == "park")
+            .expect("park");
+        says_zero_and_false(park["description"].as_str().expect("park text"), "park");
     }
 
     /// The one that stops the undescribed list growing by accident.

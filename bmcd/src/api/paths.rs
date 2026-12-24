@@ -235,6 +235,13 @@ pub(crate) static ALIASES: &[Alias] = &[
     },
     Alias {
         method: Method::Post,
+        path: "/usb/node1",
+        ty: "usb_node1",
+        document_param: None,
+        summary: "Route node 1's USB to the alternative port",
+    },
+    Alias {
+        method: Method::Post,
         path: "/usb-boot",
         ty: "usb_boot",
         document_param: None,
@@ -384,7 +391,7 @@ async fn handle(
 /// The URL's parameters win on a clash: they are what the client put in the
 /// address, and a body silently overriding them is the kind of surprise that
 /// takes an afternoon to find.
-fn merge_body(
+pub(crate) fn merge_body(
     params: &mut HashMap<String, String>,
     body: &[u8],
     content_type: &str,

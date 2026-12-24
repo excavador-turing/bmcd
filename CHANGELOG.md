@@ -45,6 +45,15 @@ CM5 modules and the change that came out of them
   dropped after 60 seconds of quiet, and the map stops at 1024 addresses. An
   unknown username is hashed against a fixed dummy, so the refusal is not
   faster than a real account.
+- **`force`, `allow_downgrade`, `refresh`, `fel`, `alternative_port` and
+  `park` follow `0` and `false`.** They used to be true whenever the key was
+  present, so `allow_downgrade=0` installed a downgrade and `force=0`
+  discarded a staged update. `0`, `false`, `no` and `off` are now false. A
+  value the reader does not know is refused before `force` cancels a staged
+  update, so that refusal leaves the update in place. Omitting the key stays
+  false. `park` is described on the firmware upload, and `alternative_port`
+  on `POST /api/bmc/usb/node1` (the existing `type=usb_node1` call), the same
+  way: `0` and `false` are false.
 
 ## [2.52.1] — 2026-12-18
 
