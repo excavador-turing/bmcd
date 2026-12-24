@@ -30,14 +30,21 @@ CM5 modules and the change that came out of them
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
 
-
 ### Fixed
+
 - **A password change rejects a newline, a carriage return, a colon or a NUL
   in the account name or the new password.** Those characters are how a
   second line reaches `chpasswd`. The current password is checked with the
   same validator as a login, so an empty, locked or unreadable hash is a
   failure. A wrong current password is counted against the caller's address
   and against the actor, on the same ban as a failed login.
+- **Login failures share one budget across source addresses.** Each address
+  still has its own counter. A second counter, four times that limit, counts
+  every failure and is not cleared when someone else logs in. Entries whose
+  ban has passed are dropped, a run of failures that never reached a ban is
+  dropped after 60 seconds of quiet, and the map stops at 1024 addresses. An
+  unknown username is hashed against a fixed dummy, so the refusal is not
+  faster than a real account.
 
 ## [2.52.1] — 2026-12-18
 

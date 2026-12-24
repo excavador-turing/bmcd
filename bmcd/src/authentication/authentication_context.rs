@@ -165,11 +165,12 @@ where
                 "basic authentication formatted wrong".to_string(),
             ));
         };
-        let hash = self.password_hash(peer, user)?;
+        let lookup = self.password_hash(peer, user)?;
         Ok(PendingAuthorization::Password {
             username: user.to_string(),
             password: pass.to_string(),
-            hash,
+            hash: lookup.hash,
+            known: lookup.known,
         })
     }
 
@@ -214,7 +215,16 @@ where
         peer: &str,
         username: String,
         outcome: Result<(), AuthenticationError>,
+        known: bool,
     ) -> Result<Actor, SchemedAuthError> {
+        // An unknown name was hashed against a fixed dummy so the check takes
+        // as long as a real one. The dummy's result is discarded: matching it
+        // does not make the name real.
+        let outcome = if known {
+            outcome
+        } else {
+            Err(AuthenticationError::IncorrectCredentials)
+        };
         self.record_password_check(peer, outcome)
             .map(|()| Actor::User {
                 name: username,
@@ -313,7 +323,8 @@ where
                 username,
                 password,
                 hash,
-            } => self.finish_basic(peer, username, P::validate(&hash, &password)),
+                known,
+            } => self.finish_basic(peer, username, P::validate(&hash, &password), known),
         }
     }
 
@@ -324,22 +335,25 @@ where
 
     /// The stored hash for `username`, after the ban check.
     ///
-    /// An unknown user is penalised here. The password check itself is the
-    /// caller's, so `sha512_crypt` does not run while the authentication
-    /// mutex is held.
+    /// An unknown name comes back as [`PasswordLookup::known`] `false` with
+    /// [`UNKNOWN_USER_HASH`], and is not penalised here. The caller runs
+    /// `crypt` against that hash outside this mutex and then records a wrong
+    /// password, so the refusal is not faster than a real account.
     pub fn password_hash(
         &mut self,
         peer: &str,
         username: &str,
-    ) -> Result<String, AuthenticationError> {
+    ) -> Result<PasswordLookup, AuthenticationError> {
         self.ban_patrol.patrole_ban(peer)?;
         match self.passwds.get(username) {
-            Some(hash) => Ok(hash.clone()),
-            None => Err(self
-                .ban_patrol
-                .penalize(peer)
-                .err()
-                .unwrap_or(AuthenticationError::IncorrectCredentials)),
+            Some(hash) => Ok(PasswordLookup {
+                hash: hash.clone(),
+                known: true,
+            }),
+            None => Ok(PasswordLookup {
+                hash: UNKNOWN_USER_HASH.to_string(),
+                known: false,
+            }),
         }
     }
 
@@ -382,8 +396,13 @@ where
         body: &[u8],
     ) -> Result<Session, AuthenticationError> {
         let (username, password) = Self::credentials_from_body(body)?;
-        let hash = self.password_hash(peer, &username)?;
-        let outcome = P::validate(&hash, &password);
+        let lookup = self.password_hash(peer, &username)?;
+        let outcome = P::validate(&lookup.hash, &password);
+        let outcome = if lookup.known {
+            outcome
+        } else {
+            Err(AuthenticationError::IncorrectCredentials)
+        };
         self.establish_session(peer, username, outcome).await
     }
 }
@@ -398,7 +417,22 @@ pub enum PendingAuthorization {
         username: String,
         password: String,
         hash: String,
+        /// False when `hash` is [`UNKNOWN_USER_HASH`] rather than a shadow entry.
+        known: bool,
     },
+}
+
+/// SHA-512 crypt of the string `not-a-real-password`, salt `dummydummy`.
+///
+/// Not a credential. An unknown login name is verified against this so the
+/// work is the same as a name that has a hash, and the result is then ignored.
+pub const UNKNOWN_USER_HASH: &str = "$6$dummydummy$BqUtvE7fR3uVUc1VkSJdJPA7V7HvjoKo/K9VU3cOavalarl1U8CUk6/G18p7Oq2QzNMD0hC0pRqwXaFXhZYGP1";
+
+/// What [`AuthenticationContext::password_hash`] found.
+pub struct PasswordLookup {
+    pub hash: String,
+    /// `false` for a name that is not in the shadow cache.
+    pub known: bool,
 }
 
 /// Who a request is, for the audit line.
@@ -664,5 +698,45 @@ pub mod tests {
         assert!(context
             .password_guess_allowed("10.0.0.1:1", "other")
             .is_err());
+    }
+
+    #[test]
+    fn an_unknown_name_is_given_the_dummy_hash() {
+        let mut context = build_test_context(Vec::new(), Vec::new());
+        let lookup = context.password_hash("peer", "nobody").unwrap();
+        assert!(!lookup.known);
+        assert_eq!(lookup.hash, UNKNOWN_USER_HASH);
+    }
+
+    /// The dummy is a real `$6$` SHA-512 crypt, so `crypt` does the same work
+    /// it does for a shadow entry. A password that matches that crypt is still
+    /// refused, and the miss counts.
+    #[test]
+    fn the_dummy_hash_is_run_and_a_match_is_discarded_and_counted() {
+        let mut context = build_test_context(Vec::new(), Vec::new());
+        // One counted miss is enough to observe: it crosses straight into a ban.
+        context.ban_patrol = BanPatrol::new(1);
+
+        let lookup = context.password_hash("peer", "nobody").unwrap();
+        assert!(!lookup.known);
+        assert!(lookup.hash.starts_with("$6$"));
+        assert_eq!(lookup.hash, UNKNOWN_USER_HASH);
+        // `Ok` means `crypt` read the hash and the password matched it. A
+        // weakened stand-in (`!`, `*`, or a string crypt cannot read) cannot
+        // produce this.
+        assert_eq!(
+            UnixValidator::validate(&lookup.hash, "not-a-real-password"),
+            Ok(())
+        );
+
+        let refused = context.finish_basic("peer", "nobody".to_string(), Ok(()), false);
+        assert!(matches!(
+            refused.unwrap_err().1,
+            AuthenticationError::ExceededAllowedAttempts(_)
+        ));
+        assert!(matches!(
+            context.password_hash("peer", "nobody"),
+            Err(AuthenticationError::ExceededAllowedAttempts(_))
+        ));
     }
 }

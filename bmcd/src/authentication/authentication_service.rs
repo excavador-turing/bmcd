@@ -240,11 +240,15 @@ where
                     username,
                     password,
                     hash,
+                    known,
                 }) => {
                     let outcome =
                         AuthenticationContext::<UnixValidator>::check_password(hash, password)
                             .await;
-                    context.lock().await.finish_basic(&peer, username, outcome)
+                    context
+                        .lock()
+                        .await
+                        .finish_basic(&peer, username, outcome, known)
                 }
                 Err(e) => Err(e),
             };
@@ -350,10 +354,10 @@ async fn authentication_request<B>(
         };
 
     // Hash lookup and the ban check are the map. The crypt is not.
-    let hash = {
+    let lookup = {
         let mut context = context.lock().await;
         match context.password_hash(peer, &username) {
-            Ok(hash) => hash,
+            Ok(lookup) => lookup,
             Err(error) => {
                 return match error.retry_after() {
                     Some(seconds) => too_many_requests_response(request.request(), seconds, error),
@@ -362,7 +366,13 @@ async fn authentication_request<B>(
             }
         }
     };
-    let outcome = AuthenticationContext::<UnixValidator>::check_password(hash, password).await;
+    let outcome =
+        AuthenticationContext::<UnixValidator>::check_password(lookup.hash, password).await;
+    let outcome = if lookup.known {
+        outcome
+    } else {
+        Err(AuthenticationError::IncorrectCredentials)
+    };
 
     let response = {
         let mut context = context.lock().await;
@@ -438,8 +448,8 @@ fn forbidden_response<B, E: ToString>(
 /// A ban is not a statement about the credential offered -- `patrole_ban` runs
 /// before anything is read -- and reporting it as one is what made this worth
 /// fixing: the web interface showed "Invalid username or password" to someone
-/// whose password was correct, so they went on trying, and the first attempt
-/// after each ban lapses doubles the next one.
+/// whose password was correct, so they went on trying. Expiry deletes the
+/// attempt count, so a lapsed ban is a fresh budget.
 ///
 /// So it gets its own status, and `Retry-After` in delta-seconds so a client
 /// can wait rather than guess. Deliberately no `WWW-Authenticate`: a challenge
