@@ -10,6 +10,58 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Thank you, Ayuei ([@Ayuei](https://github.com/Ayuei)), for the
+flashing of a CM5 ([#69](https://github.com/excavador-turing/bmcd/pull/69)) and
+the fix to the restart of the daemon on a v2.4 board
+([#67](https://github.com/excavador-turing/bmcd/pull/67)). Thank you, adberger
+([@adberger](https://github.com/adberger)), for testing both on a v2.4 board,
+for the pinned payload build, and for
+[#136](https://github.com/excavador-turing/bmcd/pull/136).
+
+### Added
+
+- **A CM5 can be flashed.** A module whose ROM answers as `0a5c:2712` (BCM2712)
+  used to time out with "the module's USB boot device ... did not appear":
+  only the BCM2711's `0a5c:2711` was recognised, and `rustpiboot` knows no
+  BCM2712. The new `rpiboot-2712` backend speaks Raspberry Pi's `usbboot`
+  protocol itself: `bootcode5.bin` to the ROM, then a file server that looks up
+  what the bootloader asks for instead of answering with one embedded file.
+  The module boots a ramdisk that exports its eMMC as USB mass storage, which
+  is found as SCSI vendor `mmcblk0` on the node's port. Flashing and
+  `advanced msd` both work this way. The module is followed through each
+  re-enumeration by its port chain, never by bus or by "the first BCM2712".
+- **`tools/cm5-payload`** builds and installs what a CM5 boots, from
+  Raspberry Pi's `usbboot` at a pinned commit, checked by sha256, with a
+  ramdisk of Debian's static busybox rebuilt around a small `init`. It is
+  about 12 MB, too much for the firmware image, so it lives on the overlay at
+  `/mnt/overlay/rpiboot-2712`. Without it a CM5 flash fails naming the missing
+  files; a CM4 needs none of it. Verified on a v2.4 board: two CM5s flashed,
+  eMMC exposed 14 s after power-on.
+  adberger ([@adberger](https://github.com/adberger)) repeated it on another
+  v2.4 board, where the payload also outlived a firmware update. Not tested: a
+  v2.5 board, a CM5 Lite, and a module with secure boot, which is not supported.
+
+### Changed
+
+- **The boot device timeout names `0a5c:2712`** alongside the Rockchip and
+  BCM2711 IDs.
+
+### Fixed
+
+- **Restarting the daemon on a v2.4 board no longer power-cycles every node.**
+  A v2.4 board has no latch to read back, so the daemon requested the four
+  enable lines at 0, which cut the power of every running node, then read them
+  as all off, took that for a cold boot and switched the persisted nodes back
+  on. It now requests the lines at what the kernel's node power devices
+  (`/sys/bus/platform/devices/nodeN-power/state`) were last set to: the state
+  the previous daemon left. This is the v2.4 half of #58, which did the same
+  for latching boards from the latch shadow. If a device cannot be read, the
+  daemon logs an error and requests the lines at 0 as before, which cuts the
+  power of running nodes. With the firmware's kexec reboot a node also keeps
+  running through a reboot of the BMC, an update included: tested on a v2.4
+  board with one CM5. A reset through U-Boot still powers the modules down
+  there; the persisted state is then restored as before.
+
 ## [2.54.0] — 2026-12-24
 
 ### Changed
