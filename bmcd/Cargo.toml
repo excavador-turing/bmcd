@@ -14,7 +14,7 @@ actix-files = "0.6.6"
 # built by hand in `main.rs`: `HttpServer::bind_openssl()` discards the
 # acceptor's ALPN configuration, so the `HttpService` it would have assembled
 # is assembled directly instead.
-actix-http = { version = "3.11.2", features = ["openssl"] }
+actix-http = { version = "3.21.3", features = ["openssl"] }
 actix-multipart = "0.7.2"
 actix-service = "2.0.3"
 # Named explicitly so `on_connect_ext` can be given the concrete stream type
