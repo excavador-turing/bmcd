@@ -16,6 +16,7 @@ use super::authentication_errors::SchemedAuthError;
 use super::ban_patrol::BanPatrol;
 use super::passwd_validator::PasswordValidator;
 use super::passwd_validator::UnixValidator;
+use super::passwd_validator::UNKNOWN_USER_HASH;
 use base64::{engine::general_purpose, Engine as _};
 use rand::distr::Alphanumeric;
 use rand::rng;
@@ -121,7 +122,9 @@ where
         peer: &str,
         token: &str,
     ) -> Result<String, AuthenticationError> {
-        self.ban_patrol.patrole_ban(peer)?;
+        // This address's own ban only. The shared budget is there for password
+        // guesses and anybody can spend it, so it must not end a session.
+        self.ban_patrol.patrole_key(peer)?;
 
         // An unknown token is refused but not penalised. The store is in
         // memory, so a restart forgets every session, and an expired token is
@@ -259,7 +262,7 @@ where
         actor: &str,
     ) -> Result<(), AuthenticationError> {
         self.ban_patrol.patrole_ban(peer)?;
-        self.ban_patrol.patrole_ban(&Self::actor_penalty_key(actor))
+        self.ban_patrol.patrole_key(&Self::actor_penalty_key(actor))
     }
 
     /// Count a wrong current password against the peer and against the actor.
@@ -268,14 +271,27 @@ where
     /// so the actor cannot continue from a fresh address on the next try.
     /// `Ok` means the guess was counted and neither key is banned yet. One
     /// call into the patrol: the two keys are one attempt.
+    ///
+    /// The bans are read again first. The hash runs with the lock released, so
+    /// a burst of parallel changes all pass the first check; counting each of
+    /// them would double the ban once per request, up to 17 hours. A guess
+    /// that finishes under a standing ban hears the ban and nothing else.
     pub fn note_wrong_password(
         &mut self,
         peer: &str,
         actor: &str,
     ) -> Result<(), AuthenticationError> {
+        self.password_guess_allowed(peer, actor)?;
         let actor_key = Self::actor_penalty_key(actor);
         self.ban_patrol
             .penalize_attempt(&[peer, actor_key.as_str()])
+    }
+
+    /// The password was changed: what this caller mistyped on the way is
+    /// forgiven, for the address and for the actor.
+    pub fn password_change_succeeded(&mut self, peer: &str, actor: &str) {
+        self.ban_patrol.clear_penalties(peer);
+        self.ban_patrol.forget(&Self::actor_penalty_key(actor));
     }
 
     /// The ban and penalty bookkeeping for a finished password check.
@@ -421,12 +437,6 @@ pub enum PendingAuthorization {
         known: bool,
     },
 }
-
-/// SHA-512 crypt of the string `not-a-real-password`, salt `dummydummy`.
-///
-/// Not a credential. An unknown login name is verified against this so the
-/// work is the same as a name that has a hash, and the result is then ignored.
-pub const UNKNOWN_USER_HASH: &str = "$6$dummydummy$BqUtvE7fR3uVUc1VkSJdJPA7V7HvjoKo/K9VU3cOavalarl1U8CUk6/G18p7Oq2QzNMD0hC0pRqwXaFXhZYGP1";
 
 /// What [`AuthenticationContext::password_hash`] found.
 pub struct PasswordLookup {
@@ -698,6 +708,53 @@ pub mod tests {
         assert!(context
             .password_guess_allowed("10.0.0.1:1", "other")
             .is_err());
+    }
+
+    /// Misses that finish under a ban are refused, not counted, and a change
+    /// that succeeds forgives the address and the actor.
+    #[test]
+    fn a_miss_under_a_ban_does_not_extend_it_and_a_success_clears_both_keys() {
+        let mut context = context_with_attempts(2);
+        for _ in 0..30 {
+            let _ = context.note_wrong_password("10.0.0.1", "ada");
+        }
+        for actor in ["ada", "bea"] {
+            let wait = context
+                .password_guess_allowed("10.0.0.1", actor)
+                .unwrap_err()
+                .retry_after()
+                .unwrap();
+            assert!(wait <= 60, "{wait}");
+        }
+
+        context.password_change_succeeded("10.0.0.1", "ada");
+        assert!(context.password_guess_allowed("10.0.0.1", "ada").is_ok());
+        assert!(
+            context.note_wrong_password("10.0.0.1", "ada").is_ok(),
+            "both counts start again"
+        );
+    }
+
+    /// Anybody who can reach the board can spend the shared budget. That must
+    /// not end a session, and the address that holds one may still log in.
+    #[tokio::test]
+    async fn the_shared_budget_does_not_refuse_a_session() {
+        let mut context = context_with_attempts(5);
+        context
+            .token_store
+            .insert("token".into(), ("root".into(), Instant::now()));
+        for i in 0..5 {
+            for _ in 0..5 {
+                let _ = context.ban_patrol.penalize(&format!("198.51.100.{i}"));
+            }
+        }
+        assert!(context.password_hash("192.0.2.1", "root").is_err());
+        assert!(context
+            .authorize_request("192.0.2.1", "Bearer token")
+            .await
+            .is_ok());
+        assert!(context.password_hash("192.0.2.1", "root").is_ok());
+        assert!(context.password_hash("192.0.2.2", "root").is_err());
     }
 
     #[test]

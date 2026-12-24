@@ -138,6 +138,14 @@ impl LinuxAuthenticator {
         self.context.lock().await.note_wrong_password(peer, actor)
     }
 
+    /// A password change went through: forget this caller's misses.
+    pub async fn password_change_succeeded(&self, peer: &str, actor: &str) {
+        self.context
+            .lock()
+            .await
+            .password_change_succeeded(peer, actor);
+    }
+
     /// The shadow file a password change reads.
     pub fn shadow_file(&self) -> &Path {
         &self.shadow_file

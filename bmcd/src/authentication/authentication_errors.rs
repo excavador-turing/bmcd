@@ -46,7 +46,9 @@ pub enum AuthenticationError {
     NoMatch(String),
     #[error("malformed Authorization header")]
     HttpParseError(String),
-    #[error("{0} authentication not supported")]
+    /// The scheme is the first word of a header the caller wrote, and a bare
+    /// token is a header of one or more words. Not repeated either.
+    #[error("authentication scheme not supported")]
     SchemeNotSupported(String),
     #[error("no authorization header provided")]
     Empty,
@@ -237,5 +239,8 @@ mod tests {
         let malformed = AuthenticationError::HttpParseError(header);
         assert_eq!(malformed.to_string(), "malformed Authorization header");
         assert!(!malformed.to_string().contains(token));
+
+        let scheme = AuthenticationError::SchemeNotSupported(token.to_string());
+        assert_eq!(scheme.to_string(), "authentication scheme not supported");
     }
 }

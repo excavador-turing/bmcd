@@ -37,7 +37,7 @@
 use crate::api::into_legacy_response::LegacyResponse;
 use crate::authentication::authentication_context::{Actor, AuthenticationContext};
 use crate::authentication::authentication_errors::AuthenticationError;
-use crate::authentication::passwd_validator::UnixValidator;
+use crate::authentication::passwd_validator::{UnixValidator, UNKNOWN_USER_HASH};
 use crate::config::{self, AccessOverrides};
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use openssl::x509::X509;
@@ -323,19 +323,13 @@ async fn set_password(
         return refusal_for_guess(error);
     }
 
-    let Some(hash) = shadow_hash(auth.shadow_file(), &body.username) else {
-        // Deliberately the same refusal as a wrong password. Which local
-        // accounts exist is not something a guess loop should learn here.
-        // It is still a guess, so it counts.
-        tracing::warn!(
-            "refused a password change for {}: no such account (asked by {})",
-            body.username,
-            actor
-        );
-        return match auth.note_wrong_password(&peer, &actor).await {
-            Ok(()) => Err(wrong_password()),
-            Err(error) => refusal_for_guess(error),
-        };
+    // A name that is not there is checked against a fixed hash and refused
+    // like a wrong password, in the same words and the same time. Which local
+    // accounts exist is not something a guess loop should learn here. It is
+    // still a guess, so it counts.
+    let (hash, known) = match shadow_hash(auth.shadow_file(), &body.username) {
+        Some(hash) => (hash, true),
+        None => (UNKNOWN_USER_HASH.to_string(), false),
     };
 
     // The login validator: an empty, `!` or `*` hash is a failure, a crypt
@@ -344,12 +338,29 @@ async fn set_password(
     let outcome =
         AuthenticationContext::<UnixValidator>::check_password(hash, body.current_password.clone())
             .await;
+    let outcome = if known {
+        outcome
+    } else {
+        Err(AuthenticationError::IncorrectCredentials)
+    };
     match outcome {
-        Ok(()) => {}
+        // The lock was free while the hash ran, so parallel guesses may have
+        // banned this caller since. Then the answer is the ban, as it is for a
+        // login: otherwise a burst learns which of its guesses was right.
+        Ok(()) => {
+            if let Err(error) = auth.password_guess_allowed(&peer, &actor).await {
+                return refusal_for_guess(error);
+            }
+        }
         Err(AuthenticationError::IncorrectCredentials) => {
             tracing::warn!(
-                "refused a password change for {}: current password wrong (asked by {})",
+                "refused a password change for {}: {} (asked by {})",
                 body.username,
+                if known {
+                    "current password wrong"
+                } else {
+                    "no such account"
+                },
                 actor
             );
             return match auth.note_wrong_password(&peer, &actor).await {
@@ -395,6 +406,7 @@ async fn set_password(
             // includes the caller's own: it signs in again with the new
             // password, and the API text says so.
             auth.clear_sessions().await;
+            auth.password_change_succeeded(&peer, &actor).await;
             tracing::info!(
                 "password changed for {} by {}",
                 body.username,
@@ -830,6 +842,40 @@ mod tests {
             "the current password is wrong"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A burst of changes that all passed the first check. Counting each one
+    /// doubled the ban per request; a guess that ends under a ban is refused
+    /// without being counted, and a right one is refused with it.
+    #[actix_web::test]
+    async fn a_burst_of_password_changes_does_not_stack_the_ban() {
+        let dir = scratch("burst");
+        let hash = pwhash::sha512_crypt::hash_with("$6$saltsalt$", "current-secret").unwrap();
+        let shadow = write_shadow(&dir, &hash);
+        let auth = authenticator(5, &shadow);
+        let burst = (0..30).map(|_| {
+            set_password(
+                request_as("10.0.0.1:1", "ada"),
+                password_change("bmcd-pwtest", "not-the-current", REPLACEMENT),
+                auth.clone(),
+            )
+        });
+        let banned = futures::future::join_all(burst)
+            .await
+            .into_iter()
+            .filter_map(Result::ok)
+            .inspect(|response| assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS))
+            .count();
+        assert_eq!(banned, 26, "the fifth miss is the ban, the rest hear it");
+
+        let wait = auth
+            .password_guess_allowed("10.0.0.1", "ada")
+            .await
+            .expect_err("banned")
+            .retry_after()
+            .expect("a ban");
+        assert!(wait <= 60, "one ban of a minute, not {wait} s");
         std::fs::remove_dir_all(&dir).ok();
     }
 
