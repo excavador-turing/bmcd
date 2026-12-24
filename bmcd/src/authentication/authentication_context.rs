@@ -18,9 +18,6 @@ use super::passwd_validator::PasswordValidator;
 use super::passwd_validator::UnixValidator;
 use super::passwd_validator::UNKNOWN_USER_HASH;
 use base64::{engine::general_purpose, Engine as _};
-use rand::distr::Alphanumeric;
-use rand::rng;
-use rand::Rng;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -385,11 +382,7 @@ where
     ) -> Result<Session, AuthenticationError> {
         self.record_password_check(peer, outcome)?;
 
-        let token: String = rng()
-            .sample_iter(&Alphanumeric)
-            .take(64)
-            .map(char::from)
-            .collect();
+        let token = super::secret::alphanumeric(64);
         self.new_and_remove_expired_tokens(token.clone(), username.clone())
             .await;
 
@@ -468,6 +461,17 @@ impl std::fmt::Display for Actor {
             Actor::Loopback => write!(f, "loopback (local token)"),
             Actor::User { name, scheme } => write!(f, "{} ({})", name, scheme),
         }
+    }
+}
+
+/// The short name an audit line uses. A request that carries no actor is
+/// `unattributed`. Display stays the longer form; this is the one the
+/// confirm and TLS handlers share.
+pub fn actor_label(actor: Option<&Actor>) -> String {
+    match actor {
+        Some(Actor::User { name, .. }) => name.clone(),
+        Some(Actor::Loopback) => "loopback".to_string(),
+        None => "unattributed".to_string(),
     }
 }
 

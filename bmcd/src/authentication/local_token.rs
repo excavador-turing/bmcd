@@ -19,8 +19,6 @@
 //! and it is accepted only from a loopback peer. It never expires and a
 //! password change does not drop it; a restart replaces it.
 
-use rand::distr::Alphanumeric;
-use rand::Rng;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -33,11 +31,7 @@ pub const LOCAL_TOKEN_FILE: &str = "local-token";
 
 /// 64 random alphanumerics, the same shape as a session token.
 pub fn generate() -> String {
-    rand::rng()
-        .sample_iter(&Alphanumeric)
-        .take(64)
-        .map(char::from)
-        .collect()
+    super::secret::alphanumeric(64)
 }
 
 /// Write `token` to `dir/local-token`: the directory 0700, the file 0600,
@@ -64,12 +58,7 @@ pub fn write(dir: &Path, token: &str) -> io::Result<PathBuf> {
 
 /// Equal in time independent of where the strings first differ.
 pub fn matches(expected: &str, candidate: &str) -> bool {
-    expected.len() == candidate.len()
-        && expected
-            .bytes()
-            .zip(candidate.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+    super::secret::constant_time_eq(expected, candidate)
 }
 
 #[cfg(test)]

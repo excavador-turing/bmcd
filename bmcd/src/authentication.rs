@@ -20,5 +20,6 @@ pub mod linux_authenticator;
 pub mod local_token;
 pub mod passwd_validator;
 pub mod request_policy;
+pub mod secret;
 pub mod verified_proxy;
 pub mod websocket_subprotocol;

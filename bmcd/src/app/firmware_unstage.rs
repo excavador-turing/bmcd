@@ -56,17 +56,17 @@ pub async fn unstage_with(mut command: Command, lock: &StageLock) -> Result<(), 
     let program = command.get_program().to_string_lossy().into_owned();
     lock.mark_held(&mut command);
 
-    let output = tokio::task::spawn_blocking(move || command.output()).await;
-    match output {
-        Ok(Ok(output)) => interpret(
+    match crate::app::selfupdate::run_task(command, None).await {
+        Ok(Some(output)) => interpret(
             output.status.code(),
             &String::from_utf8_lossy(&output.stderr),
         ),
-        Ok(Err(e)) => Err(UnstageRefusal {
+        Ok(None) => unreachable!("unstage has no deadline"),
+        Err(crate::app::selfupdate::TaskError::Spawn(e)) => Err(UnstageRefusal {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("cannot run {program}: {e}"),
         }),
-        Err(e) => Err(UnstageRefusal {
+        Err(crate::app::selfupdate::TaskError::Join(e)) => Err(UnstageRefusal {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("unstage task failed: {e}"),
         }),
@@ -81,12 +81,14 @@ pub async fn unstage_with(mut command: Command, lock: &StageLock) -> Result<(), 
 /// failure of the board's own machinery (500), not the caller's mistake.
 fn interpret(code: Option<i32>, stderr: &str) -> Result<(), UnstageRefusal> {
     let last_line = || {
-        stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .map(|line| line.trim().trim_start_matches("osunstage: ").to_string())
-            .unwrap_or_else(|| "no output".to_string())
+        crate::app::selfupdate::stderr_reason(
+            stderr,
+            code,
+            crate::app::selfupdate::StderrReason::NonEmpty {
+                prefix: "osunstage: ",
+                when_empty: "no output",
+            },
+        )
     };
 
     match code {

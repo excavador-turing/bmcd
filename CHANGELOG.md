@@ -8,6 +8,47 @@ version here only reaches hardware once `BMC-Firmware` bumps that pin.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- **Temperature and cooling reads go through one sysfs reader and one thermal
+  walk.** Metrics, firmware volumes, NAND accounting and the fan control used
+  to each open `/sys` themselves. They now use `app/sysfs` and, for zones and
+  trip points, `app/thermal_info`. The numbers on `/metrics`, `/thermal` and
+  the fan control stay the same.
+- **The address document renders the bridge through the same function as the
+  file the board writes.** `AddressDocument::render` calls `render_with` with
+  the flat preset and the bond executor off, so the br0 stanza is not written
+  twice. That call emits no `post-up` lines. A stock DHCP file still matches
+  on significant lines. The bytes written at confirm are unchanged.
+- **Switch and address share one confirm-window state machine.** Apply,
+  confirm, revert and the timer live in `app/change_window.rs`. The address
+  still counts from the apply. The switch still waits until its uplink
+  forwards, and still gives up at the start ceiling. A successful switch
+  confirm now clears the previous revert record, which an address confirm
+  already did. An actor the request does not name is logged as
+  `unattributed` on the address handlers as well as the switch. The token
+  generator and the significant-line comparison of an interfaces file are
+  each one function.
+- **`tpi-selfupdate` and `osunstage` are run from one place.** The catalog,
+  the update check, the install path and unstage share `app/selfupdate.rs`.
+  The catalog still gives up at its deadline and still reads the exit status
+  before stdout. The update check still trusts a `{` line before the exit
+  status. The sentences and status codes a caller returns are unchanged.
+- **The firmware version, the kernel release, the EEPROM identity and the live
+  hostname are read in `app`.** About, system information, the catalog, the
+  upgrade worker, metrics and a settings export ask `app/bmc_info` and
+  `app/hostname`. The persisted hostname file is `hostname::HOSTNAME_FILE`.
+  About still drops only a trailing NUL or newline. The hostname endpoint
+  and a settings export still trim whitespace and leave a trailing NUL.
+  The strings on `/api/bmc` stay the same.
+- **The constant-time compare, the 64-character token, an X.509 name and a
+  document refusal each exist once.** Login and the local token share
+  `authentication/secret`. Access and TLS share `api/x509_name`. A switch
+  refusal and an address refusal are `app/refusal::Refusal`. The bytes of a
+  token, a compare and a refusal are unchanged.
+
 ## [2.53.0] — 2026-12-24
 
 Most of this release is the work of Daniel Steinhauf

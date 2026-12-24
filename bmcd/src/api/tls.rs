@@ -45,7 +45,7 @@
 //! generator run".
 
 use crate::api::into_legacy_response::LegacyResponse;
-use crate::authentication::authentication_context::Actor;
+use crate::authentication::authentication_context::{actor_label, Actor};
 use crate::config;
 use crate::tls_store::{Served, ServedCertificate, Source};
 use crate::utils::write_durably_with_mode;
@@ -99,24 +99,11 @@ struct CertificateUpload {
 }
 
 fn actor_name(request: &HttpRequest) -> String {
-    match request.extensions().get::<Actor>() {
-        Some(Actor::User { name, .. }) => name.clone(),
-        Some(Actor::Loopback) => "loopback".to_string(),
-        None => "unattributed".to_string(),
-    }
+    actor_label(request.extensions().get::<Actor>())
 }
 
 fn name_to_string(name: &openssl::x509::X509NameRef) -> String {
-    name.entries()
-        .map(|e| {
-            format!(
-                "{}={}",
-                e.object().nid().short_name().unwrap_or("?"),
-                e.data().to_string().unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    crate::api::x509_name::name_to_string(name)
 }
 
 /// Every name and address a certificate asserts, in the form a person would
@@ -181,11 +168,14 @@ async fn get_certificate(store: web::Data<ServedCertificate>) -> HttpResponse {
 /// The same set the board's own generator puts in its SAN, derived the same
 /// way and for the same reason -- a certificate that names none of these is
 /// one no browser will accept, whoever issued it.
-fn board_names() -> Vec<String> {
+async fn board_names() -> Vec<String> {
     let mut names = Vec::new();
 
-    if let Ok(host) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
-        let host = host.trim_end_matches(['\0', '\n']).trim().to_string();
+    if let Some(raw) = crate::app::hostname::current().await {
+        // A trailing NUL or newline, then the surrounding space. A certificate
+        // name is not a label with a space in it, and that is what was put in
+        // the SAN before the read moved here.
+        let host = crate::app::hostname::trimmed(&crate::app::hostname::normalize(&raw));
         if !host.is_empty() {
             names.push(format!("{host}.local"));
             names.push(host);
@@ -377,7 +367,7 @@ async fn validate(upload: &CertificateUpload) -> Result<(PKey<Private>, X509, Ve
         );
     }
 
-    let board = board_names();
+    let board = board_names().await;
     let asserted = names_in(&leaf);
     if !names_this_board(&leaf, &board) && !names_resolving_here(&asserted).await {
         return Err(format!(
@@ -717,9 +707,9 @@ mod tests {
     }
 
     /// Somebody issuing from their own CA may well hold a wildcard.
-    #[test]
-    fn a_wildcard_covering_the_board_is_accepted() {
-        let mut board = board_names();
+    #[tokio::test]
+    async fn a_wildcard_covering_the_board_is_accepted() {
+        let mut board = board_names().await;
         board.push("bmc-1.lan".to_string());
 
         let body = upload(Fixture {

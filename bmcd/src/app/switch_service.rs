@@ -485,7 +485,7 @@ impl SwitchService {
         SwitchView {
             running: inner.running.clone(),
             confirmed: inner.state.confirmed().cloned(),
-            pending: inner.state.pending().cloned(),
+            pending: inner.state.pending(),
             last_revert: inner.state.last_revert().cloned(),
             default_window_s: DEFAULT_WINDOW.as_secs(),
         }
@@ -943,9 +943,7 @@ fn settings_layer_is_temporary(mounts: &Path) -> bool {
 /// authenticated anyway. It exists so a confirm cannot land on a different
 /// change than the one its sender saw.
 fn new_token() -> String {
-    use rand::Rng;
-    let bytes: [u8; 16] = rand::rng().random();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::app::change_window::new_token()
 }
 
 /// Run one command through `exec`.

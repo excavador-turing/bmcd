@@ -33,13 +33,12 @@
 //! Only a confirmed document is ever written to `/etc/network/interfaces`, so
 //! a reboot mid-window boots on the previous one.
 use crate::app::address_document::AddressDocument;
+use crate::app::change_window::{ChangeState, MachineError, RevertKind, Slot, Transition};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::time::{Duration, SystemTime};
 
-pub const DEFAULT_WINDOW: Duration = Duration::from_secs(30);
-pub const MIN_WINDOW: Duration = Duration::from_secs(10);
-pub const MAX_WINDOW: Duration = Duration::from_secs(300);
+pub use crate::app::change_window::{DEFAULT_WINDOW, MAX_WINDOW, MIN_WINDOW};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -77,12 +76,11 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// The timer uses the same instant. This method is what a caller reads;
+    /// the binary's own timer lives in `change_window`.
+    #[allow(dead_code)]
     pub fn deadline(&self) -> SystemTime {
         self.applied_at + Duration::from_secs(self.window_s)
-    }
-
-    fn expired_at(&self, now: SystemTime) -> bool {
-        now >= self.deadline()
     }
 }
 
@@ -130,18 +128,17 @@ pub enum Effect {
 
 #[derive(Debug, Clone, Default)]
 pub struct AddressState {
-    confirmed: Option<AddressDocument>,
-    pending: Option<Pending>,
+    inner: ChangeState<AddressDocument>,
     last_revert: Option<RevertRecord>,
 }
 
 impl AddressState {
     pub fn confirmed(&self) -> Option<&AddressDocument> {
-        self.confirmed.as_ref()
+        self.inner.confirmed()
     }
 
-    pub fn pending(&self) -> Option<&Pending> {
-        self.pending.as_ref()
+    pub fn pending(&self) -> Option<Pending> {
+        self.inner.pending().map(pending_from)
     }
 
     pub fn last_revert(&self) -> Option<&RevertRecord> {
@@ -151,13 +148,13 @@ impl AddressState {
     /// Adopt what the file said at boot, without a window: it was confirmed
     /// once already, and the board is running on it.
     pub fn adopt_persisted(&mut self, document: AddressDocument) {
-        self.confirmed = Some(document);
+        self.inner.set_confirmed(Some(document));
     }
 
     /// The file was read again: what it says now is what a reboot comes back
     /// to, including "nothing this daemon can read".
     pub fn set_persisted(&mut self, document: Option<AddressDocument>) {
-        self.confirmed = document;
+        self.inner.set_confirmed(document);
     }
 
     /// A change went through, so an earlier one's failure is no longer news.
@@ -173,37 +170,33 @@ impl AddressState {
         now: SystemTime,
         token: String,
     ) -> Result<(Pending, Effect), ChangeError> {
-        if !(MIN_WINDOW..=MAX_WINDOW).contains(&window) {
-            return Err(ChangeError::WindowOutOfRange);
-        }
-        if self.pending.is_some() {
-            return Err(ChangeError::AlreadyPending);
-        }
-        let pending = Pending {
-            token,
-            document: document.clone(),
-            snapshot: running,
-            applied_at: now,
-            window_s: window.as_secs(),
-        };
-        self.pending = Some(pending.clone());
-        Ok((pending, Effect::Apply(document)))
+        let (slot, transition) = self
+            .inner
+            .apply(document, running, window, now, token, true)
+            .map_err(change_error)?;
+        Ok((pending_from(&slot), effect_of(transition)))
     }
 
     /// The apply did not complete: forget the pending change and put the
     /// snapshot back now. The window is not the recovery for a half-applied
     /// address; the caller's error message is.
     pub fn apply_failed(&mut self, now: SystemTime, detail: String) -> Effect {
-        let Some(pending) = self.pending.take() else {
-            return Effect::None;
-        };
-        self.last_revert = Some(RevertRecord {
-            at: now,
-            reason: RevertReason::ApplyFailed,
-            detail,
-            document: pending.document,
-        });
-        Effect::Apply(pending.snapshot)
+        match self.inner.apply_failed() {
+            Transition::Revert {
+                snapshot,
+                attempted,
+                kind: RevertKind::ApplyFailed,
+            } => {
+                self.last_revert = Some(RevertRecord {
+                    at: now,
+                    reason: RevertReason::ApplyFailed,
+                    detail,
+                    document: attempted,
+                });
+                Effect::Apply(snapshot)
+            }
+            other => effect_of(other),
+        }
     }
 
     /// What a confirmation with this token would persist, changing nothing.
@@ -217,57 +210,82 @@ impl AddressState {
         token: &str,
         now: SystemTime,
     ) -> Result<AddressDocument, ChangeError> {
-        let Some(pending) = self.pending.as_ref() else {
-            return Err(ChangeError::NothingPending);
-        };
-        if pending.token != token {
-            return Err(ChangeError::WrongToken);
-        }
-        if pending.expired_at(now) {
-            // The board has already put the old address back; persisting the
-            // pending one would write down something that is not running.
-            return Err(ChangeError::NothingPending);
-        }
-        Ok(pending.document.clone())
+        self.inner.check_confirm(token, now).map_err(change_error)
     }
 
     pub fn confirm(&mut self, token: &str, now: SystemTime) -> Result<Effect, ChangeError> {
-        let document = self.check_confirm(token, now)?;
-        self.confirmed = Some(document.clone());
-        self.pending = None;
+        let transition = self.inner.confirm(token, now).map_err(change_error)?;
         self.last_revert = None;
-        Ok(Effect::Persist(document))
+        Ok(effect_of(transition))
     }
 
     pub fn revert(&mut self, now: SystemTime) -> Result<Effect, ChangeError> {
-        let Some(pending) = self.pending.take() else {
-            return Err(ChangeError::NothingPending);
-        };
-        self.last_revert = Some(RevertRecord {
-            at: now,
-            reason: RevertReason::Requested,
-            detail: "reverted on request before it was confirmed".to_string(),
-            document: pending.document,
-        });
-        Ok(Effect::Apply(pending.snapshot))
+        match self.inner.revert(now).map_err(change_error)? {
+            Transition::Revert {
+                snapshot,
+                attempted,
+                kind: RevertKind::Requested,
+            } => {
+                self.last_revert = Some(RevertRecord {
+                    at: now,
+                    reason: RevertReason::Requested,
+                    detail: "reverted on request before it was confirmed".to_string(),
+                    document: attempted,
+                });
+                Ok(Effect::Apply(snapshot))
+            }
+            other => Ok(effect_of(other)),
+        }
     }
 
     /// On a timer: put an unconfirmed change back once its window has passed.
     pub fn tick(&mut self, now: SystemTime) -> Effect {
-        let Some(pending) = self.pending.as_ref() else {
-            return Effect::None;
-        };
-        if !pending.expired_at(now) {
-            return Effect::None;
+        match self.inner.tick(now) {
+            Transition::Revert {
+                snapshot,
+                attempted,
+                kind: RevertKind::NotConfirmed,
+            } => {
+                self.last_revert = Some(RevertRecord {
+                    at: now,
+                    reason: RevertReason::NotConfirmed,
+                    detail: "not confirmed within the window".to_string(),
+                    document: attempted,
+                });
+                Effect::Apply(snapshot)
+            }
+            other => effect_of(other),
         }
-        let pending = self.pending.take().expect("checked just above");
-        self.last_revert = Some(RevertRecord {
-            at: now,
-            reason: RevertReason::NotConfirmed,
-            detail: "not confirmed within the window".to_string(),
-            document: pending.document,
-        });
-        Effect::Apply(pending.snapshot)
+    }
+}
+
+fn pending_from(slot: &Slot<AddressDocument>) -> Pending {
+    Pending {
+        token: slot.token.clone(),
+        document: slot.document.clone(),
+        snapshot: slot.snapshot.clone(),
+        applied_at: slot.applied_at,
+        window_s: slot.window_s,
+    }
+}
+
+fn change_error(error: MachineError) -> ChangeError {
+    match error {
+        MachineError::WindowOutOfRange => ChangeError::WindowOutOfRange,
+        MachineError::AlreadyPending => ChangeError::AlreadyPending,
+        MachineError::NothingPending => ChangeError::NothingPending,
+        MachineError::WrongToken => ChangeError::WrongToken,
+    }
+}
+
+fn effect_of(transition: Transition<AddressDocument>) -> Effect {
+    match transition {
+        Transition::Apply(document)
+        | Transition::Revert {
+            snapshot: document, ..
+        } => Effect::Apply(document),
+        Transition::Persist(document) => Effect::Persist(document),
+        Transition::None => Effect::None,
     }
 }
 
@@ -346,6 +364,18 @@ mod tests {
         applied(&mut state);
         assert_eq!(state.confirm("other", t0()), Err(ChangeError::WrongToken));
         assert!(state.pending().is_some());
+    }
+
+    #[test]
+    fn reverting_on_request_puts_the_snapshot_back_and_records_the_reason() {
+        let mut state = AddressState::default();
+        applied(&mut state);
+        assert_eq!(
+            state.revert(t0()).unwrap(),
+            Effect::Apply(AddressDocument::Dhcp)
+        );
+        assert_eq!(state.last_revert().unwrap().reason, RevertReason::Requested);
+        assert!(state.pending().is_none());
     }
 
     #[test]

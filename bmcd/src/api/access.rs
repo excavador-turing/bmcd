@@ -142,19 +142,17 @@ struct ClientCaUpload {
 }
 
 fn actor_of(request: &HttpRequest) -> ActorView {
-    match request.extensions().get::<Actor>() {
-        Some(Actor::User { name, scheme }) => ActorView {
-            name: name.clone(),
-            scheme: (*scheme).to_string(),
-        },
-        Some(Actor::Loopback) => ActorView {
-            name: "loopback".to_string(),
-            scheme: "loopback".to_string(),
-        },
-        None => ActorView {
-            name: "unattributed".to_string(),
-            scheme: "none".to_string(),
-        },
+    use crate::authentication::authentication_context::actor_label;
+    let extensions = request.extensions();
+    let actor = extensions.get::<Actor>();
+    let scheme = match actor {
+        Some(Actor::User { scheme, .. }) => (*scheme).to_string(),
+        Some(Actor::Loopback) => "loopback".to_string(),
+        None => "none".to_string(),
+    };
+    ActorView {
+        name: actor_label(actor),
+        scheme,
     }
 }
 
@@ -182,16 +180,7 @@ fn describe_ca(path: &Path) -> Option<ClientCaView> {
 }
 
 fn name_to_string(name: &openssl::x509::X509NameRef) -> String {
-    name.entries()
-        .map(|e| {
-            format!(
-                "{}={}",
-                e.object().nid().short_name().unwrap_or("?"),
-                e.data().to_string().unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    crate::api::x509_name::name_to_string(name)
 }
 
 /// Load a bundle through the same call the TLS acceptor makes at startup.
