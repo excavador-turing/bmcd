@@ -35,7 +35,7 @@
 //! `Tls::effective_*` in `crate::config` is where that precedence is decided.
 
 use crate::api::into_legacy_response::LegacyResponse;
-use crate::authentication::authentication_context::{Actor, AuthenticationContext};
+use crate::authentication::authentication_context::{Actor, Guesser};
 use crate::authentication::authentication_errors::AuthenticationError;
 use crate::authentication::passwd_validator::{UnixValidator, UNKNOWN_USER_HASH};
 use crate::config::{self, AccessOverrides};
@@ -262,6 +262,16 @@ fn peer_of(request: &HttpRequest) -> String {
         .to_string()
 }
 
+/// Whom a wrong current password counts against.
+fn guesser_of(request: &HttpRequest) -> Guesser {
+    let actor = actor_of(request);
+    if actor.scheme == "mtls" {
+        Guesser::behind_gateway(&actor.name)
+    } else {
+        Guesser::direct(&peer_of(request), &actor.name)
+    }
+}
+
 /// The hash `username` currently has, straight out of the shadow file.
 fn shadow_hash(path: &Path, username: &str) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
@@ -311,11 +321,15 @@ async fn set_password(
         ));
     }
 
-    let peer = peer_of(&request);
+    let guesser = guesser_of(&request);
     let actor = actor_of(&request).name;
-    if let Err(error) = auth.password_guess_allowed(&peer, &actor).await {
-        return refusal_for_guess(error);
-    }
+    let turn = match auth
+        .password_turn(&guesser, request.conn_data().copied())
+        .await
+    {
+        Ok(turn) => turn,
+        Err(error) => return refusal_for_guess(error),
+    };
 
     // A name that is not there is checked against a fixed hash and refused
     // like a wrong password, in the same words and the same time. Which local
@@ -328,10 +342,11 @@ async fn set_password(
 
     // The login validator: an empty, `!` or `*` hash is a failure, a crypt
     // error is a failure, and the comparison is constant time. Off the
-    // authentication mutex, same as a login.
-    let outcome =
-        AuthenticationContext::<UnixValidator>::check_password(hash, body.current_password.clone())
-            .await;
+    // authentication mutex, same as a login. `_turn` is held to the end, so
+    // no other password is checked while this one is counted or replaced.
+    let (outcome, _turn) = turn
+        .check::<UnixValidator>(hash, body.current_password.clone())
+        .await;
     let outcome = if known {
         outcome
     } else {
@@ -342,7 +357,7 @@ async fn set_password(
         // banned this caller since. Then the answer is the ban, as it is for a
         // login: otherwise a burst learns which of its guesses was right.
         Ok(()) => {
-            if let Err(error) = auth.password_guess_allowed(&peer, &actor).await {
+            if let Err(error) = auth.password_guess_allowed(&guesser).await {
                 return refusal_for_guess(error);
             }
         }
@@ -357,7 +372,7 @@ async fn set_password(
                 },
                 actor
             );
-            return match auth.note_wrong_password(&peer, &actor).await {
+            return match auth.note_wrong_password(&guesser, &body.username).await {
                 Ok(()) => Err(wrong_password()),
                 Err(error) => refusal_for_guess(error),
             };
@@ -395,12 +410,12 @@ async fn set_password(
 
     match result {
         Ok(Ok(output)) if output.status.success() => {
-            // The shadow watcher drops sessions when the hash changes. Drop
-            // them here as well, so a token cannot outlive this call. That
+            // The shadow watcher drops sessions when the hash changes. This
+            // does it as well, so a token cannot outlive this call. That
             // includes the caller's own: it signs in again with the new
             // password, and the API text says so.
-            auth.clear_sessions().await;
-            auth.password_change_succeeded(&peer, &actor).await;
+            auth.password_change_succeeded(&guesser, &body.username)
+                .await;
             tracing::info!(
                 "password changed for {} by {}",
                 body.username,
@@ -685,6 +700,16 @@ mod tests {
 
     const REPLACEMENT: &str = "a-long-enough-pass";
 
+    /// The gateway's own address, naming a person it authenticated.
+    fn request_through_gateway(actor: &str) -> HttpRequest {
+        let request = request_as("10.0.0.250:1", actor);
+        request.extensions_mut().insert(Actor::User {
+            name: actor.to_string(),
+            scheme: "mtls",
+        });
+        request
+    }
+
     fn request_as(peer: &str, actor: &str) -> HttpRequest {
         let request = TestRequest::default()
             .peer_addr(peer.parse().expect("a peer address"))
@@ -839,6 +864,38 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Everybody behind a gateway has the gateway's address. One person's
+    /// misses are that person's, not the address's.
+    #[actix_web::test]
+    async fn a_miss_behind_a_gateway_counts_for_the_person_only() {
+        let dir = scratch("gateway");
+        let hash = pwhash::sha512_crypt::hash_with("$6$saltsalt$", "current-secret").unwrap();
+        let shadow = write_shadow(&dir, &hash);
+        let auth = authenticator(2, &shadow);
+        let body = || password_change("bmcd-pwtest", "not-the-current", REPLACEMENT);
+
+        let first = set_password(request_through_gateway("ada"), body(), auth.clone()).await;
+        assert_eq!(
+            wrong_password_message(first.expect_err("the first miss")),
+            "the current password is wrong"
+        );
+        let second = set_password(request_through_gateway("ada"), body(), auth.clone()).await;
+        assert_banned(second.expect("the person's second miss is a ban"));
+
+        let other = set_password(request_through_gateway("bea"), body(), auth.clone()).await;
+        assert_eq!(
+            wrong_password_message(other.expect_err("not bea's misses")),
+            "the current password is wrong"
+        );
+        // Nor somebody who signed in on the board under the same name.
+        let local = set_password(request_as("10.0.0.250:1", "ada"), body(), auth).await;
+        assert_eq!(
+            wrong_password_message(local.expect_err("not this ada's misses")),
+            "the current password is wrong"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A burst of changes that all passed the first check. Counting each one
     /// doubled the ban per request; a guess that ends under a ban is refused
     /// without being counted, and a right one is refused with it.
@@ -864,7 +921,7 @@ mod tests {
         assert_eq!(banned, 26, "the fifth miss is the ban, the rest hear it");
 
         let wait = auth
-            .password_guess_allowed("10.0.0.1", "ada")
+            .password_guess_allowed(&Guesser::direct("10.0.0.1", "ada"))
             .await
             .expect_err("banned")
             .retry_after()

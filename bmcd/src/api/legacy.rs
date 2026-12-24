@@ -227,11 +227,11 @@ fn is_shell_history(name: &str) -> bool {
 /// A symlink whose name is `.ssh` (any case) is left out and not descended
 /// into. Leaving that link out is not enough when the directory it points at
 /// is also in the tree: the walk would archive `id_*` there under the other
-/// name. Those names are omitted too. The link is read only to learn that
-/// path; its bytes are not copied into the archive.
+/// name. Those names are omitted too, and so is the file an `id_*` link in a
+/// `.ssh` directory ends at: see [`SshKeys`].
 fn append_tree<W: io::Write>(builder: &mut tar::Builder<W>, root: &Path) -> io::Result<()> {
     builder.follow_symlinks(false);
-    let linked_ssh = ssh_link_targets(root)?;
+    let keys = SshKeys::find(root)?;
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let mut entries = std::fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
@@ -243,7 +243,7 @@ fn append_tree<W: io::Write>(builder: &mut tar::Builder<W>, root: &Path) -> io::
             if ft.is_symlink() && is_dot_ssh(&entry.file_name()) {
                 continue;
             }
-            if is_backup_secret(rel) || is_id_under_linked_ssh(rel, &linked_ssh) {
+            if is_backup_secret(rel) || keys.contains(rel) {
                 continue;
             }
             if ft.is_dir() {
@@ -321,122 +321,143 @@ fn is_dot_ssh(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(".ssh"))
 }
 
-/// Paths inside `root` named by a `.ssh` symlink: a directory the link points
-/// at, or an `id_*` file it points at directly. The archive walk does not
-/// follow the link.
-fn ssh_link_targets(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut targets = Vec::new();
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
-        let entries = std::fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
-        for entry in entries {
-            let ft = entry.file_type()?;
-            if ft.is_dir() {
-                dirs.push(entry.path());
-                continue;
-            }
-            if ft.is_symlink() && is_dot_ssh(&entry.file_name()) {
-                if let Some(rel) = ssh_link_target(root, &entry.path())? {
-                    targets.push(rel);
+/// Where SSH private keys are, apart from the names [`is_backup_secret`]
+/// knows. Paths are relative to the root of the archive.
+#[derive(Default)]
+struct SshKeys {
+    /// Directories that are some account's `.ssh`, under whatever name.
+    dirs: Vec<PathBuf>,
+    /// Files an `id_*` link in one of those directories ends at, or a `.ssh`
+    /// link itself. They can have any name.
+    files: Vec<PathBuf>,
+}
+
+impl SshKeys {
+    /// Looks at every `.ssh` under `root`, a directory or a link, and then at
+    /// the `id_*` links in each. The archive walk follows neither.
+    fn find(root: &Path) -> io::Result<Self> {
+        let mut found = Self::default();
+        let mut dirs = vec![PathBuf::new()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(root.join(&dir))? {
+                let entry = entry?;
+                let ft = entry.file_type()?;
+                let rel = dir.join(entry.file_name());
+                if ft.is_dir() {
+                    if is_dot_ssh(&entry.file_name()) {
+                        found.dirs.push(rel.clone());
+                    }
+                    dirs.push(rel);
+                } else if ft.is_symlink() && is_dot_ssh(&entry.file_name()) {
+                    match resolve_link(root, &rel)? {
+                        Some((target, true)) => found.dirs.push(target),
+                        Some((target, false)) if is_id_file(&target) => found.files.push(target),
+                        _ => {}
+                    }
                 }
             }
         }
+        for dir in &found.dirs {
+            for entry in std::fs::read_dir(root.join(dir))? {
+                let entry = entry?;
+                let rel = dir.join(entry.file_name());
+                if entry.file_type()?.is_symlink() && is_id_file(&rel) {
+                    if let Some((target, false)) = resolve_link(root, &rel)? {
+                        found.files.push(target);
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
-    Ok(targets)
+
+    fn contains(&self, rel: &Path) -> bool {
+        let parent = rel.parent().unwrap_or(Path::new(""));
+        self.files.iter().any(|file| file == rel)
+            || (is_id_file(rel) && self.dirs.iter().any(|dir| dir == parent))
+    }
 }
 
-/// The overlay-relative path a `.ssh` symlink names, following a chain of
-/// links only far enough to name the directory (or `id_*` file) the walk
-/// will meet under that other name. A target outside `root` is ignored.
-fn ssh_link_target(root: &Path, link: &Path) -> io::Result<Option<PathBuf>> {
-    let mut current = link.to_path_buf();
-    for _ in 0..8 {
-        let raw = std::fs::read_link(&current)?;
-        // On the board `root` is mounted over `/`, so an absolute target is a
-        // path from there: `/root/.ssh -> /home/operator` is the overlay's own
-        // `home/operator`. A target already spelled under `root` stays.
-        let rel = if raw.is_absolute() {
-            rel_under_root(root, &raw).or_else(|| rel_under_root(Path::new("/"), &raw))
-        } else {
-            current
-                .parent()
-                .and_then(|parent| rel_under_root(root, &parent.join(&raw)))
-        };
-        let Some(rel) = rel else {
-            return Ok(None);
-        };
-        let abs = if rel.as_os_str().is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&rel)
-        };
-        let meta = match std::fs::symlink_metadata(&abs) {
-            Ok(meta) => meta,
-            // Nothing in the archive has that name. A component that is a file
-            // or a whiteout says the same.
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None)
-            }
-            Err(err) => return Err(err),
-        };
-        if meta.file_type().is_symlink() {
-            current = abs;
+fn is_id_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(has_id_prefix)
+}
+
+/// Where the symlink `link` ends, and whether that is a directory. `None` when
+/// nothing in `root` is there, or the links go round in a circle. A component
+/// that `root` does not have may be a directory of the image underneath, so it
+/// is passed through; a link in the image cannot be seen from here.
+///
+/// On the board `root` is mounted over `/`, so this walks the target as the
+/// kernel would with `root` as its root directory: one component at a time, a
+/// link in the middle is followed before the next component, `..` is the
+/// parent of the directory reached so far, and at the root it stays there.
+/// Cutting the path up as text gets each of those wrong. The one addition is
+/// an absolute target already spelled under `root`, which stays there.
+fn resolve_link(root: &Path, link: &Path) -> io::Result<Option<(PathBuf, bool)>> {
+    /// The kernel's own limit.
+    const MAX_LINKS: usize = 40;
+
+    let mut at = link.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut links = 0;
+    let mut todo: Vec<std::ffi::OsString> = link.file_name().map(Into::into).into_iter().collect();
+    while let Some(name) = todo.pop() {
+        if name == ".." {
+            at.pop();
             continue;
         }
-        if meta.is_dir() {
-            return Ok(Some(rel));
+        let next = at.join(&name);
+        if !file_type_in(root, &next)?.is_some_and(|ft| ft.is_symlink()) {
+            at = next;
+            continue;
         }
-        if rel
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(has_id_prefix)
-        {
-            return Ok(Some(rel));
+        links += 1;
+        if links > MAX_LINKS {
+            return Ok(None);
         }
-        return Ok(None);
-    }
-    Ok(None)
-}
-
-fn rel_under_root(root: &Path, path: &Path) -> Option<PathBuf> {
-    let root = lexical_normalize(root);
-    let path = lexical_normalize(path);
-    path.strip_prefix(&root).ok().map(Path::to_path_buf)
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
+        let target = std::fs::read_link(root.join(&next))?;
+        let target = match target.strip_prefix(root) {
+            Ok(inside) => {
+                at = PathBuf::new();
+                inside
             }
-            other => out.push(other.as_os_str()),
-        }
+            Err(_) => {
+                if target.is_absolute() {
+                    at = PathBuf::new();
+                }
+                &target
+            }
+        };
+        todo.extend(
+            target
+                .components()
+                .rev()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(name) => Some(name.to_os_string()),
+                    std::path::Component::ParentDir => Some("..".into()),
+                    _ => None,
+                }),
+        );
     }
-    out
+    Ok(file_type_in(root, &at)?.map(|ft| (at, ft.is_dir())))
 }
 
-/// `id_*` whose parent is a directory a `.ssh` symlink points at, or the
-/// `id_*` file the link points at. The path has no `.ssh` component; the
-/// walk met the same files under the target's name.
-fn is_id_under_linked_ssh(rel: &Path, targets: &[PathBuf]) -> bool {
-    let Some(name) = rel.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    if !has_id_prefix(name) {
-        return false;
+/// `None` when `root` has nothing at `rel`. A parent that is a file or a
+/// whiteout says the same.
+fn file_type_in(root: &Path, rel: &Path) -> io::Result<Option<std::fs::FileType>> {
+    match std::fs::symlink_metadata(root.join(rel)) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
-    let parent = rel.parent().unwrap_or(Path::new(""));
-    targets
-        .iter()
-        .any(|target| target == rel || target == parent)
 }
 
 /// Write the gzip'd archive of `root` to `out`. On an error the gzip stream
@@ -2140,6 +2161,82 @@ mod test {
         }
     }
 
+    /// Keys that are reached through links a person can make by hand, and that
+    /// cutting the path up as text does not find.
+    #[test]
+    fn a_backup_finds_keys_behind_links() {
+        use std::os::unix::fs::symlink;
+        type Links = &'static [(&'static str, &'static str)];
+        let cases: &[(&str, Links, &str)] = &[
+            (
+                "a link in the middle of the target",
+                &[("root/.ssh", "/data/keys"), ("data", "/home/operator")],
+                "home/operator/keys/id_ed25519",
+            ),
+            (
+                "more .. than there are directories",
+                &[("root/.ssh", "../../home/operator")],
+                "home/operator/id_ed25519",
+            ),
+            (
+                ".. after a link is the parent of where the link goes",
+                &[("root/.ssh", "/data/../operator"), ("data", "/home/other")],
+                "home/operator/id_ed25519",
+            ),
+            (
+                "through a directory that only the image has",
+                &[("root/.ssh", "/usr/../home/operator")],
+                "home/operator/id_ed25519",
+            ),
+            (
+                "an id_ link in a real .ssh",
+                &[("root/.ssh/id_ed25519", "/data/board-key")],
+                "data/board-key",
+            ),
+            (
+                "an id_ link in a linked .ssh, through another link",
+                &[
+                    ("root/.ssh", "/home/operator"),
+                    ("home/operator/id_ed25519", "../../data/current"),
+                    ("data/current", "board-key"),
+                ],
+                "data/board-key",
+            ),
+        ];
+        for (what, links, key) in cases {
+            let root = tempfile::TempDir::with_prefix("overlay-links").unwrap();
+            let make_parent = |path: &str| {
+                let path = root.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                path
+            };
+            std::fs::create_dir_all(root.path().join("home/other")).unwrap();
+            std::fs::write(make_parent(key), "private").unwrap();
+            std::fs::write(make_parent(key).with_file_name("config"), "Host *").unwrap();
+            for (link, target) in *links {
+                symlink(target, make_parent(link)).unwrap();
+            }
+            // A circle and a dangling link are not an error.
+            symlink("loop-b", make_parent("home/other/loop-a")).unwrap();
+            symlink("loop-a", make_parent("home/other/loop-b")).unwrap();
+            symlink("loop-a", make_parent("home/other/.ssh")).unwrap();
+            symlink("nowhere/keys", make_parent("home/dangling/.ssh")).unwrap();
+
+            let mut builder = tar::Builder::new(Vec::new());
+            append_tree(&mut builder, root.path()).unwrap();
+            let names = archive_names(builder.into_inner().unwrap());
+            assert!(
+                !names.iter().any(|(name, _)| name == key),
+                "{what}: {key} was archived"
+            );
+            let beside = Path::new(key).with_file_name("config");
+            assert!(
+                names.iter().any(|(name, _)| Path::new(name) == beside),
+                "{what}: {beside:?} should stay"
+            );
+        }
+    }
+
     #[test]
     fn backup_secrets_match_case_and_history_suffixes_only() {
         assert!(is_backup_secret(Path::new("root/.SSH/id_ed25519")));
@@ -2160,18 +2257,19 @@ mod test {
         assert!(!is_backup_secret(Path::new("id_ed25519")));
     }
 
+    /// A link is resolved inside the overlay only, however many `..` it has:
+    /// the machine this runs on has an `/etc`, and it is not looked at.
     #[test]
-    fn a_backup_link_outside_the_overlay_is_not_an_inside_path() {
+    fn a_backup_link_never_leaves_the_overlay() {
+        let root = tempfile::TempDir::with_prefix("overlay-root").unwrap();
+        std::fs::create_dir_all(root.path().join("home")).unwrap();
+        let link = Path::new("home/.ssh");
+        std::os::unix::fs::symlink("../../../../../../../../etc", root.path().join(link)).unwrap();
+        assert_eq!(resolve_link(root.path(), link).unwrap(), None);
+        std::fs::create_dir_all(root.path().join("etc")).unwrap();
         assert_eq!(
-            rel_under_root(
-                Path::new("/overlay"),
-                Path::new("/overlay/home/user/../keys")
-            ),
-            Some(PathBuf::from("home/keys"))
-        );
-        assert_eq!(
-            rel_under_root(Path::new("/overlay"), Path::new("/overlay/../../etc")),
-            None
+            resolve_link(root.path(), link).unwrap(),
+            Some((PathBuf::from("etc"), true))
         );
     }
 

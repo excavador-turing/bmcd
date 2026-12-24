@@ -57,6 +57,14 @@ pub enum AuthenticationError {
             they are correct.",
             format_duration(Duration::from_secs(ban_seconds_remaining(*.0))))]
     ExceededAllowedAttempts(Instant),
+    /// Too many checks wait already, from this address or from all of them.
+    /// This one was not run, so it is no miss, and the wait, in seconds, is for
+    /// a place in the queue, not for a ban to end.
+    #[error(
+        "too many password checks are waiting. This one was not made; try \
+            again in a moment"
+    )]
+    TooManyChecks(u64),
     /// The check itself could not run: the stored hash is in a form the
     /// validator cannot read, or the blocking task died. It says nothing
     /// about the password offered, so it is never counted against the peer.
@@ -84,15 +92,16 @@ impl From<Utf8Error> for AuthenticationError {
 
 impl AuthenticationError {
     /// Seconds a caller must wait before its credentials will be looked at
-    /// again, or `None` for every error that is not a ban.
+    /// again, or `None` for every error that is not a ban or a full queue.
     ///
-    /// A ban is the one authentication failure that is not about the
-    /// credential offered, and the one the caller can do something useful
+    /// Those are the authentication failures that are not about the
+    /// credential offered, and the ones the caller can do something useful
     /// about -- wait. The response code is chosen on this being `Some`, so an
     /// arm added here changes what goes on the wire.
     pub fn retry_after(&self) -> Option<u64> {
         match self {
             Self::ExceededAllowedAttempts(deadline) => Some(ban_seconds_remaining(*deadline)),
+            Self::TooManyChecks(wait) => Some(*wait),
             _ => None,
         }
     }
@@ -186,7 +195,7 @@ mod tests {
         assert_eq!(error.retry_after(), Some(61));
     }
 
-    /// And nothing else is a ban. This is the whole of what keeps every other
+    /// And no error about a credential is a ban. This is the whole of what keeps every other
     /// authentication failure on the answer it has always given: the response
     /// code is chosen on this being `Some`.
     #[test]

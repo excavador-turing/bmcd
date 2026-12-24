@@ -49,6 +49,43 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   refusal and an address refusal are `app/refusal::Refusal`. The bytes of a
   token, a compare and a refusal are unchanged.
 
+### Fixed
+
+- **People behind one address no longer sign each other out.** A ban of an
+  address refused every session from it as well, and a page using a session
+  cleared the count of wrong passwords from the same address. An open session
+  now works during a ban, and only a correct password clears a count. A wrong
+  current password from a person behind a gateway counts against that person,
+  not against the gateway's address.
+- **A burst of logins no longer takes the CPU.** Every login ran its password
+  hash at once. Now one runs at a time and the others wait, at most eight for
+  one address; one more is a 429 that says to try again in a second. A check
+  that waited is not run if its address has been banned in the meantime.
+- **A settings backup finds SSH keys behind more links.** A `.ssh` link is now
+  followed the way the board follows it: through a link in the middle of its
+  path, and with more `..` than there are directories. The file that an `id_*`
+  link in a `.ssh` directory points at is left out too, whatever its name.
+- **A login that is under way ends with a password change.** A login checking
+  the old password while it was being changed still got a session. The stored
+  hash is now compared again before the session is made, also for Basic.
+- **Changing your own password does not forgive misses against another
+  account.** It cleared the caller's whole count, so somebody signed in could
+  guess another account's password without ever being banned. Now only the
+  misses against the changed account are forgotten.
+- **Guessing from many addresses no longer keeps you out.** Twenty wrong
+  passwords, from any addresses, made every address without a recent login wait
+  a minute, and somebody could renew that for as long as they liked. Such
+  addresses are now slowed down instead: 20 password checks at once, and then
+  one every three seconds for all of them together. The networks take turns and
+  so do the addresses in a network, so a login with the right password gets in,
+  after a minute at the most once it is in line. At most 20 checks wait; one
+  more is a 429 with `Retry-After`. Sessions and addresses that logged in
+  within a day are not slowed, and the ban of a single address is as before.
+- **A login forgives only the misses against the same account.** It cleared
+  every miss of its address, so somebody with an account could guess another
+  one from there without ever being banned. A miss with a mistyped user name
+  now stays on the count too, for a day after the last miss.
+
 ## [2.53.0] — 2026-12-24
 
 Most of this release is the work of Daniel Steinhauf

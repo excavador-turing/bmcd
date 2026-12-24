@@ -254,8 +254,11 @@ peer is banned for 1 minute, and each further failure doubles the ban —
 2, 4, 8, … minutes — with the multiplier capped at `1 << 10`, so **1024 minutes,
 about 17 hours**. Requests made *while* a ban stands are refused without
 counting against it, so what walks the ladder is the next failure after each
-ban lapses, not the retries during it. One success clears the peer's counter
-outright. The bookkeeping is in memory only: restarting the daemon forgives
+ban lapses, not the retries during it. A correct password, for a login or a
+password change, takes back the misses against that account and no others; a
+miss with a mistyped user name stays until a day after the peer's last miss. A
+request with a session token takes nothing back. A password change
+counts the person as well, and behind a gateway the person only. The bookkeeping is in memory only: restarting the daemon forgives
 everyone.
 
 What counts is a wrong password, on `POST /api/bmc/authenticate` or in a
@@ -271,19 +274,43 @@ authentication failure is the 401 (or, on `POST /api/bmc/authenticate`, the
 403) it has always been; `ExceededAllowedAttempts` is **429 Too Many
 Requests** with `Retry-After` in seconds and the time left in the body, and no
 `WWW-Authenticate`, since a challenge there only tells a browser to prompt for
-the password again. `ban_patrol` runs on every authenticated request, not only
-on the login endpoint, so a 429 can come back from anything under `/api/bmc`
-or from `/metrics` — a client that treats 401 and 429 alike will read a
+the password again. An open session is not refused by a ban of its address;
+any password from there is, and so is a token the daemon does not know. That
+holds on every authenticated request, not only on the login endpoint, so a 429
+can come back from anything under `/api/bmc` or from `/metrics` — a client that treats 401 and 429 alike will read a
 lockout as a credential problem, which is precisely the bug this replaced.
-Loopback never sees it: that exemption is taken before the ban is consulted.
+One password hash runs at a time (`hash_queue.rs`), and the same 429 with a
+`Retry-After` of a few seconds answers a check that finds no place to wait: the
+ninth from one address, or one more than a full line holds.
 
-### One thing answers without authentication
+**Many addresses guessing together are slowed down, not refused.** The ban
+counts one address, and a host can have many. So addresses that gave no correct
+password within 24 hours share a budget: four times `authentication_attempts`
+checks at once (20 by default), and after that one every 3 seconds. A quiet
+minute fills it again. At most 20 such checks wait. The networks (/24 for IPv4,
+/64 for IPv6) take turns, then the addresses in a network, and when the line is
+full a newcomer gets a place from whoever holds at least two more. So a login
+from a new device may take up to a minute during an attack, and a client should
+wait at least that long for it. An address that logged in within 24 hours, a
+session, and a password change made from a session are not slowed. A client that
+hangs up while it waits gives its place back within half a second.
 
-The loopback exemption, and nothing else. Requests whose peer address is
-loopback skip the authentication middleware entirely — that is how anything on
-the board talks to the daemon.
+Loopback has no exemption: a password from the board itself is counted, banned
+and slowed down like any other. The local token below is not a password, and a
+ban does not stop it.
 
-There used to be a second, and this section used to say so. When `redirect_http`
+### Nothing under `/api/bmc` answers without a credential
+
+That includes requests from the board itself. A loopback address used to be
+enough. Now a program on the board sends the local token, as
+`Authorization: Bearer <token>`. The daemon writes a new one to
+`/run/bmcd/local-token` at every start, readable by its own user only
+(`local_token.rs`), and accepts it from a loopback peer only. It does not
+expire, and a password change does not drop it. The on-board `tpi` uses it.
+With neither the token nor another credential, loopback gets the same 401 as
+everybody else.
+
+There used to be another way in. When `redirect_http`
 is true the daemon runs a plain-HTTP server on port 80 whose only job is to
 redirect to HTTPS, and `/info` was registered on it **without** the
 authentication wrapper the HTTPS server gets — so `http://<board>/info` returned

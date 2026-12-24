@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use super::{
-    authentication_context::AuthenticationContext, authentication_service::AuthenticationService,
+    authentication_context::{AuthenticationContext, Guesser},
+    authentication_service::AuthenticationService,
+    connection::Connection,
+    hash_queue::Turn,
     passwd_validator::UnixValidator,
 };
 use actix_web::{
@@ -113,37 +116,51 @@ impl LinuxAuthenticator {
         self.context.lock().await.revoke_bearer(token);
     }
 
-    pub async fn clear_sessions(&self) {
-        self.context.lock().await.clear_sessions();
-    }
-
     /// Whether a password change may check a current password for this caller.
     pub async fn password_guess_allowed(
         &self,
-        peer: &str,
-        actor: &str,
+        guesser: &Guesser,
     ) -> Result<(), crate::authentication::authentication_errors::AuthenticationError> {
-        self.context
-            .lock()
-            .await
-            .password_guess_allowed(peer, actor)
+        self.context.lock().await.password_guess_allowed(guesser)
     }
 
-    /// Record a wrong current password against the peer address and the actor.
+    /// Wait for a turn to check this caller's current password. The ban is
+    /// asked before the wait and again after it, as for a login.
+    pub async fn password_turn(
+        &self,
+        guesser: &Guesser,
+        client: Option<Connection>,
+    ) -> Result<Turn, crate::authentication::authentication_errors::AuthenticationError> {
+        let waiting = self.context.lock().await.password_change_turn(guesser)?;
+        let turn = waiting.turn(client).await?;
+        self.password_guess_allowed(guesser).await?;
+        Ok(turn)
+    }
+
+    /// Record a wrong current password for `account` against this caller.
     pub async fn note_wrong_password(
         &self,
-        peer: &str,
-        actor: &str,
+        guesser: &Guesser,
+        account: &str,
     ) -> Result<(), crate::authentication::authentication_errors::AuthenticationError> {
-        self.context.lock().await.note_wrong_password(peer, actor)
-    }
-
-    /// A password change went through: forget this caller's misses.
-    pub async fn password_change_succeeded(&self, peer: &str, actor: &str) {
         self.context
             .lock()
             .await
-            .password_change_succeeded(peer, actor);
+            .note_wrong_password(guesser, account)
+    }
+
+    /// A password change went through.
+    ///
+    /// The new hash is read here rather than left to the shadow watcher, so
+    /// that a login which is still checking the old password finds, when it
+    /// is done, that the hash is another one. Every session is dropped, the
+    /// caller's own too, and this caller's misses against `account` are
+    /// forgotten.
+    pub async fn password_change_succeeded(&self, guesser: &Guesser, account: &str) {
+        reload(&self.shadow_file, &self.context).await;
+        let mut context = self.context.lock().await;
+        context.clear_sessions();
+        context.password_change_succeeded(guesser, account);
     }
 
     /// The shadow file a password change reads.
@@ -376,6 +393,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A password change that waited while its caller earned a ban is told so
+    /// instead of getting its turn.
+    #[tokio::test]
+    async fn a_ban_earned_while_waiting_ends_the_wait_with_a_refusal() {
+        let auth = LinuxAuthenticator::detached(1, "/nonexistent/shadow");
+        let guesser = Guesser::direct("10.0.0.1", "ada");
+        let other = Guesser::direct("10.0.0.2", "bea");
+        let running = auth
+            .password_turn(&other, None)
+            .await
+            .expect("the first turn");
+        let waiting = auth.password_turn(&guesser, None);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        assert!(auth.note_wrong_password(&guesser, "root").await.is_err());
+        drop(running);
+        assert!(waiting.await.err().and_then(|e| e.retry_after()).is_some());
+    }
+
+    /// The strangers have spent their budget. Somebody signed in changes their
+    /// password from an address that never logged in, and does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_password_change_does_not_wait_with_the_strangers() {
+        let auth = LinuxAuthenticator::detached(1, "/nonexistent/shadow");
+        for i in 0..4 {
+            let peer = format!("198.51.100.{i}");
+            LinuxContext::check_password(&auth.context, &peer, "root", "x".into(), None)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        let started = tokio::time::Instant::now();
+        let guesser = Guesser::direct("192.0.2.1", "ada");
+        drop(auth.password_turn(&guesser, None).await.expect("a turn"));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        let login =
+            LinuxContext::check_password(&auth.context, "192.0.2.1", "root", "x".into(), None);
+        assert!(login.await.is_ok());
+        assert!(started.elapsed() >= Duration::from_secs(3), "a login does");
+    }
+
+    /// Over a real connection, because actix keeps the handler of a client that
+    /// has gone: only the socket says that nobody waits for the answer.
+    #[actix_web::test]
+    async fn a_client_that_hangs_up_gives_its_place_back() {
+        use std::io::Write;
+
+        let auth = LinuxAuthenticator::detached(5, "/nonexistent/shadow");
+        let app = auth.clone();
+        let server = actix_web::HttpServer::new(move || {
+            actix_web::App::new().service(actix_web::web::scope("/api").wrap(app.clone()))
+        })
+        .workers(1)
+        .on_connect(|socket, data| {
+            let socket = socket.downcast_ref::<actix_web::rt::net::TcpStream>();
+            data.insert(Connection::of(socket.expect("plain HTTP")));
+        })
+        .bind("127.0.0.1:0")
+        .unwrap();
+        let address = server.addrs()[0];
+        let server = server.run();
+        let stop = server.handle();
+        actix_web::rt::spawn(server);
+
+        let waiting = |count| {
+            let auth = auth.clone();
+            async move {
+                for _ in 0..500 {
+                    if auth.context.lock().await.checks_waiting() == count {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        let running = auth
+            .password_turn(&Guesser::direct("10.0.0.1", "ada"), None)
+            .await;
+        let clients: Vec<_> = (0..3)
+            .map(|_| {
+                let mut client = std::net::TcpStream::connect(address).unwrap();
+                client
+                    .write_all(b"GET /api HTTP/1.1\r\nHost: b\r\nAuthorization: Basic YTpi\r\n\r\n")
+                    .unwrap();
+                client
+            })
+            .collect();
+        assert!(waiting(3).await, "all three are in line");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(waiting(3).await, "and stay there while they are connected");
+        drop(clients);
+        assert!(waiting(0).await, "nobody waits any more");
+        drop(running);
+        stop.stop(false).await;
+    }
+
+    /// The old password was right when it was checked and is not any more when
+    /// the result is recorded. Neither a login nor a Basic request may go on
+    /// with it, and the owner's own new password is not held up by it.
+    #[tokio::test]
+    async fn a_login_in_progress_does_not_survive_a_password_change() {
+        let dir = scratch("in-progress");
+        let shadow = dir.join("shadow");
+        std::fs::write(&shadow, shadow_line("root", "old")).unwrap();
+        let auth = LinuxAuthenticator::detached(1, &shadow);
+        reload(&shadow, &auth.context).await;
+
+        let mut checks = Vec::new();
+        for _ in 0..2 {
+            let check =
+                LinuxContext::check_password(&auth.context, "peer", "root", "old".into(), None)
+                    .await;
+            checks.push(check.unwrap_or_else(|e| panic!("{e}")).0);
+        }
+        replace(&shadow, &shadow_line("root", "new"));
+        auth.password_change_succeeded(&Guesser::direct("owner", "root"), "root")
+            .await;
+
+        let mut context = auth.context.lock().await;
+        let login = context
+            .establish_session("peer", "root".into(), checks.pop().unwrap())
+            .await;
+        assert_eq!(
+            login.err(),
+            Some(crate::authentication::authentication_errors::AuthenticationError::IncorrectCredentials)
+        );
+        assert!(context
+            .finish_basic("peer", "root".into(), checks.pop().unwrap())
+            .is_err());
+        drop(context);
+        assert!(logs_in(&auth.context, "root", "new").await);
+        // With a limit of one miss, a counted one would be a ban here.
+        let body = br#"{"username":"root","password":"new"}"#;
+        assert!(auth
+            .context
+            .lock()
+            .await
+            .authenticate_request("peer", body)
+            .await
+            .is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Two renames in a row: the watch on the first replaced inode ends, and

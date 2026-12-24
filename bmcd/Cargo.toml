@@ -94,6 +94,8 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 # serialises. A dev-dependency on purpose: it never reaches the board.
 jsonschema = "0.30"
 tempfile = "3.11"
+# A clock that a test can move, for the waits of the password queue.
+tokio = { version = "1.43.0", features = ["test-util"] }
 
 [features]
 stubbed = []
