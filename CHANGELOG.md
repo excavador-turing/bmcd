@@ -10,6 +10,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Thank you, Ayuei ([@Ayuei](https://github.com/Ayuei)), for the fix to the
+restart of the daemon on a v2.4 board
+([#67](https://github.com/excavador-turing/bmcd/pull/67)), and adberger
+([@adberger](https://github.com/adberger)) for testing it on one.
+
+### Fixed
+
+- **Restarting the daemon on a v2.4 board no longer power-cycles every node.**
+  A v2.4 board has no latch to read back, so the daemon requested the four
+  enable lines at 0, which cut the power of every running node, then read them
+  as all off, took that for a cold boot and switched the persisted nodes back
+  on. It now requests the lines at what the kernel's node power devices
+  (`/sys/bus/platform/devices/nodeN-power/state`) were last set to: the state
+  the previous daemon left. This is the v2.4 half of #58, which did the same
+  for latching boards from the latch shadow. If a device cannot be read, the
+  daemon logs an error and requests the lines at 0 as before, which cuts the
+  power of running nodes. With the firmware's kexec reboot a node also keeps
+  running through a reboot of the BMC, an update included: tested on a v2.4
+  board with one CM5. A reset through U-Boot still powers the modules down
+  there; the persisted state is then restored as before.
+
 ## [2.54.0] — 2026-12-24
 
 ### Changed
