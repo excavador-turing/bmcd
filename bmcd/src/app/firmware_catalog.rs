@@ -630,7 +630,11 @@ async fn persist(value: &Catalog) {
             return;
         }
     };
-    if let Err(e) = tokio::fs::write(CATALOG_PATH, body).await {
+    let wrote = tokio::task::spawn_blocking(move || {
+        crate::utils::write_durably(std::path::Path::new(CATALOG_PATH), body.as_bytes())
+    })
+    .await;
+    if let Err(e) = wrote.map_err(std::io::Error::other).and_then(|r| r) {
         tracing::warn!("cannot write {CATALOG_PATH}: {e}");
     }
 }

@@ -161,9 +161,13 @@ pub async fn store(servers: &[String]) -> Result<(), String> {
             Err(e) => return Err(format!("cannot remove {SOURCE_FILE}: {e}")),
         }
     } else {
-        tokio::fs::write(SOURCE_FILE, render(servers))
-            .await
-            .map_err(|e| format!("cannot write {SOURCE_FILE}: {e}"))?;
+        let body = render(servers);
+        tokio::task::spawn_blocking(move || {
+            crate::utils::write_durably(std::path::Path::new(SOURCE_FILE), body.as_bytes())
+        })
+        .await
+        .map_err(|e| format!("cannot write {SOURCE_FILE}: {e}"))?
+        .map_err(|e| format!("cannot write {SOURCE_FILE}: {e}"))?;
     }
 
     reload().await

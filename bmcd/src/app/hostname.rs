@@ -92,9 +92,13 @@ pub async fn current() -> Option<String> {
 pub async fn set(name: &str) -> Result<(), String> {
     validate(name)?;
 
-    tokio::fs::write(HOSTNAME_FILE, format!("{name}\n"))
-        .await
-        .map_err(|e| format!("cannot write {HOSTNAME_FILE}: {e}"))?;
+    let persisted = format!("{name}\n");
+    tokio::task::spawn_blocking(move || {
+        crate::utils::write_durably(std::path::Path::new(HOSTNAME_FILE), persisted.as_bytes())
+    })
+    .await
+    .map_err(|e| format!("cannot write {HOSTNAME_FILE}: {e}"))?
+    .map_err(|e| format!("cannot write {HOSTNAME_FILE}: {e}"))?;
 
     // Writing this sysctl is `sethostname(2)`, and it is the same file the
     // `about` endpoint has always read the name back from -- so one path
