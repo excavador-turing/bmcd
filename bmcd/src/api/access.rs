@@ -323,7 +323,10 @@ async fn set_password(
 
     let guesser = guesser_of(&request);
     let actor = actor_of(&request).name;
-    let turn = match auth.password_turn(&guesser).await {
+    let turn = match auth
+        .password_turn(&guesser, request.conn_data().copied())
+        .await
+    {
         Ok(turn) => turn,
         Err(error) => return refusal_for_guess(error),
     };

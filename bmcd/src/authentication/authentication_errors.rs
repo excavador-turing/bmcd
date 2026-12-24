@@ -57,13 +57,14 @@ pub enum AuthenticationError {
             they are correct.",
             format_duration(Duration::from_secs(ban_seconds_remaining(*.0))))]
     ExceededAllowedAttempts(Instant),
-    /// The address already has as many checks waiting as it may. This one was
-    /// not run, so it is no miss, and the wait is for the queue, not a ban.
+    /// Too many checks wait already, from this address or from all of them.
+    /// This one was not run, so it is no miss, and the wait, in seconds, is for
+    /// a place in the queue, not for a ban to end.
     #[error(
-        "too many password checks from this address are waiting. This one \
-            was not made; try again in a moment"
+        "too many password checks are waiting. This one was not made; try \
+            again in a moment"
     )]
-    TooManyChecks,
+    TooManyChecks(u64),
     /// The check itself could not run: the stored hash is in a form the
     /// validator cannot read, or the blocking task died. It says nothing
     /// about the password offered, so it is never counted against the peer.
@@ -100,7 +101,7 @@ impl AuthenticationError {
     pub fn retry_after(&self) -> Option<u64> {
         match self {
             Self::ExceededAllowedAttempts(deadline) => Some(ban_seconds_remaining(*deadline)),
-            Self::TooManyChecks => Some(1),
+            Self::TooManyChecks(wait) => Some(*wait),
             _ => None,
         }
     }

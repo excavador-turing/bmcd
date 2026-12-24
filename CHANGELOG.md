@@ -72,6 +72,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   account.** It cleared the caller's whole count, so somebody signed in could
   guess another account's password without ever being banned. Now only the
   misses against the changed account are forgotten.
+- **Guessing from many addresses no longer keeps you out.** Twenty wrong
+  passwords, from any addresses, made every address without a recent login wait
+  a minute, and somebody could renew that for as long as they liked. Such
+  addresses are now slowed down instead: 20 password checks at once, and then
+  one every three seconds for all of them together. The networks take turns and
+  so do the addresses in a network, so a login with the right password gets in,
+  after a minute at the most once it is in line. At most 20 checks wait; one
+  more is a 429 with `Retry-After`. Sessions and addresses that logged in
+  within a day are not slowed, and the ban of a single address is as before.
 
 ## [2.53.0] — 2026-12-24
 

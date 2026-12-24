@@ -14,7 +14,8 @@
 use super::authentication_errors::AuthenticationError;
 use super::authentication_errors::SchemedAuthError;
 use super::ban_patrol::BanPatrol;
-use super::hash_queue::{HashQueue, Turn};
+use super::connection::Connection;
+use super::hash_queue::{HashQueue, Turn, Waiting};
 use super::passwd_validator::PasswordValidator;
 use super::passwd_validator::UnixValidator;
 use super::passwd_validator::UNKNOWN_USER_HASH;
@@ -25,6 +26,11 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant};
+
+/// How many password checks all addresses without a recent login have together
+/// before they are slowed down, as a multiple of the attempts one address has
+/// before its ban: 20 when that is the default of 5.
+const STRANGERS_BUDGET_FACTOR: usize = 4;
 
 pub struct AuthenticationContext<P>
 where
@@ -63,7 +69,7 @@ where
             password_validator: PhantomData::<UnixValidator>,
             expire_timeout,
             ban_patrol: BanPatrol::new(authentication_attempts),
-            hashes: HashQueue::default(),
+            hashes: HashQueue::new(authentication_attempts.saturating_mul(STRANGERS_BUDGET_FACTOR)),
             local_token: None,
         }
     }
@@ -128,8 +134,7 @@ where
         // session that is open is not a password guess, so somebody else's
         // misses must not end it. For the same reason a session request says
         // nothing about those misses. It does not clear the count and it does
-        // not renew the exemption from the shared budget: only a correct
-        // password does.
+        // not make the address a known one: only a correct password does.
         //
         // An unknown token is refused but not penalised. The store is in
         // memory, so a restart forgets every session, and an expired token is
@@ -139,7 +144,7 @@ where
         // A token is 64 random alphanumerics; the ban buys nothing against
         // guessing one. A ban that already stands is still the answer.
         let Some((username, last_access)) = self.token_store.get_mut(token) else {
-            self.ban_patrol.patrole_key(peer)?;
+            self.ban_patrol.patrole_ban(peer)?;
             return Err(AuthenticationError::NoMatch(token.to_string()));
         };
 
@@ -152,7 +157,7 @@ where
         }
 
         self.token_store.remove(token);
-        self.ban_patrol.patrole_key(peer)?;
+        self.ban_patrol.patrole_ban(peer)?;
         Err(AuthenticationError::TokenExpired(instant))
     }
 
@@ -238,6 +243,9 @@ where
     /// meantime may have earned one. The hash is read then too, so it is the
     /// one that is stored now.
     ///
+    /// An address without a recent login may have to wait longer: see
+    /// [`super::hash_queue`]. The wait ends when `client` has gone.
+    ///
     /// The caller keeps the [`Turn`] until it has recorded the outcome: the
     /// next check starts when that is dropped.
     pub async fn check_password(
@@ -245,13 +253,15 @@ where
         peer: &str,
         username: &str,
         password: String,
+        client: Option<Connection>,
     ) -> Result<(CheckedPassword, Option<Turn>), AuthenticationError> {
-        let queue = {
+        let waiting = {
             let mut context = context.lock().await;
             context.ban_patrol.patrole_ban(peer)?;
-            context.hashes.clone()
+            let known = context.ban_patrol.is_known(peer);
+            context.hashes.join(peer, known)?
         };
-        let turn = queue.turn(peer).await?;
+        let turn = waiting.turn(client).await?;
         let lookup = context.lock().await.password_hash(peer, username)?;
         let (outcome, turn) = turn.check::<P>(lookup.hash.clone(), password).await;
         let checked = CheckedPassword {
@@ -262,9 +272,22 @@ where
         Ok((checked, turn))
     }
 
-    /// The queue every password hash waits in, a password change included.
-    pub fn hash_queue(&self) -> HashQueue {
-        self.hashes.clone()
+    /// Get in line to check a current password for a password change.
+    ///
+    /// Never with the strangers: the caller is signed in, and their count
+    /// follows them to whatever address they come from.
+    pub fn password_change_turn(
+        &mut self,
+        guesser: &Guesser,
+    ) -> Result<Waiting, AuthenticationError> {
+        self.password_guess_allowed(guesser)?;
+        self.hashes.join(guesser.queue_key(), true)
+    }
+
+    /// How many password checks wait for their turn.
+    #[cfg(test)]
+    pub fn checks_waiting(&self) -> usize {
+        self.hashes.waiting()
     }
 
     /// Whether this caller may offer a current password.
@@ -275,7 +298,7 @@ where
         if let Some(peer) = &guesser.peer {
             self.ban_patrol.patrole_ban(peer)?;
         }
-        self.ban_patrol.patrole_key(&guesser.actor)
+        self.ban_patrol.patrole_ban(&guesser.actor)
     }
 
     /// Count a wrong current password against the peer and against the actor,
@@ -283,8 +306,7 @@ where
     ///
     /// Both are counted even when the first one has just crossed into a ban,
     /// so the actor cannot continue from a fresh address on the next try.
-    /// `Ok` means the guess was counted and neither key is banned yet. One
-    /// call into the patrol: the two keys are one attempt.
+    /// `Ok` means the guess was counted and neither key is banned yet.
     ///
     /// The bans are read again first. The hash runs with the lock released, so
     /// a burst of parallel changes all pass the first check; counting each of
@@ -296,27 +318,31 @@ where
         account: &str,
     ) -> Result<(), AuthenticationError> {
         self.password_guess_allowed(guesser)?;
-        match &guesser.peer {
-            Some(peer) => self
-                .ban_patrol
-                .penalize_attempt(&[peer.as_str(), guesser.actor.as_str()], account),
-            None => self.ban_patrol.penalize_key(&guesser.actor, account),
-        }
+        let peer = guesser.peer.as_deref();
+        let keys: Vec<_> = peer.into_iter().chain([guesser.actor.as_str()]).collect();
+        self.ban_patrol.penalize_attempt(&keys, account)
     }
 
     /// The password of `account` was changed: what this caller mistyped for
     /// that account on the way is forgiven, for the address and for the actor.
     /// Their misses against other accounts stay.
     ///
-    /// The address gave a correct password, so it is exempt from the shared
-    /// budget as after a login: the caller has to sign in again now.
+    /// The address gave a correct password, so it is a known one as after a
+    /// login: the caller has to sign in again now.
     pub fn password_change_succeeded(&mut self, guesser: &Guesser, account: &str) {
         for key in guesser.peer.iter().chain([&guesser.actor]) {
             self.ban_patrol.forgive(key, account);
         }
         if let Some(peer) = &guesser.peer {
-            self.ban_patrol.trust(peer);
+            self.know(peer);
         }
+    }
+
+    /// This address gave a correct password. What it still has waiting among
+    /// the strangers does not have to wait there any more.
+    fn know(&mut self, peer: &str) {
+        self.ban_patrol.know(peer);
+        self.hashes.now_known(peer);
     }
 
     /// What a finished check means now that the lock is held again.
@@ -363,6 +389,7 @@ where
         match outcome {
             Ok(()) => {
                 self.ban_patrol.clear_penalties(peer);
+                self.know(peer);
                 Ok(())
             }
             Err(AuthenticationError::IncorrectCredentials) => Err(self
@@ -521,7 +548,7 @@ impl Guesser {
     ///
     /// Every user of the gateway comes from the gateway's address. Counting
     /// that address would let one of them lock out the others, so only the
-    /// person is counted, and the shared budget is not touched either.
+    /// person is counted.
     pub fn behind_gateway(actor: &str) -> Self {
         Self {
             peer: None,
@@ -623,7 +650,7 @@ pub mod tests {
             password_validator: PhantomData::<UnixValidator>,
             expire_timeout: Duration::from_secs(20),
             ban_patrol: BanPatrol::new(10),
-            hashes: HashQueue::default(),
+            hashes: HashQueue::new(20),
             local_token: None,
         }
     }
@@ -798,7 +825,7 @@ pub mod tests {
             password_validator: PhantomData,
             expire_timeout: Duration::from_secs(20),
             ban_patrol: BanPatrol::new(attempts),
-            hashes: HashQueue::default(),
+            hashes: HashQueue::new(20),
             local_token: None,
         }
     }
@@ -881,12 +908,13 @@ pub mod tests {
             password_validator: PhantomData::<Counting>,
             expire_timeout: Duration::from_secs(20),
             ban_patrol: BanPatrol::new(3),
-            hashes: HashQueue::default(),
+            hashes: HashQueue::new(20),
             local_token: None,
         });
         let burst = (0..8).map(|_| async {
             let checked =
-                AuthenticationContext::check_password(&context, "peer", "root", "x".into()).await;
+                AuthenticationContext::check_password(&context, "peer", "root", "x".into(), None)
+                    .await;
             match checked {
                 Ok((checked, _turn)) => context
                     .lock()
@@ -919,31 +947,6 @@ pub mod tests {
             assert!(context.note_wrong_password(&guesser, "root").is_ok());
             assert!(context.note_wrong_password(&guesser, "root").is_err());
         }
-    }
-
-    /// Anybody who can reach the board can spend the shared budget. That must
-    /// not end a session. Using the session does not buy the address more
-    /// password guesses: only a correct password does.
-    #[tokio::test]
-    async fn the_shared_budget_does_not_refuse_a_session() {
-        let mut context = context_with_attempts(5);
-        context
-            .token_store
-            .insert("token".into(), ("root".into(), Instant::now()));
-        for i in 0..5 {
-            for _ in 0..5 {
-                let _ = context.ban_patrol.penalize(&format!("198.51.100.{i}"));
-            }
-        }
-        assert!(context.password_hash("192.0.2.1", "root").is_err());
-        assert!(context
-            .authorize_request("192.0.2.1", "Bearer token")
-            .await
-            .is_ok());
-        assert!(
-            context.password_hash("192.0.2.1", "root").is_err(),
-            "a session request is not a correct password"
-        );
     }
 
     #[test]

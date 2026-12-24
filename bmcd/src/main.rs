@@ -45,6 +45,7 @@ use actix_web::{
 };
 use anyhow::Context;
 use app::{bmc_application::BmcApplication, event_application::run_event_listener};
+use authentication::connection::Connection;
 use authentication::verified_proxy::VerifiedProxy;
 use clap::{command, value_parser, Arg, ArgAction};
 use config::Log;
@@ -290,7 +291,11 @@ async fn main() -> anyhow::Result<()> {
                 // verdict alone would admit every anonymous client on the
                 // management LAN as a trusted proxy, which is the whole of
                 // the authentication bypass this must not have.
+                //
+                // The connection itself goes first, for the password checks
+                // that wait: see `authentication::connection`.
                 .on_connect_ext(|stream: &TlsStream<TcpStream>, ext: &mut Extensions| {
+                    ext.insert(Connection::of(stream.get_ref()));
                     let ssl = stream.ssl();
                     if ssl.verify_result() != X509VerifyResult::OK {
                         return;

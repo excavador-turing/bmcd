@@ -14,6 +14,7 @@
 use super::{
     authentication_context::{Actor, AuthenticationContext, PendingAuthorization},
     authentication_errors::{AuthenticationError, SchemedAuthError},
+    connection::Connection,
     factory_password::{FactoryPassword, REFUSAL},
     passwd_validator::UnixValidator,
     request_policy,
@@ -237,8 +238,9 @@ where
             let authorized = match pending {
                 Ok(PendingAuthorization::Decided(actor)) => Ok(actor),
                 Ok(PendingAuthorization::Password { username, password }) => {
+                    let client = request.request().conn_data::<Connection>().copied();
                     match AuthenticationContext::check_password(
-                        &context, &peer, &username, password,
+                        &context, &peer, &username, password, client,
                     )
                     .await
                     {
@@ -353,8 +355,11 @@ async fn authentication_request<B>(
 
     // The ban check and the hash lookup are the map. The crypt is not.
     // `_turn` is held until the session is there or the miss is counted.
+    let client = request.request().conn_data::<Connection>().copied();
     let (checked, _turn) =
-        match AuthenticationContext::check_password(context, peer, &username, password).await {
+        match AuthenticationContext::check_password(context, peer, &username, password, client)
+            .await
+        {
             Ok(checked) => checked,
             Err(error) => {
                 return match error.retry_after() {
@@ -1232,6 +1237,61 @@ mod tests {
                 .expect("the middleware always answers");
             assert_eq!(answer.status(), expected, "{credential}");
         }
+    }
+
+    /// Somebody guesses from many addresses, each under its own limit. A new
+    /// device waits for its turn with the right password and gets in; it is
+    /// not refused. After that it is a known address and does not wait, and a
+    /// session never did.
+    #[tokio::test(start_paused = true)]
+    async fn a_correct_password_gets_in_while_many_addresses_guess() {
+        let service = service();
+        let started = Instant::now();
+        for i in 0..20 {
+            let refused = service
+                .call(wrong_password(&format!("198.51.100.{i}:1")))
+                .await
+                .expect("the middleware always answers");
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "address {i}");
+        }
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the first twenty are free"
+        );
+
+        let attack = futures::future::join_all(
+            (20..40).map(|i| service.call(wrong_password(&format!("198.51.100.{i}:1")))),
+        );
+        let operator = async {
+            let session = rest_call_from(PEER)
+                .insert_header((header::AUTHORIZATION, format!("Bearer {TOKEN}")))
+                .to_srv_request();
+            assert_eq!(
+                service.call(session).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(started.elapsed(), Duration::ZERO, "a session does not wait");
+
+            let first = service.call(login(PEER, PASSWORD)).await.unwrap();
+            assert_eq!(first.status(), StatusCode::OK);
+            let waited = started.elapsed();
+            assert!(
+                waited >= Duration::from_secs(3) && waited < Duration::from_secs(7),
+                "{waited:?}"
+            );
+            let again = service.call(login(PEER, PASSWORD)).await.unwrap();
+            assert_eq!(again.status(), StatusCode::OK);
+            assert_eq!(started.elapsed(), waited, "a known address does not wait");
+        };
+        let (attack, ()) = futures::join!(attack, operator);
+        let put_out = attack
+            .into_iter()
+            .map(|answer| answer.unwrap())
+            .filter(|answer| answer.status() == StatusCode::TOO_MANY_REQUESTS)
+            .collect::<Vec<_>>();
+        assert_eq!(put_out.len(), 1, "one gave its place to the operator");
+        assert_eq!(retry_after(&put_out[0]), 3);
     }
 
     /// Below the ban too: a page polling with a session must not reset the
