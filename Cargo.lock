@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "bmcd"
-version = "2.52.1"
+version = "2.53.0"
 dependencies = [
  "actix",
  "actix-files",
