@@ -101,7 +101,9 @@ pub struct ImportReport {
 /// other four, because the alternative is an operator with nothing at all in
 /// front of a board B.
 pub async fn export(bmc: &BmcApplication) -> ConfigExport {
-    let hostname = crate::app::hostname::current().await;
+    let hostname = crate::app::hostname::current()
+        .await
+        .map(|raw| crate::app::hostname::trimmed(&raw));
     let ntp = crate::app::ntp::load().await;
     let sources = crate::app::firmware_sources::load().await;
 
@@ -129,11 +131,11 @@ pub async fn export(bmc: &BmcApplication) -> ConfigExport {
         exported_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         exported_from: ExportOrigin {
             hostname: hostname.clone(),
-            board_serial: crate::api::legacy::read_board_info()
+            board_serial: crate::app::bmc_info::read_board_info()
                 .await
                 .ok()
                 .and_then(|(_, _, serial)| serial),
-            firmware: crate::api::legacy::firmware_version().await,
+            firmware: crate::app::bmc_info::firmware_version().await,
         },
         hostname,
         // An empty list is the shipped default, and exporting it as "no NTP

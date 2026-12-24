@@ -34,7 +34,7 @@ const LIVE_HOSTNAME: &str = "/proc/sys/kernel/hostname";
 
 /// On the overlay, so a rename survives a firmware upgrade rather than
 /// reverting to the image's `turingpi` at the next update.
-const HOSTNAME_FILE: &str = "/etc/hostname";
+pub const HOSTNAME_FILE: &str = "/etc/hostname";
 
 /// RFC 1123 allows 63 octets per label. Longer is refused rather than
 /// truncated: a silently shortened name is one that disagrees with what was
@@ -71,16 +71,33 @@ pub fn validate(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The live name, from the kernel rather than the file.
+/// A trailing NUL or newline comes off. Surrounding spaces stay.
+///
+/// About reported the name this way. A name that is only a newline is empty.
+/// This does not trim surrounding space, and it does not leave a trailing
+/// NUL: the hostname endpoint and a settings export do that, with [`trimmed`].
+pub fn normalize(raw: &str) -> String {
+    raw.trim_end_matches(['\0', '\n']).to_string()
+}
+
+/// Surrounding whitespace comes off. A trailing NUL stays.
+///
+/// `trim` does not treat NUL as whitespace, and that is the string the
+/// hostname endpoint and a config export returned. A name that is only a
+/// newline is empty.
+pub fn trimmed(raw: &str) -> String {
+    raw.trim().to_string()
+}
+
+/// The live name, from the kernel rather than the file, as the kernel wrote it.
 ///
 /// The file is what the board will be called after a reboot; these differ if
 /// someone has run `hostname` by hand, and the interface should show what the
-/// board answers to now.
+/// board answers to now. Callers strip what they always stripped: About uses
+/// [`normalize`], and the hostname endpoint and a settings export use
+/// [`trimmed`].
 pub async fn current() -> Option<String> {
-    tokio::fs::read_to_string(LIVE_HOSTNAME)
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
+    tokio::fs::read_to_string(LIVE_HOSTNAME).await.ok()
 }
 
 /// Renames the board, now and after the next reboot.
@@ -173,5 +190,19 @@ mod tests {
         let sixty_four = "a".repeat(64);
         assert!(validate(&sixty_three).is_ok());
         assert!(validate(&sixty_four).is_err());
+    }
+
+    #[test]
+    fn the_live_name_keeps_the_bytes_each_caller_returned() {
+        // About: a trailing NUL or newline comes off, and the spaces stay.
+        assert_eq!(normalize(" name \n"), " name ");
+        assert_eq!(normalize("name\0"), "name");
+        assert_eq!(normalize("\n"), "");
+
+        // The hostname endpoint and a config export share `trimmed`:
+        // surrounding space comes off, and a trailing NUL stays.
+        assert_eq!(trimmed(" name \n"), "name");
+        assert_eq!(trimmed("name\0"), "name\0");
+        assert_eq!(trimmed("\n"), "");
     }
 }

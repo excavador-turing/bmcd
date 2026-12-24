@@ -36,6 +36,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The catalog still gives up at its deadline and still reads the exit status
   before stdout. The update check still trusts a `{` line before the exit
   status. The sentences and status codes a caller returns are unchanged.
+- **The firmware version, the kernel release, the EEPROM identity and the live
+  hostname are read in `app`.** About, system information, the catalog, the
+  upgrade worker, metrics and a settings export ask `app/bmc_info` and
+  `app/hostname`. The persisted hostname file is `hostname::HOSTNAME_FILE`.
+  About still drops only a trailing NUL or newline. The hostname endpoint
+  and a settings export still trim whitespace and leave a trailing NUL.
+  The strings on `/api/bmc` stay the same.
 
 ## [2.53.0] — 2026-12-24
 

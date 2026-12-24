@@ -35,6 +35,7 @@
 //! board's serial-adjacent details, its firmware versions and its traffic
 //! counters -- would be the same mistake twice.
 use crate::app::bmc_application::{BmcApplication, UsbConfig};
+use crate::app::bmc_info::firmware_version;
 use crate::app::cooling_device::CoolingDevice;
 use crate::app::firmware_info::{get_firmware_slots, FirmwareSlots, Freshness};
 use crate::app::health_info::{get_health, Health};
@@ -243,7 +244,7 @@ async fn collect(bmc: &BmcApplication, certificate: Certificate) -> Snapshot {
         usb,
         health: get_health().await,
         firmware: get_firmware_slots(
-            super::legacy::firmware_version().await,
+            firmware_version().await,
             // A scrape must not read the flash each time.
             Freshness::MayBeKept,
         )
