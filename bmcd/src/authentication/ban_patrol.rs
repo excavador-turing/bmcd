@@ -23,7 +23,7 @@ const BAN_DURATION: Duration = Duration::from_secs(60);
 const GLOBAL_ATTEMPT_FACTOR: usize = 4;
 const PENALTY_CAP: usize = 1024;
 /// How long a counter outlives its last miss, and how long an address that
-/// proved a credential stays exempt from the shared budget. Longer than the
+/// gave a correct password stays exempt from the shared budget. Longer than the
 /// longest ban (1024 minutes), so a count never goes while its ban stands.
 const MEMORY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -76,13 +76,13 @@ impl Penalty {
 ///
 /// - It pauses password checks for one [`BAN_DURATION`], and then starts at
 ///   zero. It never doubles, and misses during the pause do not extend it.
-/// - It never applies to an address that proved a credential within
+/// - It never applies to an address that gave a correct password within
 ///   [`MEMORY`], nor to a session token. An operator at work is not locked out
 ///   by somebody else's misses.
 pub struct BanPatrol {
     penalties: HashMap<String, Penalty>,
     global: Penalty,
-    /// Addresses that proved a credential, and when they last did.
+    /// Addresses that gave a correct password, and when they last did.
     trusted: HashMap<String, Instant>,
     max_authentication_attempts: usize,
 }
@@ -137,7 +137,8 @@ impl BanPatrol {
     }
 
     /// Whether this key itself is banned. The shared budget is not consulted:
-    /// this is the check for a session token, which is not a password guess.
+    /// this is the check for a person rather than an address, and for a token
+    /// that is no session, which is not a password guess.
     pub fn patrole_key(&mut self, key: &str) -> Result<(), AuthenticationError> {
         let now = Instant::now();
         self.expire(now);
@@ -157,7 +158,7 @@ impl BanPatrol {
         Self::refusal("every new address", &self.global, Instant::now()).map_or(Ok(()), Err)
     }
 
-    /// This address proved a credential: drops its counter and exempts it from
+    /// This address gave a correct password: drops its counter and exempts it from
     /// the shared budget. The shared counter is left as it is: one successful
     /// login does not hand the remaining budget back.
     pub fn clear_penalties(&mut self, peer: &str) {
@@ -204,12 +205,7 @@ impl BanPatrol {
             }
         }
         for key in keys {
-            let key = *key;
-            self.penalties
-                .entry(key.to_string())
-                .or_insert_with(|| Penalty::at(now))
-                .bump(now, self.max_authentication_attempts);
-            self.enforce_cap(key, now);
+            self.count(key, now);
         }
 
         // A key's own ban is what this reports, the first such key in `keys`.
@@ -221,6 +217,23 @@ impl BanPatrol {
             Some(peer) => self.patrole_ban(peer),
             None => Ok(()),
         }
+    }
+
+    /// One failed attempt by a key that is not an address. The shared counter
+    /// is about addresses, so it does not move.
+    pub fn penalize_key(&mut self, key: &str) -> Result<(), AuthenticationError> {
+        let now = Instant::now();
+        self.expire(now);
+        self.count(key, now);
+        self.patrole_key(key)
+    }
+
+    fn count(&mut self, key: &str, now: Instant) {
+        self.penalties
+            .entry(key.to_string())
+            .or_insert_with(|| Penalty::at(now))
+            .bump(now, self.max_authentication_attempts);
+        self.enforce_cap(key, now);
     }
 
     /// Over the cap, the oldest miss goes first, and a key whose ban still

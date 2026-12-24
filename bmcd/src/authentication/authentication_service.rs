@@ -1213,25 +1213,61 @@ mod tests {
         assert_eq!(correct.status(), StatusCode::OK);
     }
 
-    /// The ban itself is not loosened by that: a peer already banned for wrong
-    /// passwords is refused with a 429 whatever it offers, a token included.
+    /// The ban is about the address and a session is about a person. People
+    /// share an address, so one of them mistyping a password does not sign the
+    /// others out. A token this daemon does not know still hears the ban, and
+    /// the session does not lift it: the next password is refused as before.
     #[actix_web::test]
-    async fn a_banned_peer_is_still_refused_with_a_token() {
+    async fn a_session_outlives_a_ban_of_its_address_and_does_not_lift_it() {
         let service = service();
 
         for _ in 0..ATTEMPTS {
             let _ = service.call(wrong_password(PEER)).await;
         }
 
-        let banned = service
-            .call(
-                rest_call_from(PEER)
-                    .insert_header((header::AUTHORIZATION, format!("Bearer {TOKEN}")))
-                    .to_srv_request(),
-            )
-            .await
-            .expect("the middleware always answers");
-        assert_eq!(banned.status(), StatusCode::TOO_MANY_REQUESTS);
+        for (credential, expected) in [
+            (format!("Bearer {TOKEN}"), StatusCode::OK),
+            (
+                "Bearer not-a-session".to_string(),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (basic("root", PASSWORD), StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let answer = service
+                .call(
+                    rest_call_from(PEER)
+                        .insert_header((header::AUTHORIZATION, credential.clone()))
+                        .to_srv_request(),
+                )
+                .await
+                .expect("the middleware always answers");
+            assert_eq!(answer.status(), expected, "{credential}");
+        }
+    }
+
+    /// Below the ban too: a page polling with a session must not reset the
+    /// count of somebody guessing from the same address.
+    #[actix_web::test]
+    async fn a_session_request_does_not_clear_the_misses_of_its_address() {
+        let service = service();
+        let mut last = StatusCode::OK;
+        for _ in 0..ATTEMPTS {
+            last = service
+                .call(wrong_password(PEER))
+                .await
+                .expect("the middleware always answers")
+                .status();
+            let page = service
+                .call(
+                    rest_call_from(PEER)
+                        .insert_header((header::AUTHORIZATION, format!("Bearer {TOKEN}")))
+                        .to_srv_request(),
+                )
+                .await
+                .expect("the middleware always answers");
+            assert_eq!(page.status(), StatusCode::OK);
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
     }
 
     fn retry_after<B>(response: &ServiceResponse<B>) -> u64 {

@@ -49,6 +49,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   refusal and an address refusal are `app/refusal::Refusal`. The bytes of a
   token, a compare and a refusal are unchanged.
 
+### Fixed
+
+- **People behind one address no longer sign each other out.** A ban of an
+  address refused every session from it as well, and a page using a session
+  cleared the count of wrong passwords from the same address. An open session
+  now works during a ban, and only a correct password clears a count. A wrong
+  current password from a person behind a gateway counts against that person,
+  not against the gateway's address.
+
 ## [2.53.0] — 2026-12-24
 
 Most of this release is the work of Daniel Steinhauf

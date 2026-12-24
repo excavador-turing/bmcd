@@ -119,18 +119,23 @@ where
         peer: &str,
         token: &str,
     ) -> Result<String, AuthenticationError> {
-        // This address's own ban only. The shared budget is there for password
-        // guesses and anybody can spend it, so it must not end a session.
-        self.ban_patrol.patrole_key(peer)?;
-
+        // The token first, the ban after. A ban is about the address, and the
+        // people behind one address (a NAT, a VPN, a jump host) share it: a
+        // session that is open is not a password guess, so somebody else's
+        // misses must not end it. For the same reason a session request says
+        // nothing about those misses. It does not clear the count and it does
+        // not renew the exemption from the shared budget: only a correct
+        // password does.
+        //
         // An unknown token is refused but not penalised. The store is in
         // memory, so a restart forgets every session, and an expired token is
         // removed from it below -- a client still holding either is not
         // guessing, and a page sends several requests at once. Counting those
         // banned the operator's address, and their correct password with it.
         // A token is 64 random alphanumerics; the ban buys nothing against
-        // guessing one. A ban that already stands still applies, above.
+        // guessing one. A ban that already stands is still the answer.
         let Some((username, last_access)) = self.token_store.get_mut(token) else {
+            self.ban_patrol.patrole_key(peer)?;
             return Err(AuthenticationError::NoMatch(token.to_string()));
         };
 
@@ -139,11 +144,11 @@ where
         if duration < self.expire_timeout {
             let username = username.clone();
             *last_access = Instant::now();
-            self.ban_patrol.clear_penalties(peer);
             return Ok(username);
         }
 
         self.token_store.remove(token);
+        self.ban_patrol.patrole_key(peer)?;
         Err(AuthenticationError::TokenExpired(instant))
     }
 
@@ -240,29 +245,19 @@ where
             .unwrap_or_else(|e| Err(AuthenticationError::CheckFailed(e.to_string())))
     }
 
-    /// The ban key for the person asking, as distinct from their source address.
-    ///
-    /// A password change is already authenticated, so rotating the source
-    /// address would otherwise start the attempt count over. The prefix keeps
-    /// the key from colliding with a peer address of the same spelling.
-    pub fn actor_penalty_key(actor: &str) -> String {
-        format!("actor:{actor}")
-    }
-
-    /// Whether this peer and this actor may offer a current password.
+    /// Whether this caller may offer a current password.
     ///
     /// Checked before the hash, so a ban that is already standing is not
     /// extended by another guess.
-    pub fn password_guess_allowed(
-        &mut self,
-        peer: &str,
-        actor: &str,
-    ) -> Result<(), AuthenticationError> {
-        self.ban_patrol.patrole_ban(peer)?;
-        self.ban_patrol.patrole_key(&Self::actor_penalty_key(actor))
+    pub fn password_guess_allowed(&mut self, guesser: &Guesser) -> Result<(), AuthenticationError> {
+        if let Some(peer) = &guesser.peer {
+            self.ban_patrol.patrole_ban(peer)?;
+        }
+        self.ban_patrol.patrole_key(&guesser.actor)
     }
 
-    /// Count a wrong current password against the peer and against the actor.
+    /// Count a wrong current password against the peer and against the actor,
+    /// or against the actor alone when the peer is a gateway.
     ///
     /// Both are counted even when the first one has just crossed into a ban,
     /// so the actor cannot continue from a fresh address on the next try.
@@ -273,22 +268,23 @@ where
     /// a burst of parallel changes all pass the first check; counting each of
     /// them would double the ban once per request, up to 17 hours. A guess
     /// that finishes under a standing ban hears the ban and nothing else.
-    pub fn note_wrong_password(
-        &mut self,
-        peer: &str,
-        actor: &str,
-    ) -> Result<(), AuthenticationError> {
-        self.password_guess_allowed(peer, actor)?;
-        let actor_key = Self::actor_penalty_key(actor);
-        self.ban_patrol
-            .penalize_attempt(&[peer, actor_key.as_str()])
+    pub fn note_wrong_password(&mut self, guesser: &Guesser) -> Result<(), AuthenticationError> {
+        self.password_guess_allowed(guesser)?;
+        match &guesser.peer {
+            Some(peer) => self
+                .ban_patrol
+                .penalize_attempt(&[peer.as_str(), guesser.actor.as_str()]),
+            None => self.ban_patrol.penalize_key(&guesser.actor),
+        }
     }
 
     /// The password was changed: what this caller mistyped on the way is
     /// forgiven, for the address and for the actor.
-    pub fn password_change_succeeded(&mut self, peer: &str, actor: &str) {
-        self.ban_patrol.clear_penalties(peer);
-        self.ban_patrol.forget(&Self::actor_penalty_key(actor));
+    pub fn password_change_succeeded(&mut self, guesser: &Guesser) {
+        if let Some(peer) = &guesser.peer {
+            self.ban_patrol.clear_penalties(peer);
+        }
+        self.ban_patrol.forget(&guesser.actor);
     }
 
     /// The ban and penalty bookkeeping for a finished password check.
@@ -429,6 +425,42 @@ pub enum PendingAuthorization {
         /// False when `hash` is [`UNKNOWN_USER_HASH`] rather than a shadow entry.
         known: bool,
     },
+}
+
+/// Who a password offered inside an authenticated request counts against.
+///
+/// The person asking has a count of their own, as distinct from their source
+/// address: a password change is already authenticated, so rotating the source
+/// address would otherwise start the count over.
+#[derive(Clone, Debug)]
+pub struct Guesser {
+    /// The source address, when it says something about the caller.
+    peer: Option<String>,
+    /// The person. The prefix keeps this key from colliding with an address
+    /// of the same spelling, and a local account from a gateway's user.
+    actor: String,
+}
+
+impl Guesser {
+    /// Somebody who signed in to this board from `peer`.
+    pub fn direct(peer: &str, actor: &str) -> Self {
+        Self {
+            peer: Some(peer.to_string()),
+            actor: format!("actor:{actor}"),
+        }
+    }
+
+    /// Somebody a gateway with a verified certificate vouches for.
+    ///
+    /// Every user of the gateway comes from the gateway's address. Counting
+    /// that address would let one of them lock out the others, so only the
+    /// person is counted, and the shared budget is not touched either.
+    pub fn behind_gateway(actor: &str) -> Self {
+        Self {
+            peer: None,
+            actor: format!("gateway:{actor}"),
+        }
+    }
 }
 
 /// What [`AuthenticationContext::password_hash`] found.
@@ -696,21 +728,25 @@ pub mod tests {
     #[test]
     fn a_wrong_password_change_counts_against_the_peer_and_the_actor() {
         let mut context = context_with_attempts(2);
-        assert!(context.password_guess_allowed("10.0.0.1:1", "root").is_ok());
-        assert!(context.note_wrong_password("10.0.0.1:1", "root").is_ok());
         assert!(context
-            .note_wrong_password("10.0.0.1:1", "root")
+            .password_guess_allowed(&Guesser::direct("10.0.0.1:1", "root"))
+            .is_ok());
+        assert!(context
+            .note_wrong_password(&Guesser::direct("10.0.0.1:1", "root"))
+            .is_ok());
+        assert!(context
+            .note_wrong_password(&Guesser::direct("10.0.0.1:1", "root"))
             .unwrap_err()
             .retry_after()
             .is_some());
         assert!(context
-            .password_guess_allowed("10.0.0.2:1", "root")
+            .password_guess_allowed(&Guesser::direct("10.0.0.2:1", "root"))
             .is_err());
         assert!(context
-            .password_guess_allowed("10.0.0.2:1", "other")
+            .password_guess_allowed(&Guesser::direct("10.0.0.2:1", "other"))
             .is_ok());
         assert!(context
-            .password_guess_allowed("10.0.0.1:1", "other")
+            .password_guess_allowed(&Guesser::direct("10.0.0.1:1", "other"))
             .is_err());
     }
 
@@ -720,27 +756,32 @@ pub mod tests {
     fn a_miss_under_a_ban_does_not_extend_it_and_a_success_clears_both_keys() {
         let mut context = context_with_attempts(2);
         for _ in 0..30 {
-            let _ = context.note_wrong_password("10.0.0.1", "ada");
+            let _ = context.note_wrong_password(&Guesser::direct("10.0.0.1", "ada"));
         }
         for actor in ["ada", "bea"] {
             let wait = context
-                .password_guess_allowed("10.0.0.1", actor)
+                .password_guess_allowed(&Guesser::direct("10.0.0.1", actor))
                 .unwrap_err()
                 .retry_after()
                 .unwrap();
             assert!(wait <= 60, "{wait}");
         }
 
-        context.password_change_succeeded("10.0.0.1", "ada");
-        assert!(context.password_guess_allowed("10.0.0.1", "ada").is_ok());
+        context.password_change_succeeded(&Guesser::direct("10.0.0.1", "ada"));
+        assert!(context
+            .password_guess_allowed(&Guesser::direct("10.0.0.1", "ada"))
+            .is_ok());
         assert!(
-            context.note_wrong_password("10.0.0.1", "ada").is_ok(),
+            context
+                .note_wrong_password(&Guesser::direct("10.0.0.1", "ada"))
+                .is_ok(),
             "both counts start again"
         );
     }
 
     /// Anybody who can reach the board can spend the shared budget. That must
-    /// not end a session, and the address that holds one may still log in.
+    /// not end a session. Using the session does not buy the address more
+    /// password guesses: only a correct password does.
     #[tokio::test]
     async fn the_shared_budget_does_not_refuse_a_session() {
         let mut context = context_with_attempts(5);
@@ -757,8 +798,10 @@ pub mod tests {
             .authorize_request("192.0.2.1", "Bearer token")
             .await
             .is_ok());
-        assert!(context.password_hash("192.0.2.1", "root").is_ok());
-        assert!(context.password_hash("192.0.2.2", "root").is_err());
+        assert!(
+            context.password_hash("192.0.2.1", "root").is_err(),
+            "a session request is not a correct password"
+        );
     }
 
     #[test]

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use super::{
-    authentication_context::AuthenticationContext, authentication_service::AuthenticationService,
+    authentication_context::{AuthenticationContext, Guesser},
+    authentication_service::AuthenticationService,
     passwd_validator::UnixValidator,
 };
 use actix_web::{
@@ -120,30 +121,22 @@ impl LinuxAuthenticator {
     /// Whether a password change may check a current password for this caller.
     pub async fn password_guess_allowed(
         &self,
-        peer: &str,
-        actor: &str,
+        guesser: &Guesser,
     ) -> Result<(), crate::authentication::authentication_errors::AuthenticationError> {
-        self.context
-            .lock()
-            .await
-            .password_guess_allowed(peer, actor)
+        self.context.lock().await.password_guess_allowed(guesser)
     }
 
-    /// Record a wrong current password against the peer address and the actor.
+    /// Record a wrong current password against this caller.
     pub async fn note_wrong_password(
         &self,
-        peer: &str,
-        actor: &str,
+        guesser: &Guesser,
     ) -> Result<(), crate::authentication::authentication_errors::AuthenticationError> {
-        self.context.lock().await.note_wrong_password(peer, actor)
+        self.context.lock().await.note_wrong_password(guesser)
     }
 
     /// A password change went through: forget this caller's misses.
-    pub async fn password_change_succeeded(&self, peer: &str, actor: &str) {
-        self.context
-            .lock()
-            .await
-            .password_change_succeeded(peer, actor);
+    pub async fn password_change_succeeded(&self, guesser: &Guesser) {
+        self.context.lock().await.password_change_succeeded(guesser);
     }
 
     /// The shadow file a password change reads.
