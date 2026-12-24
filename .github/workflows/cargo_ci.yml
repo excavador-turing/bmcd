@@ -226,6 +226,19 @@ jobs:
         with:
           command: check bans licenses sources
 
+  # The script that decides what a release is (cut-release.yaml runs it with a
+  # token that can push). Its tests make small repositories and need nothing
+  # but git and python.
+  release-script:
+    name: the release script decides correctly
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: python3 scripts/test_release.py
+
   # A new RUSTSEC entry can land at any time, against a lockfile nobody has
   # touched. Held to the same standard as the job above, it would turn every
   # open pull request red the day it is published, and nobody could merge
