@@ -180,16 +180,7 @@ fn describe_ca(path: &Path) -> Option<ClientCaView> {
 }
 
 fn name_to_string(name: &openssl::x509::X509NameRef) -> String {
-    name.entries()
-        .map(|e| {
-            format!(
-                "{}={}",
-                e.object().nid().short_name().unwrap_or("?"),
-                e.data().to_string().unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    crate::api::x509_name::name_to_string(name)
 }
 
 /// Load a bundle through the same call the TLS acceptor makes at startup.

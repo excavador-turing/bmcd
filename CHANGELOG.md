@@ -43,6 +43,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   About still drops only a trailing NUL or newline. The hostname endpoint
   and a settings export still trim whitespace and leave a trailing NUL.
   The strings on `/api/bmc` stay the same.
+- **The constant-time compare, the 64-character token, an X.509 name and a
+  document refusal each exist once.** Login and the local token share
+  `authentication/secret`. Access and TLS share `api/x509_name`. A switch
+  refusal and an address refusal are `app/refusal::Refusal`. The bytes of a
+  token, a compare and a refusal are unchanged.
 
 ## [2.53.0] — 2026-12-24
 

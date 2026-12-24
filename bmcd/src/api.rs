@@ -22,6 +22,7 @@ pub mod paths;
 pub mod responses;
 pub mod storage;
 pub mod tls;
+pub mod x509_name;
 use self::into_legacy_response::{LegacyResponse, LegacyResult};
 use crate::hal::NodeId;
 use actix_web::web;
