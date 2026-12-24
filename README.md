@@ -254,8 +254,9 @@ peer is banned for 1 minute, and each further failure doubles the ban —
 2, 4, 8, … minutes — with the multiplier capped at `1 << 10`, so **1024 minutes,
 about 17 hours**. Requests made *while* a ban stands are refused without
 counting against it, so what walks the ladder is the next failure after each
-ban lapses, not the retries during it. One success clears the peer's counter
-outright. The bookkeeping is in memory only: restarting the daemon forgives
+ban lapses, not the retries during it. One correct password clears the peer's
+counter outright; a request with a session token does not. A password change
+counts the person as well, and behind a gateway the person only. The bookkeeping is in memory only: restarting the daemon forgives
 everyone.
 
 What counts is a wrong password, on `POST /api/bmc/authenticate` or in a
@@ -271,10 +272,13 @@ authentication failure is the 401 (or, on `POST /api/bmc/authenticate`, the
 403) it has always been; `ExceededAllowedAttempts` is **429 Too Many
 Requests** with `Retry-After` in seconds and the time left in the body, and no
 `WWW-Authenticate`, since a challenge there only tells a browser to prompt for
-the password again. `ban_patrol` runs on every authenticated request, not only
-on the login endpoint, so a 429 can come back from anything under `/api/bmc`
-or from `/metrics` — a client that treats 401 and 429 alike will read a
+the password again. An open session is not refused by a ban of its address;
+any password from there is, and so is a token the daemon does not know. That
+holds on every authenticated request, not only on the login endpoint, so a 429
+can come back from anything under `/api/bmc` or from `/metrics` — a client that treats 401 and 429 alike will read a
 lockout as a credential problem, which is precisely the bug this replaced.
+The same 429, with `Retry-After: 1`, answers a ninth password check from one
+address while eight are waiting: one hash runs at a time (`hash_queue.rs`).
 Loopback never sees it: that exemption is taken before the ban is consulted.
 
 ### One thing answers without authentication
