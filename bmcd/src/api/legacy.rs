@@ -350,15 +350,17 @@ fn ssh_link_target(root: &Path, link: &Path) -> io::Result<Option<PathBuf>> {
     let mut current = link.to_path_buf();
     for _ in 0..8 {
         let raw = std::fs::read_link(&current)?;
-        let joined = if raw.is_absolute() {
-            raw
+        // On the board `root` is mounted over `/`, so an absolute target is a
+        // path from there: `/root/.ssh -> /home/operator` is the overlay's own
+        // `home/operator`. A target already spelled under `root` stays.
+        let rel = if raw.is_absolute() {
+            rel_under_root(root, &raw).or_else(|| rel_under_root(Path::new("/"), &raw))
         } else {
-            let Some(parent) = current.parent() else {
-                return Ok(None);
-            };
-            parent.join(raw)
+            current
+                .parent()
+                .and_then(|parent| rel_under_root(root, &parent.join(&raw)))
         };
-        let Some(rel) = rel_under_root(root, &joined) else {
+        let Some(rel) = rel else {
             return Ok(None);
         };
         let abs = if rel.as_os_str().is_empty() {
@@ -368,7 +370,16 @@ fn ssh_link_target(root: &Path, link: &Path) -> io::Result<Option<PathBuf>> {
         };
         let meta = match std::fs::symlink_metadata(&abs) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            // Nothing in the archive has that name. A component that is a file
+            // or a whiteout says the same.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None)
+            }
             Err(err) => return Err(err),
         };
         if meta.file_type().is_symlink() {
@@ -2125,6 +2136,18 @@ mod test {
         std::fs::write(operator.join("known_hosts"), "host").unwrap();
         std::fs::create_dir_all(root.path().join("home/user")).unwrap();
         std::os::unix::fs::symlink("../operator", root.path().join("home/user/.ssh")).unwrap();
+        // The same with an absolute target, which on the board is a path from
+        // the overlay's own root.
+        let absolute = root.path().join("home/absolute");
+        std::fs::create_dir_all(&absolute).unwrap();
+        std::fs::write(absolute.join("id_ed25519"), "private").unwrap();
+        std::fs::write(absolute.join("config"), "Host *").unwrap();
+        std::fs::create_dir_all(root.path().join("home/linked")).unwrap();
+        std::os::unix::fs::symlink("/home/absolute", root.path().join("home/linked/.ssh")).unwrap();
+        // A target below something that is not a directory is not an error.
+        std::fs::create_dir_all(root.path().join("home/broken")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname/x", root.path().join("home/broken/.ssh"))
+            .unwrap();
         // And a link straight at a key file, not a directory.
         std::fs::write(root.path().join("home/id_ed25519"), "private").unwrap();
         std::fs::create_dir_all(root.path().join("home/loose")).unwrap();
@@ -2153,6 +2176,7 @@ mod test {
             "home/dircase/.SSH/config",
             "home/idcase/.ssh/known_hosts",
             "home/operator/config",
+            "home/absolute/config",
             "home/operator/authorized_keys",
             "home/operator/known_hosts",
             "home/hist/history",
@@ -2184,6 +2208,8 @@ mod test {
             "home/user/.ssh",
             "home/operator/id_ed25519",
             "home/operator/id_ed25519.pub",
+            "home/absolute/id_ed25519",
+            "home/linked/.ssh",
             "home/id_ed25519",
             "home/loose/.ssh",
             "home/escape/.ssh",
