@@ -23,12 +23,17 @@ use reqwest::header::CONTENT_LENGTH;
 use reqwest::Url;
 use std::ffi::OsStr;
 use std::io::Seek;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::Poll;
 use std::{io::ErrorKind, path::PathBuf};
 use tokio::fs::OpenOptions;
 use tokio::io;
 use tokio::io::AsyncBufRead;
 use tokio::io::AsyncRead;
 use tokio::io::BufReader;
+use tokio::io::ReadBuf;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
@@ -40,6 +45,8 @@ pub enum DataTransfer {
         path: PathBuf,
         /// Checked as the file is read, like an upload's or a URL's.
         sha256: Option<bytes::Bytes>,
+        /// Bytes taken from the file, before decompression.
+        received: Arc<AtomicU64>,
     },
     Remote {
         file_name: PathBuf,
@@ -47,17 +54,25 @@ pub enum DataTransfer {
         sha256: Option<bytes::Bytes>,
         sender: Option<mpsc::Sender<bytes::Bytes>>,
         receiver: Option<mpsc::Receiver<bytes::Bytes>>,
+        /// Bytes taken from the upload, before decompression.
+        received: Arc<AtomicU64>,
     },
     Url {
         file_name: PathBuf,
         sha256: Option<bytes::Bytes>,
         response: Option<reqwest::Response>,
+        /// Bytes taken from the response, before decompression.
+        received: Arc<AtomicU64>,
     },
 }
 
 impl DataTransfer {
     pub fn local(path: PathBuf, sha256: Option<bytes::Bytes>) -> Self {
-        Self::Local { path, sha256 }
+        Self::Local {
+            path,
+            sha256,
+            received: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     pub fn remote(
@@ -74,6 +89,7 @@ impl DataTransfer {
             sha256,
             sender: Some(sender),
             receiver: Some(receiver),
+            received: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -88,6 +104,7 @@ impl DataTransfer {
             file_name,
             sha256,
             response: Some(reqwest::get(url).await.context("http file request error")?),
+            received: Arc::new(AtomicU64::new(0)),
         })
     }
 }
@@ -98,19 +115,22 @@ impl DataTransfer {
             DataTransfer::Local { path, .. } => Ok(path
                 .file_name()
                 .ok_or(std::io::Error::from(ErrorKind::InvalidInput))?),
-            DataTransfer::Remote {
-                file_name,
-                size: _,
-                sha256: _,
-                sender: _,
-                receiver: _,
-            } => Ok(file_name.as_os_str()),
-            DataTransfer::Url {
-                file_name,
-                sha256: _,
-                response: _,
-            } => Ok(file_name.as_os_str()),
+            DataTransfer::Remote { file_name, .. } => Ok(file_name.as_os_str()),
+            DataTransfer::Url { file_name, .. } => Ok(file_name.as_os_str()),
         }
+    }
+
+    /// Bytes taken from the source so far, before an `.xz` image is expanded.
+    ///
+    /// The declared length counts these bytes. The number written after
+    /// decompression is a different quantity.
+    pub fn received(&self) -> u64 {
+        let received = match self {
+            DataTransfer::Local { received, .. }
+            | DataTransfer::Remote { received, .. }
+            | DataTransfer::Url { received, .. } => received,
+        };
+        received.load(Ordering::Relaxed)
     }
 
     pub fn size(&self) -> anyhow::Result<u64> {
@@ -122,18 +142,8 @@ impl DataTransfer {
                     .with_context(|| path.to_string_lossy().to_string())?;
                 file.seek(std::io::SeekFrom::End(0)).context("seek error")
             }
-            DataTransfer::Remote {
-                file_name: _,
-                size,
-                sha256: _,
-                sender: _,
-                receiver: _,
-            } => Ok(*size),
-            DataTransfer::Url {
-                file_name: _,
-                sha256: _,
-                response,
-            } => response
+            DataTransfer::Remote { size, .. } => Ok(*size),
+            DataTransfer::Url { response, .. } => response
                 .as_ref()
                 .expect("response taken")
                 .headers()
@@ -149,12 +159,20 @@ impl DataTransfer {
 
     pub async fn reader(&mut self) -> anyhow::Result<impl AsyncRead + Sync + Send + Unpin> {
         match self {
-            DataTransfer::Local { path, sha256 } => {
+            DataTransfer::Local {
+                path,
+                sha256,
+                received,
+            } => {
                 let file = OpenOptions::new()
                     .read(true)
                     .open(&path)
                     .await
                     .with_context(|| path.to_string_lossy().to_string())?;
+                let file = CountingReader {
+                    inner: file,
+                    received: Arc::clone(received),
+                };
 
                 match sha256 {
                     // Same validator as an upload or a URL, over the file's
@@ -169,14 +187,19 @@ impl DataTransfer {
             }
             DataTransfer::Remote {
                 file_name,
-                size: _,
                 sha256,
-                sender: _,
                 receiver,
+                received,
+                ..
             } => {
-                let receiver_stream =
-                    ReceiverStream::new(receiver.take().expect("cannot take reader twice"))
-                        .map(Ok::<bytes::Bytes, io::Error>);
+                let received = Arc::clone(received);
+                let receiver_stream = ReceiverStream::new(
+                    receiver.take().expect("cannot take reader twice"),
+                )
+                .map(move |chunk| {
+                    received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    Ok::<bytes::Bytes, io::Error>(chunk)
+                });
                 Ok(build_reader_object(
                     file_name,
                     sha256.clone(),
@@ -187,12 +210,21 @@ impl DataTransfer {
                 file_name,
                 sha256,
                 response,
+                received,
             } => {
-                let bytes_stream = response
-                    .take()
-                    .expect("request taken")
-                    .bytes_stream()
-                    .map(|res| res.map_err(std::io::Error::other));
+                let received = Arc::clone(received);
+                let bytes_stream =
+                    response
+                        .take()
+                        .expect("request taken")
+                        .bytes_stream()
+                        .map(move |res| {
+                            let res = res.map_err(std::io::Error::other);
+                            if let Ok(bytes) = &res {
+                                received.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
+                            res
+                        });
 
                 Ok(build_reader_object(file_name, sha256.clone(), bytes_stream))
             }
@@ -200,17 +232,33 @@ impl DataTransfer {
     }
 
     pub fn sender_half(&mut self) -> Option<mpsc::Sender<Bytes>> {
-        if let Self::Remote {
-            file_name: _,
-            size: _,
-            sha256: _,
-            sender,
-            receiver: _,
-        } = self
-        {
+        if let Self::Remote { sender, .. } = self {
             return sender.take();
         }
         None
+    }
+}
+
+/// Counts bytes as they leave the source, before decompression.
+struct CountingReader<R> {
+    inner: R,
+    received: Arc<AtomicU64>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &result {
+            let n = buf.filled().len().saturating_sub(before);
+            this.received.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        result
     }
 }
 

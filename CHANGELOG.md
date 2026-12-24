@@ -78,6 +78,13 @@ CM5 modules and the change that came out of them
   files. A `.ssh` symlink is not followed; `id_*` in the directory it points
   at is still left out. The shadow files, TLS keys and host keys were already
   left out. `authorized_keys`, `config` and `known_hosts` still go.
+- **An upload longer than its declared length is refused.** The byte count
+  used to wrap when it was subtracted from the declared length, so a body
+  that overshot could be reported as a huge shortfall. The extra bytes are
+  not written, and a genuine shortfall uses a saturating subtraction. A
+  cancel that is already pending wins over the end of the copy, so those
+  bytes are not parked, installed, or booted. A copy that ends short of the
+  declared length is deleted the same way.
 
 ## [2.52.1] — 2026-12-18
 

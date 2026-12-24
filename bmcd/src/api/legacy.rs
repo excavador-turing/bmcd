@@ -1973,29 +1973,52 @@ async fn handle_file_upload(
     mut payload: Multipart,
 ) -> impl Responder {
     let (sender, size) = ss.take_sender(*handle).await?;
-    let Some(Ok(mut field)) = payload.next().await else {
+    let Some(Ok(field)) = payload.next().await else {
         return Err(LegacyResponse::bad_request("Multipart form invalid"));
     };
 
+    forward_upload(&ss, sender, size, field).await?;
+    Ok(Null)
+}
+
+/// Forwards upload chunks until `size` bytes have been sent.
+///
+/// A chunk that would pass `size` is refused before it is sent, and the
+/// transfer is cancelled. A body that ends short of `size` is cancelled too.
+async fn forward_upload<S, E>(
+    ss: &web::Data<StreamingDataService>,
+    sender: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    size: u64,
+    mut chunks: S,
+) -> LegacyResult<()>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+{
     let mut bytes_send: u64 = 0;
-    while let Some(Ok(chunk)) = field.next().await {
-        let length = chunk.len();
+    while let Some(Ok(chunk)) = chunks.next().await {
+        let length = chunk.len() as u64;
+        if bytes_send.saturating_add(length) > size {
+            ss.cancel_all().await;
+            return Err(LegacyResponse::bad_request(
+                "the upload is longer than its declared length",
+            ));
+        }
         if sender.send(chunk).await.is_err() {
-            return Err(return_transfer_error(ss).await.into());
+            return Err(return_transfer_error(ss.clone()).await.into());
         }
 
-        bytes_send += length as u64;
+        bytes_send += length;
     }
 
     if bytes_send != size {
         ss.cancel_all().await;
         return Err(LegacyResponse::bad_request(format!(
             "missing {} bytes",
-            format_size(size - bytes_send, DECIMAL)
+            format_size(size.saturating_sub(bytes_send), DECIMAL)
         )));
     }
 
-    Ok(Null)
+    Ok(())
 }
 
 /// When the channel gets dropped, give the worker some time to shutdown so that the
@@ -3039,6 +3062,72 @@ mod test {
                     && message.contains("/run/firmware-stage.lock")),
             "{io:?}"
         );
+    }
+
+    /// The first chunk fills the declared length. The next chunk is refused
+    /// before it is sent, and the bytes already accepted are not parked.
+    #[tokio::test]
+    async fn an_oversize_chunk_is_refused_and_leaves_nothing() {
+        let dir = tempfile::TempDir::with_prefix("upload-oversize").unwrap();
+        let root = dir.path().to_path_buf();
+        let image = root.join("img.tpu");
+        let partial = root.join("img.tpu.partial");
+
+        let mut transfer = DataTransfer::remote(PathBuf::from("img.tpu"), 4, 8, None);
+        let sender = transfer.sender_half().expect("remote sender");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let worker_cancel = cancel.child_token();
+        let (written_sender, progress_watcher) = tokio::sync::watch::channel(0u64);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let service = web::Data::new(StreamingDataService::new());
+        let handle = service
+            .request_transfer(crate::streaming_data_service::TransferRequest {
+                process_name: "upload test".to_string(),
+                size: 4,
+                sender: Some(sender),
+                progress_watcher,
+                cancel,
+                worker: Box::pin(async move {
+                    let result = crate::app::upgrade_worker::UpgradeWorker::new(
+                        false,
+                        transfer,
+                        worker_cancel,
+                        written_sender,
+                    )
+                    .park_in(&root)
+                    .await;
+                    let _ = done_tx.send(());
+                    result
+                }),
+            })
+            .await
+            .expect("transfer starts");
+
+        let (upload_sender, size) = service.take_sender(handle).await.expect("the sender");
+        let chunks = futures::stream::iter([
+            Ok::<_, ()>(bytes::Bytes::from_static(b"abcd")),
+            Ok(bytes::Bytes::from_static(b"X")),
+        ]);
+        let refused = forward_upload(&service, upload_sender, size, chunks).await;
+
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("the copy finishes")
+            .expect("the copy task stays alive");
+
+        match refused {
+            Err(LegacyResponse::Error(status, message)) => {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert!(
+                    message.contains("longer than its declared length"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!image.exists(), "a cancelled prefix was parked");
+        assert!(!partial.exists(), "a partial was left behind");
     }
 
     /// `firmware_unstage` is a state change like any `opt=set`: it must not be
