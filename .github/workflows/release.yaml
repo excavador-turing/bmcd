@@ -3,9 +3,15 @@ name: Release
 # A pushed tag is the only thing that publishes here, the same rule the BMC-UI
 # fork's release workflow follows: cutting a release has to be a decision
 # somebody made, not a side effect of a merge.
+#
+# The tag comes from a person or from cut-release.yaml, which says who decided.
+# That workflow pushes its tag with the job's own token, and GitHub starts
+# nothing for such a push, so it starts this one with workflow_dispatch ON THE
+# TAG. Everything below then sees the same ref as after a push.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 # Never cancel a release in flight: the tag is already public by the time this
 # starts.
@@ -19,6 +25,8 @@ permissions:
 jobs:
   release:
     name: Verify and publish
+    # Started by hand on a branch, there is no tag to release.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write # the release steps; nothing else here writes
