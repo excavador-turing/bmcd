@@ -68,6 +68,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A login that is under way ends with a password change.** A login checking
   the old password while it was being changed still got a session. The stored
   hash is now compared again before the session is made, also for Basic.
+- **Changing your own password does not forgive misses against another
+  account.** It cleared the caller's whole count, so somebody signed in could
+  guess another account's password without ever being banned. Now only the
+  misses against the changed account are forgotten.
 
 ## [2.53.0] — 2026-12-24
 

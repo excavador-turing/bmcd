@@ -290,23 +290,33 @@ where
     /// a burst of parallel changes all pass the first check; counting each of
     /// them would double the ban once per request, up to 17 hours. A guess
     /// that finishes under a standing ban hears the ban and nothing else.
-    pub fn note_wrong_password(&mut self, guesser: &Guesser) -> Result<(), AuthenticationError> {
+    pub fn note_wrong_password(
+        &mut self,
+        guesser: &Guesser,
+        account: &str,
+    ) -> Result<(), AuthenticationError> {
         self.password_guess_allowed(guesser)?;
         match &guesser.peer {
             Some(peer) => self
                 .ban_patrol
-                .penalize_attempt(&[peer.as_str(), guesser.actor.as_str()]),
-            None => self.ban_patrol.penalize_key(&guesser.actor),
+                .penalize_attempt(&[peer.as_str(), guesser.actor.as_str()], account),
+            None => self.ban_patrol.penalize_key(&guesser.actor, account),
         }
     }
 
-    /// The password was changed: what this caller mistyped on the way is
-    /// forgiven, for the address and for the actor.
-    pub fn password_change_succeeded(&mut self, guesser: &Guesser) {
-        if let Some(peer) = &guesser.peer {
-            self.ban_patrol.clear_penalties(peer);
+    /// The password of `account` was changed: what this caller mistyped for
+    /// that account on the way is forgiven, for the address and for the actor.
+    /// Their misses against other accounts stay.
+    ///
+    /// The address gave a correct password, so it is exempt from the shared
+    /// budget as after a login: the caller has to sign in again now.
+    pub fn password_change_succeeded(&mut self, guesser: &Guesser, account: &str) {
+        for key in guesser.peer.iter().chain([&guesser.actor]) {
+            self.ban_patrol.forgive(key, account);
         }
-        self.ban_patrol.forget(&guesser.actor);
+        if let Some(peer) = &guesser.peer {
+            self.ban_patrol.trust(peer);
+        }
     }
 
     /// What a finished check means now that the lock is held again.
@@ -320,8 +330,11 @@ where
         // as long as a real one. The dummy's result is discarded: matching it
         // does not make the name real.
         if !checked.known {
-            return self
-                .record_password_check(peer, Err(AuthenticationError::IncorrectCredentials));
+            return self.record_password_check(
+                peer,
+                username,
+                Err(AuthenticationError::IncorrectCredentials),
+            );
         }
         // The lock was free while the hash ran, and the password may have been
         // changed since. The change dropped the sessions that were open; one
@@ -332,7 +345,7 @@ where
             self.ban_patrol.patrole_ban(peer)?;
             return Err(AuthenticationError::IncorrectCredentials);
         }
-        self.record_password_check(peer, checked.outcome)
+        self.record_password_check(peer, username, checked.outcome)
     }
 
     /// The ban and penalty bookkeeping for a finished password check.
@@ -343,6 +356,7 @@ where
     fn record_password_check(
         &mut self,
         peer: &str,
+        account: &str,
         outcome: Result<(), AuthenticationError>,
     ) -> Result<(), AuthenticationError> {
         self.ban_patrol.patrole_ban(peer)?;
@@ -353,7 +367,7 @@ where
             }
             Err(AuthenticationError::IncorrectCredentials) => Err(self
                 .ban_patrol
-                .penalize(peer)
+                .penalize_attempt(&[peer], account)
                 .err()
                 .unwrap_or(AuthenticationError::IncorrectCredentials)),
             Err(other) => Err(other),
@@ -799,10 +813,10 @@ pub mod tests {
             .password_guess_allowed(&Guesser::direct("10.0.0.1:1", "root"))
             .is_ok());
         assert!(context
-            .note_wrong_password(&Guesser::direct("10.0.0.1:1", "root"))
+            .note_wrong_password(&Guesser::direct("10.0.0.1:1", "root"), "root")
             .is_ok());
         assert!(context
-            .note_wrong_password(&Guesser::direct("10.0.0.1:1", "root"))
+            .note_wrong_password(&Guesser::direct("10.0.0.1:1", "root"), "root")
             .unwrap_err()
             .retry_after()
             .is_some());
@@ -823,7 +837,7 @@ pub mod tests {
     fn a_miss_under_a_ban_does_not_extend_it_and_a_success_clears_both_keys() {
         let mut context = context_with_attempts(2);
         for _ in 0..30 {
-            let _ = context.note_wrong_password(&Guesser::direct("10.0.0.1", "ada"));
+            let _ = context.note_wrong_password(&Guesser::direct("10.0.0.1", "ada"), "root");
         }
         for actor in ["ada", "bea"] {
             let wait = context
@@ -834,13 +848,13 @@ pub mod tests {
             assert!(wait <= 60, "{wait}");
         }
 
-        context.password_change_succeeded(&Guesser::direct("10.0.0.1", "ada"));
+        context.password_change_succeeded(&Guesser::direct("10.0.0.1", "ada"), "root");
         assert!(context
             .password_guess_allowed(&Guesser::direct("10.0.0.1", "ada"))
             .is_ok());
         assert!(
             context
-                .note_wrong_password(&Guesser::direct("10.0.0.1", "ada"))
+                .note_wrong_password(&Guesser::direct("10.0.0.1", "ada"), "root")
                 .is_ok(),
             "both counts start again"
         );
@@ -886,6 +900,25 @@ pub mod tests {
         let refused = futures::future::join_all(burst).await;
         assert!(refused.iter().all(Result::is_err));
         assert_eq!(HASHES.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// Three misses against root, then a change of the caller's own password,
+    /// again and again. The own change must not make the count start over.
+    #[test]
+    fn changing_your_own_password_keeps_the_misses_against_another_account() {
+        for guesser in [
+            Guesser::direct("10.0.0.1", "ada"),
+            Guesser::behind_gateway("ada"),
+        ] {
+            let mut context = context_with_attempts(5);
+            for _ in 0..3 {
+                assert!(context.note_wrong_password(&guesser, "root").is_ok());
+            }
+            assert!(context.note_wrong_password(&guesser, "ada").is_ok());
+            context.password_change_succeeded(&guesser, "ada");
+            assert!(context.note_wrong_password(&guesser, "root").is_ok());
+            assert!(context.note_wrong_password(&guesser, "root").is_err());
+        }
     }
 
     /// Anybody who can reach the board can spend the shared budget. That must

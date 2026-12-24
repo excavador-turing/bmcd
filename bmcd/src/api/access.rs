@@ -369,7 +369,7 @@ async fn set_password(
                 },
                 actor
             );
-            return match auth.note_wrong_password(&guesser).await {
+            return match auth.note_wrong_password(&guesser, &body.username).await {
                 Ok(()) => Err(wrong_password()),
                 Err(error) => refusal_for_guess(error),
             };
@@ -411,7 +411,8 @@ async fn set_password(
             // does it as well, so a token cannot outlive this call. That
             // includes the caller's own: it signs in again with the new
             // password, and the API text says so.
-            auth.password_change_succeeded(&guesser).await;
+            auth.password_change_succeeded(&guesser, &body.username)
+                .await;
             tracing::info!(
                 "password changed for {} by {}",
                 body.username,

@@ -13,7 +13,12 @@
 // limitations under the License.
 use super::authentication_errors::AuthenticationError;
 use crate::utils::format_duration;
-use std::{collections::HashMap, ops::Add, time::Duration};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, RandomState},
+    ops::Add,
+    time::Duration,
+};
 use tokio::time::Instant;
 
 const BAN_LEVELS: usize = 10;
@@ -29,6 +34,11 @@ const MEMORY: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct Penalty {
     attempts: usize,
+    /// The part of `attempts` made against each account, by the keyed hash of
+    /// its name. The names are the caller's to choose and can be kilobytes
+    /// long, so they are not kept. Bans keep this list short: past the limit
+    /// a key adds one entry for each ban it waits out.
+    accounts: HashMap<u64, usize>,
     /// `None` until this key has been banned. A ban ends by itself; the count
     /// stays for [`MEMORY`], so the next miss bans for twice as long.
     banned_until: Option<Instant>,
@@ -39,6 +49,7 @@ impl Penalty {
     fn at(now: Instant) -> Self {
         Self {
             attempts: 0,
+            accounts: HashMap::new(),
             banned_until: None,
             last_attempt: now,
         }
@@ -85,6 +96,9 @@ pub struct BanPatrol {
     /// Addresses that gave a correct password, and when they last did.
     trusted: HashMap<String, Instant>,
     max_authentication_attempts: usize,
+    /// Keys the hash of an account name, so nobody can pick two names that
+    /// count as one.
+    names: RandomState,
 }
 
 impl BanPatrol {
@@ -102,6 +116,7 @@ impl BanPatrol {
             global: Penalty::at(Instant::now()),
             trusted: HashMap::new(),
             max_authentication_attempts,
+            names: RandomState::new(),
         }
     }
 
@@ -163,6 +178,11 @@ impl BanPatrol {
     /// login does not hand the remaining budget back.
     pub fn clear_penalties(&mut self, peer: &str) {
         self.penalties.remove(peer);
+        self.trust(peer);
+    }
+
+    /// Exempts this address from the shared budget for [`MEMORY`].
+    pub fn trust(&mut self, peer: &str) {
         self.trusted.insert(peer.to_string(), Instant::now());
         while self.trusted.len() > PENALTY_CAP {
             let Some(oldest) = self
@@ -177,14 +197,25 @@ impl BanPatrol {
         }
     }
 
-    /// Drops the counter of a key that is not an address, and so exempts
-    /// nothing.
-    pub fn forget(&mut self, key: &str) {
-        self.penalties.remove(key);
+    /// This key proved the password of `account`: the misses it made against
+    /// that account are forgotten, and nothing else.
+    ///
+    /// The misses against other accounts stay, with the ban they earned. A
+    /// session could otherwise guess somebody else's password for ever, and
+    /// change its own each time the limit came near.
+    pub fn forgive(&mut self, key: &str, account: &str) {
+        let account = self.names.hash_one(account);
+        if let Some(penalty) = self.penalties.get_mut(key) {
+            penalty.attempts -= penalty.accounts.remove(&account).unwrap_or_default();
+            if penalty.attempts == 0 {
+                self.penalties.remove(key);
+            }
+        }
     }
 
+    #[cfg(test)]
     pub fn penalize(&mut self, peer: &str) -> Result<(), AuthenticationError> {
-        self.penalize_attempt(&[peer])
+        self.penalize_attempt(&[peer], "root")
     }
 
     /// One failed attempt: the shared counter moves once, then each key does.
@@ -194,7 +225,11 @@ impl BanPatrol {
     /// shared budget grows by one, not by the number of keys.
     ///
     /// The first key is the address, the only one that can be exempt.
-    pub fn penalize_attempt(&mut self, keys: &[&str]) -> Result<(), AuthenticationError> {
+    pub fn penalize_attempt(
+        &mut self,
+        keys: &[&str],
+        account: &str,
+    ) -> Result<(), AuthenticationError> {
         let now = Instant::now();
         self.expire(now);
         if self.global.standing(now).is_none() {
@@ -205,7 +240,7 @@ impl BanPatrol {
             }
         }
         for key in keys {
-            self.count(key, now);
+            self.count(key, account, now);
         }
 
         // A key's own ban is what this reports, the first such key in `keys`.
@@ -221,18 +256,23 @@ impl BanPatrol {
 
     /// One failed attempt by a key that is not an address. The shared counter
     /// is about addresses, so it does not move.
-    pub fn penalize_key(&mut self, key: &str) -> Result<(), AuthenticationError> {
+    pub fn penalize_key(&mut self, key: &str, account: &str) -> Result<(), AuthenticationError> {
         let now = Instant::now();
         self.expire(now);
-        self.count(key, now);
+        self.count(key, account, now);
         self.patrole_key(key)
     }
 
-    fn count(&mut self, key: &str, now: Instant) {
-        self.penalties
+    fn count(&mut self, key: &str, account: &str, now: Instant) {
+        let penalty = self
+            .penalties
             .entry(key.to_string())
-            .or_insert_with(|| Penalty::at(now))
-            .bump(now, self.max_authentication_attempts);
+            .or_insert_with(|| Penalty::at(now));
+        penalty.bump(now, self.max_authentication_attempts);
+        *penalty
+            .accounts
+            .entry(self.names.hash_one(account))
+            .or_default() += 1;
         self.enforce_cap(key, now);
     }
 
@@ -338,11 +378,13 @@ mod test {
     #[test]
     fn one_attempt_counts_every_key_and_returns_the_first_ban() {
         let mut patrol = BanPatrol::new(2);
-        assert!(patrol.penalize_attempt(&["peer", "actor"]).is_ok());
+        assert!(patrol.penalize_attempt(&["peer", "actor"], "root").is_ok());
         assert!(patrol.patrole_ban("peer").is_ok());
         assert!(patrol.patrole_ban("actor").is_ok());
 
-        let denied = patrol.penalize_attempt(&["peer", "actor"]).unwrap_err();
+        let denied = patrol
+            .penalize_attempt(&["peer", "actor"], "root")
+            .unwrap_err();
         assert!(denied.retry_after().is_some());
         assert!(patrol.patrole_ban("peer").is_err());
         assert!(
@@ -380,7 +422,9 @@ mod test {
     #[test]
     fn two_keys_in_one_attempt_increment_the_global_counter_once() {
         let mut patrol = BanPatrol::new(5);
-        assert!(patrol.penalize_attempt(&["10.0.0.8", "actor:root"]).is_ok());
+        assert!(patrol
+            .penalize_attempt(&["10.0.0.8", "actor:root"], "root")
+            .is_ok());
         assert_eq!(patrol.global.attempts, 1);
         assert_eq!(patrol.penalties["10.0.0.8"].attempts, 1);
         assert_eq!(patrol.penalties["actor:root"].attempts, 1);
@@ -430,6 +474,28 @@ mod test {
             !patrol.penalties.contains_key("peer"),
             "forgotten a day after the last miss"
         );
+    }
+
+    /// Two misses against one account and two against another. Proving the
+    /// first leaves the other two, and the limit counts on from there.
+    #[test]
+    fn a_proved_password_forgives_the_misses_against_that_account_only() {
+        let mut patrol = BanPatrol::new(5);
+        for account in ["ada", "ada", "root", "root"] {
+            assert!(patrol.penalize_key("actor:ada", account).is_ok());
+        }
+        patrol.forgive("actor:ada", "ada");
+        assert_eq!(patrol.penalties["actor:ada"].attempts, 2);
+        assert!(patrol.penalize_key("actor:ada", "root").is_ok());
+        assert!(patrol.penalize_key("actor:ada", "root").is_ok());
+        assert!(patrol.penalize_key("actor:ada", "root").is_err());
+
+        // A ban for the other account is not lifted either.
+        patrol.forgive("actor:ada", "ada");
+        assert!(patrol.patrole_key("actor:ada").is_err());
+        patrol.forgive("actor:ada", "root");
+        assert!(!patrol.penalties.contains_key("actor:ada"));
+        patrol.forgive("nobody", "root");
     }
 
     /// The longest ban ends before its count is forgotten.

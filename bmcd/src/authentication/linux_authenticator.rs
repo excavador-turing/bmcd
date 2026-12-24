@@ -139,12 +139,16 @@ impl LinuxAuthenticator {
         Ok(turn)
     }
 
-    /// Record a wrong current password against this caller.
+    /// Record a wrong current password for `account` against this caller.
     pub async fn note_wrong_password(
         &self,
         guesser: &Guesser,
+        account: &str,
     ) -> Result<(), crate::authentication::authentication_errors::AuthenticationError> {
-        self.context.lock().await.note_wrong_password(guesser)
+        self.context
+            .lock()
+            .await
+            .note_wrong_password(guesser, account)
     }
 
     /// A password change went through.
@@ -152,12 +156,13 @@ impl LinuxAuthenticator {
     /// The new hash is read here rather than left to the shadow watcher, so
     /// that a login which is still checking the old password finds, when it
     /// is done, that the hash is another one. Every session is dropped, the
-    /// caller's own too, and this caller's misses are forgotten.
-    pub async fn password_change_succeeded(&self, guesser: &Guesser) {
+    /// caller's own too, and this caller's misses against `account` are
+    /// forgotten.
+    pub async fn password_change_succeeded(&self, guesser: &Guesser, account: &str) {
         reload(&self.shadow_file, &self.context).await;
         let mut context = self.context.lock().await;
         context.clear_sessions();
-        context.password_change_succeeded(guesser);
+        context.password_change_succeeded(guesser, account);
     }
 
     /// The shadow file a password change reads.
@@ -404,7 +409,7 @@ mod tests {
         tokio::pin!(waiting);
         assert!(futures::poll!(&mut waiting).is_pending());
 
-        assert!(auth.note_wrong_password(&guesser).await.is_err());
+        assert!(auth.note_wrong_password(&guesser, "root").await.is_err());
         drop(running);
         assert!(waiting.await.err().and_then(|e| e.retry_after()).is_some());
     }
@@ -427,7 +432,7 @@ mod tests {
             checks.push(check.unwrap_or_else(|e| panic!("{e}")).0);
         }
         replace(&shadow, &shadow_line("root", "new"));
-        auth.password_change_succeeded(&Guesser::direct("owner", "root"))
+        auth.password_change_succeeded(&Guesser::direct("owner", "root"), "root")
             .await;
 
         let mut context = auth.context.lock().await;
