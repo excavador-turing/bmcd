@@ -40,6 +40,7 @@
 use crate::app::address_applier::{ApplyError, Exec, SystemExec};
 use crate::app::address_document::parse;
 use crate::app::address_service::{keep_a_copy_for_switch, INTERFACES_FILE};
+use crate::app::storage_status::{parse_mounts, state_from_mounts, State};
 use crate::app::switch_applier::{
     creates_bond, document_from_kernel, expected_vlans, interface_name, is_best_effort,
     parse_bridge_vlans, plan, undo_plan, Command, KernelVlans, BOND, BRIDGE, SHOW_VLANS,
@@ -371,19 +372,21 @@ impl SwitchService {
     /// **Nothing was ever confirmed**, which is the common case and is how a
     /// board that has never been configured behaves exactly as it always did.
     ///
-    /// **The board is in safe mode.** Holding KEY1 at power-on puts
-    /// `safemode` on the kernel command line, and `preinit` reads it the same
-    /// way to decide not to mount the overlay. Skipping here is the last exit
-    /// from a configuration that is wrong at every boot: a document that was
+    /// **The settings layer is temporary.** The mount table is the authority,
+    /// the same one storage status uses: an overlay on `/` whose upper
+    /// directory is under `/tmp/safemode` is KEY1 held at power-on, or a
+    /// settings volume that did not mount. Either way the confirmed document
+    /// must not be applied. Skipping here is the last exit from a
+    /// configuration that is wrong at every boot: a document that was
     /// confirmed, and was therefore reachable at the time, but has since
     /// stopped being -- because the router changed, or a cable moved. Without
     /// it, a board could be configured into a state only a serial console
     /// could undo.
     pub async fn boot_apply(&self) -> Result<(), SwitchError> {
-        if is_safemode(Path::new(CMDLINE)) {
+        if settings_layer_is_temporary(Path::new("/proc/mounts")) {
             tracing::warn!(
-                "safe mode: the switch configuration is NOT being applied. The board is on its \
-                 default network. interfaces heal is skipped."
+                "settings layer is temporary: the switch configuration is NOT being applied. \
+                 The board is on its default network. interfaces heal is skipped."
             );
             return Ok(());
         }
@@ -924,18 +927,16 @@ fn is_forwarding(net_class: &Path, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Where the kernel puts what it was booted with.
-pub const CMDLINE: &str = "/proc/cmdline";
-
-/// True when the board was booted into safe mode.
+/// True when `/` is an overlay whose upper directory will not survive a reboot.
 ///
-/// The same test `preinit` makes, spelled the same way, deliberately: two
-/// different opinions about whether a board is in safe mode would be worse
-/// than either answer on its own.
-fn is_safemode(cmdline: &Path) -> bool {
-    std::fs::read_to_string(cmdline)
-        .map(|line| line.split_whitespace().any(|word| word == "safemode"))
-        .unwrap_or(false)
+/// `storage_status::state_from_mounts` is the one reading of that fact. An
+/// unreadable mount table is not temporary: treating it as one would make a
+/// board stop applying a configuration it can still keep.
+fn settings_layer_is_temporary(mounts: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(mounts) else {
+        return false;
+    };
+    state_from_mounts(&parse_mounts(&text)) == State::Temporary
 }
 
 /// A token that names one change. Not a credential: the request carrying it is
@@ -1106,34 +1107,42 @@ mod tests {
     }
 
     #[test]
-    fn safe_mode_is_read_from_the_kernel_command_line() {
-        let dir = tempfile::TempDir::with_prefix("switch-cmdline").expect("temp dir");
+    fn a_temporary_settings_layer_skips_the_confirmed_switch() {
+        let dir = tempfile::TempDir::with_prefix("switch-mounts").expect("temp dir");
+        let persistent = dir.path().join("persistent");
+        std::fs::write(
+            &persistent,
+            "overlay / overlay rw,upperdir=/mnt/overlay/upper 0 0\n",
+        )
+        .unwrap();
+        assert!(!settings_layer_is_temporary(&persistent));
 
-        let plain = dir.path().join("plain");
-        std::fs::write(&plain, "loglevel=8 root=254:0 postupdate\n").unwrap();
-        assert!(!is_safemode(&plain));
-
-        let safe = dir.path().join("safe");
-        std::fs::write(&safe, "loglevel=8 root=254:0 safemode\n").unwrap();
-        assert!(is_safemode(&safe));
+        let temporary = dir.path().join("temporary");
+        std::fs::write(
+            &temporary,
+            "overlay / overlay rw,upperdir=/tmp/safemode/upper 0 0\n",
+        )
+        .unwrap();
+        assert!(settings_layer_is_temporary(&temporary));
     }
 
-    /// Whole words only. A board booted with `root=/dev/safemodest` is not in
-    /// safe mode, and a substring test would say it was.
+    /// No overlay on `/` is not a temporary layer. The confirmed document
+    /// still applies; only a layer the mount table calls temporary is skipped.
     #[test]
-    fn safe_mode_matches_a_whole_word() {
-        let dir = tempfile::TempDir::with_prefix("switch-cmdline-word").expect("temp dir");
-        let path = dir.path().join("cmdline");
-        std::fs::write(&path, "root=/dev/safemodest nosafemode\n").unwrap();
-        assert!(!is_safemode(&path));
+    fn an_unknown_root_is_not_a_temporary_layer() {
+        let dir = tempfile::TempDir::with_prefix("switch-mounts-unknown").expect("temp dir");
+        let path = dir.path().join("mounts");
+        std::fs::write(&path, "/dev/root / ext4 rw 0 0\n").unwrap();
+        assert!(!settings_layer_is_temporary(&path));
     }
 
-    /// A board whose `/proc/cmdline` cannot be read is not in safe mode. The
-    /// alternative -- treating an unreadable file as safe mode -- would mean a
-    /// board that silently stops applying its own configuration.
+    /// An unreadable mount table is not a temporary layer. Treating it as one
+    /// would make a board stop applying a configuration it can still keep.
     #[test]
-    fn an_unreadable_command_line_is_not_safe_mode() {
-        assert!(!is_safemode(Path::new("/nonexistent/cmdline")));
+    fn an_unreadable_mount_table_is_not_a_temporary_layer() {
+        assert!(!settings_layer_is_temporary(Path::new(
+            "/nonexistent/mounts"
+        )));
     }
 
     /// A board with no `br0` is told so, once, and nothing is run.

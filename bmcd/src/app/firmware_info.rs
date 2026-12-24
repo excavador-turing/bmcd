@@ -18,11 +18,16 @@
 //! hold a firmware at any time and the daemon has never said which is which.
 //! Everything here is read; nothing in this module writes, boots or promotes
 //! anything.
+use nix::fcntl::{Flock, FlockArg};
 use schemars::JsonSchema;
 use serde::Serialize;
+use std::ffi::OsString;
 use std::io::SeekFrom;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Where the kernel exposes UBI devices and their volumes.
@@ -171,6 +176,17 @@ struct Volume {
     running: bool,
 }
 
+/// Whether a caller can live with the `nextboot` of a moment ago.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// Read it now. For anything a person decides on, or that this daemon
+    /// acts on: the firmware page, an install, a cancel.
+    Now,
+    /// The last answer will do while nothing says it changed. For `/metrics`,
+    /// which asks for ever and whether or not anything happened.
+    MayBeKept,
+}
+
 /// Reads the slot state. Always answers: a board without UBI, without
 /// `fw_printenv` and without a promotion log is `present: false` and three
 /// nulls, which is an honest description of that board rather than a failure.
@@ -178,7 +194,13 @@ struct Volume {
 /// `running_version` is the firmware version of the running slot, read from
 /// `/etc/os-release` by the caller -- the one place in this daemon that
 /// already parses it.
-pub async fn get_firmware_slots(running_version: Option<String>) -> FirmwareSlots {
+///
+/// `freshness` decides about `nextboot`, the one part that costs a flash read.
+/// Everything else is read every time, from sysfs or through the page cache.
+pub async fn get_firmware_slots(
+    running_version: Option<String>,
+    freshness: Freshness,
+) -> FirmwareSlots {
     let volumes = read_volumes(
         Path::new(UBI_CLASS),
         Path::new(BLOCK_CLASS),
@@ -203,7 +225,7 @@ pub async fn get_firmware_slots(running_version: Option<String>) -> FirmwareSlot
         }
     }
 
-    let (update_staged, nextboot) = read_nextboot().await;
+    let (update_staged, nextboot) = NextbootReader::board().get(freshness).await;
 
     FirmwareSlots {
         present: volumes.is_some(),
@@ -320,27 +342,157 @@ fn to_slot(volume: &Volume, version: Option<String>) -> Slot {
     }
 }
 
-/// Reads the `nextboot` U-Boot variable through `fw_printenv`.
+/// What `fw_printenv` said: whether an update is staged and, when one is,
+/// what for. `(None, None)` is "could not be read".
+type Nextboot = (Option<bool>, Option<String>);
+
+/// The `nextboot` U-Boot variable, read through `fw_printenv`, and what it
+/// said last.
 ///
 /// This is the one thing here that is not a file read. The U-Boot environment
-/// is a redundant, CRC-covered pair of MTD regions, and `fw_printenv` --
-/// which is on the board, and holds the lock that keeps a concurrent
-/// `fw_setenv` from tearing the read -- is the tool that owns that format.
-/// Re-implementing it to save a fork would be a second parser of a structure
-/// this daemon does not otherwise touch.
+/// is a CRC-covered region of the NAND, and `fw_printenv` -- which is on the
+/// board, and holds the lock that keeps a concurrent `fw_setenv` from tearing
+/// the read -- is the tool that owns that format. Re-implementing it to save a
+/// fork would be a second parser of a structure this daemon does not otherwise
+/// touch.
 ///
-/// Returns whether an update is staged and, when one is, what for. A board
-/// with no `fw_printenv` answers `(None, None)`: not knowing is reported as
-/// not knowing.
-async fn read_nextboot() -> (Option<bool>, Option<String>) {
-    let output = tokio::task::spawn_blocking(|| {
-        Command::new(FW_PRINTENV)
-            .args(["-n", NEXTBOOT_VARIABLE])
-            .output()
+/// It is also the one read here that reaches the flash every time: the
+/// environment is a UBI device node, which has no page cache. A scrape every
+/// 30 seconds was almost the only flash traffic of an idle board
+/// (BMC-Firmware#244), so a scrape is answered from memory for as long as
+/// nothing can have changed the variable.
+///
+/// **What says it may have changed.** Everything that writes it, inside the
+/// daemon and outside -- `osupdate`, `osunstage`, `kexec-reboot`, a person in
+/// a shell -- goes through `fw_setenv`. libubootenv opens
+/// [`FW_ENV_LOCK`] with `O_TRUNC` for every run, before it does anything else,
+/// and that moves the file's mtime. `/run` is a tmpfs, so looking costs no
+/// flash. Reads move it too, which only means a read by somebody else is
+/// followed by one read of ours.
+///
+/// The stamp is taken after our own run, so a `fw_setenv` that opened the file
+/// during that run would be taken for ours. It is then waiting for the lock or
+/// writing, and holds it, so an answer obtained while the lock is held is not
+/// kept. What is left is a write that both waited for our read and finished
+/// before we looked, a few milliseconds later; [`NEXTBOOT_MAX_AGE`] bounds
+/// that one.
+struct NextbootReader {
+    /// `fw_printenv` and its arguments.
+    command: Vec<OsString>,
+    lock: PathBuf,
+    /// Held across a read: scrapes that arrive together share one.
+    kept: tokio::sync::Mutex<Option<Kept>>,
+}
+
+struct Kept {
+    answer: Nextboot,
+    /// The lock file as our read left it. `None` on a board whose tool keeps
+    /// no such file, where only the age is left to go by.
+    stamp: Option<LockStamp>,
+    read_at: Instant,
+}
+
+/// Where libubootenv, and U-Boot's own tools before it, serialise access to
+/// the environment. `/var/lock` is a link to `/run/lock`.
+const FW_ENV_LOCK: &str = "/var/lock/fw_printenv.lock";
+/// How long an answer is kept while the lock file has not moved.
+const NEXTBOOT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// How long it is kept when there is no lock file to look at.
+const NEXTBOOT_MAX_AGE_UNSIGNALLED: Duration = Duration::from_secs(5 * 60);
+
+/// Identity and times of the lock file. The change time is there because no
+/// tool can set it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LockStamp {
+    inode: (u64, u64),
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl LockStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            inode: (meta.dev(), meta.ino()),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+/// Whether another process is inside the U-Boot environment. Opened for
+/// reading and never truncated, so looking does not move the stamp.
+fn is_locked(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    Flock::lock(file, FlockArg::LockSharedNonblock).is_err()
+}
+
+impl NextbootReader {
+    fn new(command: Vec<OsString>, lock: PathBuf) -> Self {
+        Self {
+            command,
+            lock,
+            kept: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// The board's own.
+    fn board() -> &'static Self {
+        static BOARD: LazyLock<NextbootReader> = LazyLock::new(|| {
+            NextbootReader::new(
+                [FW_PRINTENV, "-n", NEXTBOOT_VARIABLE]
+                    .map(OsString::from)
+                    .to_vec(),
+                PathBuf::from(FW_ENV_LOCK),
+            )
+        });
+        &BOARD
+    }
+
+    async fn get(&self, freshness: Freshness) -> Nextboot {
+        let mut kept = self.kept.lock().await;
+        if freshness == Freshness::MayBeKept {
+            if let Some(kept) = kept.as_ref() {
+                let max_age = match kept.stamp {
+                    Some(_) => NEXTBOOT_MAX_AGE,
+                    None => NEXTBOOT_MAX_AGE_UNSIGNALLED,
+                };
+                if kept.read_at.elapsed() < max_age && kept.stamp == LockStamp::of(&self.lock) {
+                    return kept.answer.clone();
+                }
+            }
+        }
+
+        // Whatever happens below, the old answer is not used again: not when
+        // the read fails, and not when this request is dropped half way.
+        *kept = None;
+        let answer = read_nextboot(self.command.clone()).await;
+        let stamp = LockStamp::of(&self.lock);
+        // "Could not be read" is not kept: the next scrape asks again.
+        if answer.0.is_some() && !is_locked(&self.lock) {
+            *kept = Some(Kept {
+                answer: answer.clone(),
+                stamp,
+                read_at: Instant::now(),
+            });
+        }
+        answer
+    }
+}
+
+/// Runs `fw_printenv` and says whether an update is staged and, when one is,
+/// what for. A board with no `fw_printenv` answers `(None, None)`: not knowing
+/// is reported as not knowing.
+async fn read_nextboot(command: Vec<OsString>) -> Nextboot {
+    let output = tokio::task::spawn_blocking(move || {
+        let (program, args) = command.split_first()?;
+        Command::new(program).args(args).output().ok()
     })
     .await;
 
-    let Ok(Ok(output)) = output else {
+    let Ok(Some(output)) = output else {
         return (None, None);
     };
 
@@ -646,7 +798,6 @@ mod tests {
         assert_eq!(history.promoted, 0);
     }
     use std::fs;
-    use std::path::PathBuf;
 
     /// A `/sys/class/ubi` and a `/sys/class/block` built from what the board
     /// reads today: `rootfs` at volume 1 with a ubiblock device on it, and
@@ -914,5 +1065,202 @@ mod tests {
     async fn no_log_is_no_promotion() {
         let dir = tempfile::TempDir::with_prefix("promotion").expect("tempdir");
         assert_eq!(read_promotion(&dir.path().join("absent.log")).await, None);
+    }
+
+    /// A U-Boot environment that is a directory of files, with the two tools
+    /// as shell scripts. Both open the lock as libubootenv does, truncating
+    /// it, and `fw_printenv` writes a line per run. They are read by `sh`, not
+    /// exec'd: a freshly written executable can be refused with ETXTBSY.
+    struct FakeEnv {
+        dir: TempDir,
+        reader: NextbootReader,
+    }
+
+    const FAKE_PRINTENV: &str = r#"
+        exec 9>"$1/lock"; flock 9
+        echo run >>"$1/runs"
+        [ -e "$1/broken" ] && { echo "Cannot read environment" >&2; exit 1; }
+        [ -s "$1/nextboot" ] || { echo '"nextboot" not defined' >&2; exit 1; }
+        cat "$1/nextboot"
+    "#;
+
+    impl FakeEnv {
+        fn new() -> Self {
+            let dir = TempDir::with_prefix("uboot-env").expect("tempdir");
+            let command = [
+                "sh".into(),
+                "-c".into(),
+                FAKE_PRINTENV.into(),
+                "fw_printenv".into(),
+                dir.path().as_os_str().to_owned(),
+            ];
+            let reader = NextbootReader::new(command.to_vec(), dir.path().join("lock"));
+            Self { dir, reader }
+        }
+
+        /// `fw_setenv nextboot VALUE` by something that is not this daemon.
+        fn setenv_outside(&self, value: &str) {
+            // A kernel without fine-grained file times moves them once a tick.
+            std::thread::sleep(Duration::from_millis(20));
+            let status = Command::new("sh")
+                .args([
+                    "-c",
+                    r#"exec 9>"$1/lock"; flock 9; printf %s "$2" >"$1/nextboot""#,
+                ])
+                .args(["fw_setenv".as_ref(), self.dir.path().as_os_str()])
+                .arg(value)
+                .status()
+                .expect("sh");
+            assert!(status.success());
+        }
+
+        fn runs(&self) -> usize {
+            fs::read_to_string(self.dir.path().join("runs"))
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        }
+
+        async fn scrape(&self) -> Nextboot {
+            self.reader.get(Freshness::MayBeKept).await
+        }
+    }
+
+    const STAGED: &str = "run bootcmd_staged";
+
+    fn staged() -> Nextboot {
+        (Some(true), Some(STAGED.to_string()))
+    }
+
+    const NOTHING_STAGED: Nextboot = (Some(false), None);
+
+    /// The environment is on the NAND and has no page cache, so every run is a
+    /// flash read (BMC-Firmware#244).
+    #[tokio::test]
+    async fn two_scrapes_read_the_environment_once() {
+        let env = FakeEnv::new();
+        assert_eq!(env.scrape().await, NOTHING_STAGED);
+        assert_eq!(env.scrape().await, NOTHING_STAGED);
+        assert_eq!(env.runs(), 1);
+
+        // Together as well as one after the other.
+        let env = FakeEnv::new();
+        env.setenv_outside(STAGED);
+        let (one, two) = tokio::join!(env.scrape(), env.scrape());
+        assert_eq!((one, two), (staged(), staged()));
+        assert_eq!(env.runs(), 1);
+    }
+
+    /// `osupdate` and `osunstage` run by hand change the variable without this
+    /// daemon knowing. The next scrape has to say so.
+    #[tokio::test]
+    async fn an_update_staged_or_cancelled_outside_the_daemon_is_seen() {
+        let env = FakeEnv::new();
+        assert_eq!(env.scrape().await, NOTHING_STAGED);
+
+        env.setenv_outside(STAGED);
+        assert_eq!(env.scrape().await, staged());
+        assert_eq!(env.scrape().await, staged());
+
+        env.setenv_outside("");
+        assert_eq!(env.scrape().await, NOTHING_STAGED);
+        assert_eq!(env.runs(), 3);
+    }
+
+    /// The page and an install read the flash, even where the lock file says
+    /// nothing changed.
+    #[tokio::test]
+    async fn a_caller_that_needs_it_now_always_reads() {
+        let env = FakeEnv::new();
+        assert_eq!(env.scrape().await, NOTHING_STAGED);
+        // Behind the lock's back, which is what a kept answer cannot see.
+        fs::write(env.dir.path().join("nextboot"), STAGED).unwrap();
+        assert_eq!(env.scrape().await, NOTHING_STAGED);
+
+        assert_eq!(env.reader.get(Freshness::Now).await, staged());
+        assert_eq!(env.runs(), 2);
+        // And what it read is what the next scrape reports, without a read.
+        assert_eq!(env.scrape().await, staged());
+        assert_eq!(env.runs(), 2);
+    }
+
+    /// "Could not be read" is asked again, and does not leave the answer from
+    /// before the failure behind.
+    #[tokio::test]
+    async fn an_unreadable_environment_is_not_kept() {
+        let env = FakeEnv::new();
+        env.setenv_outside(STAGED);
+        assert_eq!(env.scrape().await, staged());
+
+        fs::write(env.dir.path().join("broken"), "").unwrap();
+        env.setenv_outside(STAGED);
+        assert_eq!(env.scrape().await, (None, None));
+        assert_eq!(env.scrape().await, (None, None));
+        assert_eq!(env.runs(), 3);
+
+        fs::remove_file(env.dir.path().join("broken")).unwrap();
+        assert_eq!(env.scrape().await, staged());
+    }
+
+    /// Somebody holds the lock when our read is done: a `fw_setenv` that
+    /// opened it during the read, whose mtime we would take for our own.
+    #[tokio::test]
+    async fn an_answer_obtained_while_the_lock_is_held_is_not_kept() {
+        let env = FakeEnv::new();
+        // Without the flock of the real tool, so that the test can hold it.
+        let mut command = env.reader.command.clone();
+        command[2] = FAKE_PRINTENV.replace("flock 9", ":").into();
+        let reader = NextbootReader::new(command, env.reader.lock.clone());
+
+        let file = fs::File::create(&reader.lock).unwrap();
+        let held = Flock::lock(file, FlockArg::LockExclusiveNonblock).expect("lock");
+        reader.get(Freshness::MayBeKept).await;
+        reader.get(Freshness::MayBeKept).await;
+        assert_eq!(env.runs(), 2);
+
+        drop(held);
+        reader.get(Freshness::MayBeKept).await;
+        reader.get(Freshness::MayBeKept).await;
+        assert_eq!(env.runs(), 3);
+    }
+
+    /// An answer is read again when it is old, sooner where there is no lock
+    /// file to tell of a change.
+    #[tokio::test]
+    async fn a_kept_answer_has_a_maximum_age() {
+        let env = FakeEnv::new();
+        let age = |by: Duration| {
+            let reader = &env.reader;
+            async move {
+                let mut kept = reader.kept.lock().await;
+                let kept = kept.as_mut().expect("kept");
+                kept.read_at = kept.read_at.checked_sub(by).expect("uptime");
+            }
+        };
+
+        env.scrape().await;
+        age(NEXTBOOT_MAX_AGE_UNSIGNALLED).await;
+        env.scrape().await;
+        assert_eq!(env.runs(), 1);
+        age(NEXTBOOT_MAX_AGE).await;
+        env.scrape().await;
+        assert_eq!(env.runs(), 2);
+
+        // A tool that keeps no lock file.
+        let mut command = env.reader.command.clone();
+        command[2] = FAKE_PRINTENV.replace("/lock", "/other").into();
+        let mut env = FakeEnv {
+            reader: NextbootReader::new(command, env.dir.path().join("none")),
+            dir: env.dir,
+        };
+        env.scrape().await;
+        env.scrape().await;
+        assert_eq!(env.runs(), 3);
+        let kept = env.reader.kept.get_mut().as_mut().expect("kept");
+        kept.read_at = kept
+            .read_at
+            .checked_sub(NEXTBOOT_MAX_AGE_UNSIGNALLED)
+            .expect("uptime");
+        env.scrape().await;
+        assert_eq!(env.runs(), 4);
     }
 }

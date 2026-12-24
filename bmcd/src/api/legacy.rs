@@ -18,7 +18,7 @@ use crate::app::bmc_application::NodeInfoUpdate;
 use crate::app::bmc_application::{BmcApplication, UsbConfig};
 use crate::app::bmc_info::{get_fs_stat, get_net_interfaces, get_primary_info, get_storage_info};
 use crate::app::firmware_catalog;
-use crate::app::firmware_info::{get_firmware_slots, FirmwareSlots};
+use crate::app::firmware_info::{get_firmware_slots, FirmwareSlots, Freshness};
 use crate::app::firmware_sources;
 use crate::app::firmware_unstage;
 use crate::app::health_info::get_health;
@@ -49,7 +49,7 @@ use std::ffi::c_ulong;
 use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -144,6 +144,18 @@ const OVERLAY_UPPER: &str = "/mnt/overlay/upper";
 /// daemon's private key and any other), and the SSH host keys:
 /// `etc/ssh/ssh_host_*` (OpenSSH) and everything under `etc/dropbear/`.
 ///
+/// An operator's own keys are a `.ssh` component, in any case, immediately
+/// followed by a name with the prefix `id_` (`id_ed25519`, `ID_ed25519.pub`).
+/// Shell history is a final component `.ash_history`, `.bash_history` or
+/// `.zsh_history`, in any case, including the `.bak` and `~` copies a shell
+/// writes beside those names. `authorized_keys`, `config` and `known_hosts`
+/// are not on this list.
+///
+/// The decision uses the path components as stored. It does not resolve
+/// symlinks: an earlier component that was archived as a link still leaves a
+/// following `.ssh`/`id_` pair secret. Resolving the path first would drop a
+/// `.ssh` symlink and the key would no longer match.
+///
 /// A restore only writes what the archive holds, so the board it is restored
 /// onto keeps the keys it has; a backup is not a way to clone a board's
 /// identity onto another.
@@ -174,7 +186,34 @@ fn is_backup_secret(rel: &Path) -> bool {
             .last()
             .is_some_and(|name| name.starts_with("ssh_host_"));
     }
+    // `root/.ssh/id_ed25519` and `root/.SSH/ID_ed25519`. The public half
+    // travels with the private one. Not the host keys above, and not
+    // `authorized_keys`, `config` or `known_hosts`.
+    if parts
+        .windows(2)
+        .any(|pair| pair[0].eq_ignore_ascii_case(".ssh") && has_id_prefix(&pair[1]))
+    {
+        return true;
+    }
+    if parts.last().is_some_and(|name| is_shell_history(name)) {
+        return true;
+    }
     false
+}
+
+fn has_id_prefix(name: &str) -> bool {
+    name.get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("id_"))
+}
+
+/// `.ash_history`, `.bash_history`, `.zsh_history`, in any case, plus the
+/// `.bak` and `~` copies. Not a substring: `history` and `.bash_history.old`
+/// stay.
+fn is_shell_history(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [".ash_history", ".bash_history", ".zsh_history"]
+        .into_iter()
+        .any(|stem| matches!(name.strip_prefix(stem), Some("" | ".bak" | "~")))
 }
 
 /// Everything under `root` except [`is_backup_secret`], as the overlay holds
@@ -182,8 +221,15 @@ fn is_backup_secret(rel: &Path) -> bool {
 /// from outside the overlay into the archive), and the overlay's whiteouts
 /// (character devices 0:0, which record a deleted file) are kept so a
 /// restore deletes what was deleted.
+///
+/// A symlink whose name is `.ssh` (any case) is left out and not descended
+/// into. Leaving that link out is not enough when the directory it points at
+/// is also in the tree: the walk would archive `id_*` there under the other
+/// name. Those names are omitted too. The link is read only to learn that
+/// path; its bytes are not copied into the archive.
 fn append_tree<W: io::Write>(builder: &mut tar::Builder<W>, root: &Path) -> io::Result<()> {
     builder.follow_symlinks(false);
+    let linked_ssh = ssh_link_targets(root)?;
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let mut entries = std::fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
@@ -191,18 +237,204 @@ fn append_tree<W: io::Write>(builder: &mut tar::Builder<W>, root: &Path) -> io::
         for entry in entries {
             let path = entry.path();
             let rel = path.strip_prefix(root).unwrap_or(&path);
-            if is_backup_secret(rel) {
+            let ft = entry.file_type()?;
+            if ft.is_symlink() && is_dot_ssh(&entry.file_name()) {
                 continue;
             }
-            if entry.file_type()?.is_dir() {
+            if is_backup_secret(rel) || is_id_under_linked_ssh(rel, &linked_ssh) {
+                continue;
+            }
+            if ft.is_dir() {
                 builder.append_dir(rel, &path)?;
                 dirs.push(path);
             } else {
-                builder.append_path_with_name(&path, rel)?;
+                append_entry(builder, &path, rel)?;
             }
         }
     }
     Ok(())
+}
+
+/// Store one non-directory under `rel`.
+///
+/// `tar`'s `append_path_with_name` honours the archive name for a file, a
+/// directory and a symlink, and then ignores it for a fifo, a socket or a
+/// device: those go through `append_special`, which writes the path it was
+/// given. The walk passes the absolute path, the tar crate refuses an
+/// absolute name, and the gzip stream stops after its header. The board's
+/// overlay has `/run/initctl`, a fifo, so every backup ended that way.
+/// Whiteouts are character devices and have to stay, under the relative name,
+/// or a restore would not delete what was deleted.
+fn append_entry<W: io::Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    rel: &Path,
+) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let ft = meta.file_type();
+    if ft.is_file() || ft.is_symlink() {
+        return builder.append_path_with_name(path, rel);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if ft.is_socket() {
+            // A socket cannot be archived, and a settings restore does not
+            // need the runtime one that happened to be in the overlay.
+            return Ok(());
+        }
+        let entry_type = if ft.is_fifo() {
+            tar::EntryType::Fifo
+        } else if ft.is_char_device() {
+            tar::EntryType::Char
+        } else if ft.is_block_device() {
+            tar::EntryType::Block
+        } else {
+            return Err(io::Error::other(format!(
+                "{} has a file type a backup cannot store",
+                rel.display()
+            )));
+        };
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata_in_mode(&meta, tar::HeaderMode::Deterministic);
+        header.set_entry_type(entry_type);
+        header.set_size(0);
+        let dev = meta.rdev();
+        header.set_device_major((((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000)) as u32)?;
+        header.set_device_minor(((dev & 0xff) | ((dev >> 12) & 0xfffff00)) as u32)?;
+        // `append_data` writes `rel`. The tar crate's own special-file path
+        // writes the filesystem path, which is absolute here.
+        builder.append_data(&mut header, rel, io::empty())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        builder.append_path_with_name(path, rel)
+    }
+}
+
+fn is_dot_ssh(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|value| value.eq_ignore_ascii_case(".ssh"))
+}
+
+/// Paths inside `root` named by a `.ssh` symlink: a directory the link points
+/// at, or an `id_*` file it points at directly. The archive walk does not
+/// follow the link.
+fn ssh_link_targets(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut targets = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
+        for entry in entries {
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                dirs.push(entry.path());
+                continue;
+            }
+            if ft.is_symlink() && is_dot_ssh(&entry.file_name()) {
+                if let Some(rel) = ssh_link_target(root, &entry.path())? {
+                    targets.push(rel);
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// The overlay-relative path a `.ssh` symlink names, following a chain of
+/// links only far enough to name the directory (or `id_*` file) the walk
+/// will meet under that other name. A target outside `root` is ignored.
+fn ssh_link_target(root: &Path, link: &Path) -> io::Result<Option<PathBuf>> {
+    let mut current = link.to_path_buf();
+    for _ in 0..8 {
+        let raw = std::fs::read_link(&current)?;
+        // On the board `root` is mounted over `/`, so an absolute target is a
+        // path from there: `/root/.ssh -> /home/operator` is the overlay's own
+        // `home/operator`. A target already spelled under `root` stays.
+        let rel = if raw.is_absolute() {
+            rel_under_root(root, &raw).or_else(|| rel_under_root(Path::new("/"), &raw))
+        } else {
+            current
+                .parent()
+                .and_then(|parent| rel_under_root(root, &parent.join(&raw)))
+        };
+        let Some(rel) = rel else {
+            return Ok(None);
+        };
+        let abs = if rel.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&rel)
+        };
+        let meta = match std::fs::symlink_metadata(&abs) {
+            Ok(meta) => meta,
+            // Nothing in the archive has that name. A component that is a file
+            // or a whiteout says the same.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(err) => return Err(err),
+        };
+        if meta.file_type().is_symlink() {
+            current = abs;
+            continue;
+        }
+        if meta.is_dir() {
+            return Ok(Some(rel));
+        }
+        if rel
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(has_id_prefix)
+        {
+            return Ok(Some(rel));
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+fn rel_under_root(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = lexical_normalize(root);
+    let path = lexical_normalize(path);
+    path.strip_prefix(&root).ok().map(Path::to_path_buf)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `id_*` whose parent is a directory a `.ssh` symlink points at, or the
+/// `id_*` file the link points at. The path has no `.ssh` component; the
+/// walk met the same files under the target's name.
+fn is_id_under_linked_ssh(rel: &Path, targets: &[PathBuf]) -> bool {
+    let Some(name) = rel.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !has_id_prefix(name) {
+        return false;
+    }
+    let parent = rel.parent().unwrap_or(Path::new(""));
+    targets
+        .iter()
+        .any(|target| target == rel || target == parent)
 }
 
 /// Write the gzip'd archive of `root` to `out`. On an error the gzip stream
@@ -244,7 +476,7 @@ fn backup_stream(root: PathBuf) -> impl futures::Stream<Item = io::Result<bytes:
 }
 
 /// `POST /api/bmc/backup`: the overlay, streamed, without the account hashes,
-/// the TLS keys or the SSH host keys.
+/// the TLS keys, the SSH host keys, an operator's `id_*` keys or shell history.
 #[post("/backup")]
 async fn backup_handler() -> HttpResponse {
     let now = chrono::Local::now();
@@ -420,7 +652,7 @@ async fn dispatch_inner(
         ("update_check", false) => get_update_check().await.into(),
         ("firmware_sources", false) => get_firmware_sources().await.into(),
         ("firmware_sources", true) => set_firmware_sources(query).await,
-        ("firmware_available", false) => get_firmware_available(query).await.into(),
+        ("firmware_available", false) => get_firmware_available(query).await,
         ("firmware_install", true) => install_firmware(query).await,
         ("firmware_unstage", true) => unstage_firmware().await,
         ("ntp", false) => get_ntp().await.into(),
@@ -439,14 +671,47 @@ async fn dispatch_inner(
 
 #[allow(clippy::unused_unit)]
 fn reload_self() -> impl Into<LegacyResponse> {
-    tokio::task::spawn_blocking(move || {
-        Command::new("sh")
-            .arg("-c")
-            .arg("/etc/init.d/S94bmcd restart")
-            .status()
+    // Detached on purpose. A restart that starts stops this process, so this
+    // process cannot wait for the script and still answer. The child is
+    // spawned and dropped without waiting: the script's exit is not read and
+    // not logged. A failure to spawn the restart, or a panic in the task that
+    // spawns it, is the outcome that can be reported, and only to the log.
+    // The HTTP answer is already success, because a started restart never
+    // gets to send a failure.
+    tokio::spawn(async {
+        let started = tokio::task::spawn_blocking(|| spawn_restart(daemon_restart_command())).await;
+        if let Some(error) = daemon_restart_start_error(started) {
+            tracing::error!("{error}");
+        }
     });
 
     ()
+}
+
+/// `sh -c /etc/init.d/S94bmcd restart`, unrun, so a test can read it.
+fn daemon_restart_command() -> Command {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg("/etc/init.d/S94bmcd restart");
+    command
+}
+
+/// Starts `command` and returns the child. Does not wait for it to exit.
+fn spawn_restart(mut command: Command) -> io::Result<Child> {
+    command.spawn()
+}
+
+/// The log line when the restart never started.
+///
+/// `Ok(Ok(_))` is a child that is already running. Dropping it does not wait,
+/// and its exit is not this process's to report.
+fn daemon_restart_start_error(
+    started: Result<io::Result<Child>, tokio::task::JoinError>,
+) -> Option<String> {
+    match started {
+        Err(error) => Some(format!("could not start the daemon restart: {error}")),
+        Ok(Err(error)) => Some(format!("could not start the daemon restart: {error}")),
+        Ok(Ok(_child)) => None,
+    }
 }
 
 /// Everything a person has configured, as one document.
@@ -611,12 +876,16 @@ async fn set_firmware_sources(query: Query) -> LegacyResponse {
 
 /// What every enabled source is offering.
 ///
-/// `refresh=1` skips the cache, which is what a "check now" control needs: a
-/// page that can only report what it thought half an hour ago cannot confirm a
-/// release published since.
-async fn get_firmware_available(query: Query) -> impl Into<LegacyResponse> {
-    let force = query.contains_key("refresh");
-    json!(firmware_catalog::get(force).await)
+/// `refresh=1` (also `true`, `yes`, `on`, or a bare `refresh`) starts a
+/// re-poll behind this answer. The body is still the cached catalogue;
+/// `refreshing` says whether that poll is running. `refresh=0`, `false`,
+/// `no` and `off` do not start one. Omitting `refresh` does not either.
+async fn get_firmware_available(query: Query) -> LegacyResponse {
+    let force = match flag(&query, "refresh") {
+        Ok(force) => force,
+        Err(error) => return error,
+    };
+    json!(firmware_catalog::get(force).await).into()
 }
 
 /// Stages a chosen version from a configured source.
@@ -637,6 +906,9 @@ async fn get_firmware_available(query: Query) -> impl Into<LegacyResponse> {
 /// then stage this (see [`unstage_for_force`]). It used to skip bmcd's own
 /// check and run `tpi-selfupdate`, which has no force option and refused, so
 /// the 409 offered something the daemon then declined (BMC-Firmware#128).
+///
+/// `force` and `allow_downgrade` are read before that cancel. An unknown
+/// value is a 400, and the staged update stays.
 ///
 /// Local candidates do NOT come through here: those are a file that already
 /// exists, and the existing transfer endpoint installs them without a
@@ -662,11 +934,29 @@ async fn install_firmware(query: Query) -> LegacyResponse {
         Err(e) => return stage_lock_refusal(e),
     };
 
-    // The same refusal the transfer endpoint makes, for the same reason:
-    // osupdate writes into the volume nextboot points at.
-    if let Err(refusal) = unstage_for_force(&lock, query.contains_key("force")).await {
-        return refusal;
+    // A local source is a 400 that does not depend on the board. Refuse it
+    // before cancelling, or `force=1` would drop the staged update and then
+    // reject the request.
+    if matches!(source.kind, firmware_sources::SourceKind::Local) {
+        return LegacyResponse::bad_request(
+            "a local image is installed through opt=set&type=firmware with local=1",
+        );
     }
+
+    // The same refusal the transfer endpoint makes, for the same reason:
+    // osupdate writes into the volume nextboot points at. Flags first: an
+    // unknown `allow_downgrade` must not cancel and then return 400.
+    let slots = get_firmware_slots(firmware_version().await, Freshness::Now).await;
+    let allow_downgrade = match install_flags_then_unstage(&query, &slots, async {
+        firmware_unstage::unstage(&lock)
+            .await
+            .map_err(|refusal| LegacyResponse::Error(refusal.status, refusal.message.into()))
+    })
+    .await
+    {
+        Ok(allow) => allow,
+        Err(error) => return error,
+    };
 
     let mut args: Vec<String> = vec!["--tag".into(), version.clone()];
     match source.kind {
@@ -686,7 +976,7 @@ async fn install_firmware(query: Query) -> LegacyResponse {
     }
     // Installing a version that is not newer is a deliberate act the caller
     // has already been warned about; the updater refuses it otherwise.
-    if query.contains_key("allow_downgrade") {
+    if allow_downgrade {
         args.push("--allow-downgrade".into());
     }
 
@@ -757,28 +1047,66 @@ fn stage_lock_refusal(error: StageLockError) -> LegacyResponse {
 /// names the three ways out -- or, with `force`, cancel it first and let the
 /// caller go on to stage the new image.
 ///
-/// `force=1` is "unstage, then install", on both paths, and the two paths
-/// agree because this is the one place that decides it. The alternative -- skip
+/// `force=1` is "unstage, then install", on both paths. They agree because
+/// [`apply_staged_force`] is the one place that decides it: this function for
+/// the upload, [`install_flags_then_unstage`] for `firmware_install`. The
+/// alternative -- skip
 /// the check and write over the staged volume -- is what the upload path used
 /// to do: `osupdate` then removed `rootfs_new` while `nextboot` still pointed
 /// at it, the one moment of the design with nothing sound to boot. If the
 /// install that follows fails, nothing is staged: that is the price of
 /// "replace", and it leaves the board booting what it runs, never an image
 /// that was half written.
+///
+/// Callers read every flag they can before calling this. An unknown value is
+/// a 400, and this function must not have run: a refusal leaves the staged
+/// update in place.
 async fn unstage_for_force(lock: &StageLock, force: bool) -> Result<(), LegacyResponse> {
-    let slots = get_firmware_slots(firmware_version().await).await;
+    let slots = get_firmware_slots(firmware_version().await, Freshness::Now).await;
+    apply_staged_force(&slots, force, async {
+        firmware_unstage::unstage(lock)
+            .await
+            .map_err(|refusal| LegacyResponse::Error(refusal.status, refusal.message.into()))
+    })
+    .await
+}
+
+/// What [`unstage_for_force`] decides, with the slots and the cancel supplied
+/// by the caller so a test can see whether the cancel ran.
+///
+/// Nothing staged: the cancel is not polled. Something staged and no `force`:
+/// 409, and the cancel is not polled. `force` with something staged: poll it.
+async fn apply_staged_force(
+    slots: &FirmwareSlots,
+    force: bool,
+    unstage: impl std::future::Future<Output = Result<(), LegacyResponse>>,
+) -> Result<(), LegacyResponse> {
     if slots.update_staged != Some(true) {
         return Ok(());
     }
     if !force {
         return Err(LegacyResponse::Error(
             StatusCode::CONFLICT,
-            already_staged_message(&slots).into(),
+            already_staged_message(slots).into(),
         ));
     }
-    firmware_unstage::unstage(lock)
-        .await
-        .map_err(|refusal| LegacyResponse::Error(refusal.status, refusal.message.into()))
+    unstage.await
+}
+
+/// `firmware_install`'s flags, then the cancel [`apply_staged_force`] performs.
+///
+/// An unknown `force` or `allow_downgrade` is a 400 and `unstage` is not
+/// polled, including when `force` itself would have cancelled. A 400 leaves
+/// the staged update in place.
+async fn install_flags_then_unstage(
+    query: &Query,
+    slots: &FirmwareSlots,
+    unstage: impl std::future::Future<Output = Result<(), LegacyResponse>>,
+) -> Result<bool, LegacyResponse> {
+    let force = flag(query, "force")?;
+    let allow_downgrade = flag(query, "allow_downgrade")?;
+    apply_staged_force(slots, force, unstage).await?;
+    Ok(allow_downgrade)
 }
 
 /// Cancels a staged update: the next boot starts the firmware that is
@@ -801,7 +1129,7 @@ async fn unstage_firmware() -> LegacyResponse {
         return LegacyResponse::Error(refusal.status, refusal.message.into());
     }
     drop(lock);
-    json!(get_firmware_slots(firmware_version().await).await).into()
+    json!(get_firmware_slots(firmware_version().await, Freshness::Now).await).into()
 }
 
 /// Whether a newer firmware release exists on either channel.
@@ -873,7 +1201,7 @@ async fn get_info() -> impl Into<LegacyResponse> {
 /// running firmware upload -- and a client polling an upgrade it started must
 /// keep getting that answer.
 async fn get_firmware_slot_info() -> impl Into<LegacyResponse> {
-    json!(get_firmware_slots(firmware_version().await).await)
+    json!(get_firmware_slots(firmware_version().await, Freshness::Now).await)
 }
 
 /// The condition of the BMC itself: uptime, load, memory, what is left of
@@ -904,9 +1232,7 @@ async fn get_thermal_info() -> impl Into<LegacyResponse> {
 }
 
 async fn reboot(bmc: &BmcApplication, query: Query) -> LegacyResult<()> {
-    bmc.reboot(query.contains_key("fel"))
-        .await
-        .map_err(Into::into)
+    bmc.reboot(flag(&query, "fel")?).await.map_err(Into::into)
 }
 
 async fn reset_node(bmc: &BmcApplication, query: Query) -> LegacyResult<()> {
@@ -1217,7 +1543,7 @@ fn get_sdcard_info() -> LegacyResponse {
 }
 
 async fn set_node1_usb_mode(bmc: &BmcApplication, query: Query) -> LegacyResult<()> {
-    bmc.set_node1_usb_route(query.contains_key("alternative_port"))
+    bmc.set_node1_usb_route(flag(&query, "alternative_port")?)
         .await
         .map_err(Into::into)
 }
@@ -1356,14 +1682,13 @@ async fn handle_transfer_request(
     bmc: web::Data<BmcApplication>,
     query: Query,
 ) -> LegacyResult<String> {
+    let park = flag(&query, "park")?;
     let (process_name, upgrade_command) = match query.get("type").map(|c| c.as_str()) {
         // Park the image instead of installing it: write it to the card and
         // stop. Nothing is staged, so none of the refusals below apply -- a
         // board with an image already armed can still be given another to
         // choose from later.
-        Some("firmware") if query.contains_key("park") => {
-            ("firmware park service".to_string(), UpgradeCommand::OsPark)
-        }
+        Some("firmware") if park => ("firmware park service".to_string(), UpgradeCommand::OsPark),
         Some("firmware") => {
             // One stager at a time (BMC-Firmware#127): taken here, before a
             // byte is sent, and held by the transfer's worker until the image
@@ -1393,7 +1718,15 @@ async fn handle_transfer_request(
             // is not a reboot onto it. It cancels the staged update first
             // (`firmware_unstage`), then stages this one: the same meaning
             // on `firmware_install`.
-            unstage_for_force(&lock, query.contains_key("force")).await?;
+            //
+            // Every flag this request can refuse is read first. `force=1`
+            // with an unknown `skip_crc`, `local` or `sdcard` must be a 400
+            // that leaves the staged update in place, not a cancel followed
+            // by the refusal.
+            let force = flag(&query, "force")?;
+            flag(&query, "skip_crc")?;
+            local_and_sdcard(&query)?;
+            unstage_for_force(&lock, force).await?;
             (
                 "firmware upgrade service".to_string(),
                 UpgradeCommand::OsUpgrade(lock),
@@ -1429,6 +1762,19 @@ async fn handle_transfer_request(
     };
     let json = json!({"handle": handle});
     Ok(json.to_string())
+}
+
+/// `local` and `sdcard` as [`flag`] reads them. Both set is the same 400
+/// either caller already returned; nothing has been cancelled yet.
+fn local_and_sdcard(query: &Query) -> LegacyResult<(bool, bool)> {
+    let local = flag(query, "local")?;
+    let sdcard = flag(query, "sdcard")?;
+    if local && sdcard {
+        return Err(LegacyResponse::bad_request(
+            "`sdcard` and `local` cannot be combined",
+        ));
+    }
+    Ok((local, sdcard))
 }
 
 /// Read a switch-like query parameter.
@@ -1550,7 +1896,7 @@ async fn create_data_transfer_in(
     ))?;
 
     let sha256 = try_map_sha256(query.get("sha256"))?;
-    let local = flag(query, "local")?;
+    let (local, sdcard) = local_and_sdcard(query)?;
     let firmware = query.get("type").map(String::as_str) == Some("firmware");
     let check_name = |name: &str| -> LegacyResult<()> {
         if firmware {
@@ -1560,12 +1906,7 @@ async fn create_data_transfer_in(
         Ok(())
     };
 
-    if flag(query, "sdcard")? {
-        if local {
-            return Err(LegacyResponse::bad_request(
-                "`sdcard` and `local` cannot be combined",
-            ));
-        }
+    if sdcard {
         if is_url(file) {
             return Err(LegacyResponse::bad_request(
                 "`sdcard` takes a path on the microSD card, not a url",
@@ -1643,29 +1984,52 @@ async fn handle_file_upload(
     mut payload: Multipart,
 ) -> impl Responder {
     let (sender, size) = ss.take_sender(*handle).await?;
-    let Some(Ok(mut field)) = payload.next().await else {
+    let Some(Ok(field)) = payload.next().await else {
         return Err(LegacyResponse::bad_request("Multipart form invalid"));
     };
 
+    forward_upload(&ss, sender, size, field).await?;
+    Ok(Null)
+}
+
+/// Forwards upload chunks until `size` bytes have been sent.
+///
+/// A chunk that would pass `size` is refused before it is sent, and the
+/// transfer is cancelled. A body that ends short of `size` is cancelled too.
+async fn forward_upload<S, E>(
+    ss: &web::Data<StreamingDataService>,
+    sender: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    size: u64,
+    mut chunks: S,
+) -> LegacyResult<()>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+{
     let mut bytes_send: u64 = 0;
-    while let Some(Ok(chunk)) = field.next().await {
-        let length = chunk.len();
+    while let Some(Ok(chunk)) = chunks.next().await {
+        let length = chunk.len() as u64;
+        if bytes_send.saturating_add(length) > size {
+            ss.cancel_all().await;
+            return Err(LegacyResponse::bad_request(
+                "the upload is longer than its declared length",
+            ));
+        }
         if sender.send(chunk).await.is_err() {
-            return Err(return_transfer_error(ss).await.into());
+            return Err(return_transfer_error(ss.clone()).await.into());
         }
 
-        bytes_send += length as u64;
+        bytes_send += length;
     }
 
     if bytes_send != size {
         ss.cancel_all().await;
         return Err(LegacyResponse::bad_request(format!(
             "missing {} bytes",
-            format_size(size - bytes_send, DECIMAL)
+            format_size(size.saturating_sub(bytes_send), DECIMAL)
         )));
     }
 
-    Ok(Null)
+    Ok(())
 }
 
 /// When the channel gets dropped, give the worker some time to shutdown so that the
@@ -1726,28 +2090,196 @@ mod test {
             std::fs::write(ssh.join(host), "host").unwrap();
         }
         std::fs::write(ssh.join("sshd_config"), "Port 22").unwrap();
+        let home_ssh = root.path().join("root/.ssh");
+        std::fs::create_dir_all(&home_ssh).unwrap();
+        std::fs::write(home_ssh.join("id_ed25519"), "private").unwrap();
+        std::fs::write(home_ssh.join("id_ed25519.pub"), "public").unwrap();
+        std::fs::write(home_ssh.join("config"), "Host *").unwrap();
+        std::fs::write(home_ssh.join("authorized_keys"), "ssh-ed25519 A").unwrap();
+        std::fs::write(home_ssh.join("known_hosts"), "host").unwrap();
+        std::fs::write(root.path().join("root/.ash_history"), "history").unwrap();
+        std::fs::write(root.path().join("root/.bash_history"), "history").unwrap();
+        std::fs::write(root.path().join("root/.zsh_history"), "history").unwrap();
+        // Case and the backup names a shell actually writes. A file that only
+        // contains the substring stays.
+        let hist = root.path().join("home/hist");
+        std::fs::create_dir_all(&hist).unwrap();
+        std::fs::write(hist.join(".Bash_history"), "history").unwrap();
+        for name in [
+            ".ash_history.bak",
+            ".ash_history~",
+            ".bash_history.bak",
+            ".bash_history~",
+            ".zsh_history.bak",
+            ".zsh_history~",
+        ] {
+            std::fs::write(hist.join(name), "history").unwrap();
+        }
+        std::fs::write(hist.join("history"), "notes").unwrap();
+        std::fs::write(hist.join(".bash_history.old"), "notes").unwrap();
+        let id_case = root.path().join("home/idcase/.ssh");
+        let dir_case = root.path().join("home/dircase/.SSH");
+        std::fs::create_dir_all(&id_case).unwrap();
+        std::fs::create_dir_all(&dir_case).unwrap();
+        std::fs::write(id_case.join("ID_ed25519"), "private").unwrap();
+        std::fs::write(id_case.join("known_hosts"), "host").unwrap();
+        std::fs::write(dir_case.join("id_ed25519"), "private").unwrap();
+        std::fs::write(dir_case.join("config"), "Host *").unwrap();
+        // `.ssh` is a symlink at a directory that is also in the tree. The
+        // keys there must not be archived under that other name; config stays.
+        let operator = root.path().join("home/operator");
+        std::fs::create_dir_all(&operator).unwrap();
+        std::fs::write(operator.join("id_ed25519"), "private").unwrap();
+        std::fs::write(operator.join("id_ed25519.pub"), "public").unwrap();
+        std::fs::write(operator.join("config"), "Host *").unwrap();
+        std::fs::write(operator.join("authorized_keys"), "ssh-ed25519 A").unwrap();
+        std::fs::write(operator.join("known_hosts"), "host").unwrap();
+        std::fs::create_dir_all(root.path().join("home/user")).unwrap();
+        std::os::unix::fs::symlink("../operator", root.path().join("home/user/.ssh")).unwrap();
+        // The same with an absolute target, which on the board is a path from
+        // the overlay's own root.
+        let absolute = root.path().join("home/absolute");
+        std::fs::create_dir_all(&absolute).unwrap();
+        std::fs::write(absolute.join("id_ed25519"), "private").unwrap();
+        std::fs::write(absolute.join("config"), "Host *").unwrap();
+        std::fs::create_dir_all(root.path().join("home/linked")).unwrap();
+        std::os::unix::fs::symlink("/home/absolute", root.path().join("home/linked/.ssh")).unwrap();
+        // A target below something that is not a directory is not an error.
+        std::fs::create_dir_all(root.path().join("home/broken")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname/x", root.path().join("home/broken/.ssh"))
+            .unwrap();
+        // And a link straight at a key file, not a directory.
+        std::fs::write(root.path().join("home/id_ed25519"), "private").unwrap();
+        std::fs::create_dir_all(root.path().join("home/loose")).unwrap();
+        std::os::unix::fs::symlink("../id_ed25519", root.path().join("home/loose/.ssh")).unwrap();
         std::fs::write(dropbear.join("dropbear_ed25519_host_key"), "host").unwrap();
         std::fs::write(dropbear.join("dropbear.conf"), "conf").unwrap();
         // A link to a secret outside the overlay is stored as a link, not
-        // followed into the archive.
+        // followed into the archive. A `.ssh` link to the outside is omitted
+        // rather than followed.
         std::os::unix::fs::symlink("/etc/passwd", etc.join("localtime")).unwrap();
+        let outside = tempfile::TempDir::with_prefix("overlay-outside").unwrap();
+        std::fs::write(outside.path().join("id_ed25519"), "outside").unwrap();
+        std::fs::create_dir_all(root.path().join("home/escape")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("home/escape/.ssh")).unwrap();
 
         let mut builder = tar::Builder::new(Vec::new());
         append_tree(&mut builder, root.path()).unwrap();
         let names = archive_names(builder.into_inner().unwrap());
 
-        assert!(names.iter().any(|(n, _)| n == "etc/hostname"));
-        assert!(names.iter().any(|(n, _)| n == "etc/ssh/sshd_config"));
+        for kept in [
+            "etc/hostname",
+            "etc/ssh/sshd_config",
+            "root/.ssh/config",
+            "root/.ssh/authorized_keys",
+            "root/.ssh/known_hosts",
+            "home/dircase/.SSH/config",
+            "home/idcase/.ssh/known_hosts",
+            "home/operator/config",
+            "home/absolute/config",
+            "home/operator/authorized_keys",
+            "home/operator/known_hosts",
+            "home/hist/history",
+            "home/hist/.bash_history.old",
+        ] {
+            assert!(
+                names.iter().any(|(name, _)| name == kept),
+                "{kept} should stay, archive was {names:?}"
+            );
+        }
         assert!(names
             .iter()
             .any(|(n, t)| n == "etc/localtime" && *t == tar::EntryType::Symlink));
+        for secret in [
+            "root/.ssh/id_ed25519",
+            "root/.ssh/id_ed25519.pub",
+            "home/idcase/.ssh/ID_ed25519",
+            "home/dircase/.SSH/id_ed25519",
+            "root/.ash_history",
+            "root/.bash_history",
+            "root/.zsh_history",
+            "home/hist/.Bash_history",
+            "home/hist/.ash_history.bak",
+            "home/hist/.ash_history~",
+            "home/hist/.bash_history.bak",
+            "home/hist/.bash_history~",
+            "home/hist/.zsh_history.bak",
+            "home/hist/.zsh_history~",
+            "home/user/.ssh",
+            "home/operator/id_ed25519",
+            "home/operator/id_ed25519.pub",
+            "home/absolute/id_ed25519",
+            "home/linked/.ssh",
+            "home/id_ed25519",
+            "home/loose/.ssh",
+            "home/escape/.ssh",
+            "home/escape/.ssh/id_ed25519",
+        ] {
+            assert!(
+                !names.iter().any(|(name, _)| name == secret),
+                "{secret} was archived"
+            );
+        }
         for (name, _) in &names {
             assert!(!name.contains("shadow"), "{name}");
             assert!(!name.ends_with(".pem"), "{name}");
-            assert!(!name.contains("key"), "{name}");
+            assert!(
+                !name.contains("key") || name.ends_with("/authorized_keys"),
+                "{name}"
+            );
             assert!(!name.contains("ssh_host_"), "{name}");
             assert!(!name.starts_with("etc/dropbear/"), "{name}");
+            let lower = name.to_ascii_lowercase();
+            let bits: Vec<&str> = lower.split('/').collect();
+            assert!(
+                !bits
+                    .windows(2)
+                    .any(|pair| pair[0] == ".ssh" && pair[1].starts_with("id_")),
+                "{name}"
+            );
+            if let Some(base) = bits.last() {
+                for stem in [".ash_history", ".bash_history", ".zsh_history"] {
+                    if let Some(rest) = base.strip_prefix(stem) {
+                        assert!(!rest.is_empty() && rest != ".bak" && rest != "~", "{name}");
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn backup_secrets_match_case_and_history_suffixes_only() {
+        assert!(is_backup_secret(Path::new("root/.SSH/id_ed25519")));
+        assert!(is_backup_secret(Path::new("root/.ssh/ID_ed25519")));
+        assert!(is_backup_secret(Path::new("root/.ssh/ID_ed25519.pub")));
+        assert!(is_backup_secret(Path::new(".Bash_history")));
+        assert!(is_backup_secret(Path::new("root/.ash_history.bak")));
+        assert!(is_backup_secret(Path::new("root/.bash_history~")));
+        assert!(is_backup_secret(Path::new("root/.ZSH_HISTORY.BAK")));
+        assert!(is_backup_secret(Path::new("link/.ssh/id_ed25519")));
+        assert!(!is_backup_secret(Path::new("root/history")));
+        assert!(!is_backup_secret(Path::new("root/.bash_history.old")));
+        assert!(!is_backup_secret(Path::new("root/my.bash_history")));
+        assert!(!is_backup_secret(Path::new("root/.ssh/authorized_keys")));
+        assert!(!is_backup_secret(Path::new("root/.ssh/config")));
+        assert!(!is_backup_secret(Path::new("root/.ssh/known_hosts")));
+        assert!(!is_backup_secret(Path::new("root/.SSH/config")));
+        assert!(!is_backup_secret(Path::new("id_ed25519")));
+    }
+
+    #[test]
+    fn a_backup_link_outside_the_overlay_is_not_an_inside_path() {
+        assert_eq!(
+            rel_under_root(
+                Path::new("/overlay"),
+                Path::new("/overlay/home/user/../keys")
+            ),
+            Some(PathBuf::from("home/keys"))
+        );
+        assert_eq!(
+            rel_under_root(Path::new("/overlay"), Path::new("/overlay/../../etc")),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1778,6 +2310,34 @@ mod test {
         .expect("a finished gzip stream");
         let names = archive_names(tar_bytes);
         assert!(names.iter().any(|(n, _)| n == "hostname"));
+    }
+
+    /// The overlay holds `/run/initctl`, a fifo. The tar crate writes a fifo
+    /// under the path it is given, not under the archive name, and an absolute
+    /// path makes it refuse. The backup then stops after the gzip header.
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_stores_a_fifo_under_its_relative_name() {
+        let root = tempfile::TempDir::with_prefix("overlay-fifo").unwrap();
+        std::fs::create_dir(root.path().join("run")).unwrap();
+        nix::unistd::mkfifo(
+            &root.path().join("run/initctl"),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("hostname"), "bmc").unwrap();
+
+        let mut builder = tar::Builder::new(Vec::new());
+        append_tree(&mut builder, root.path()).unwrap();
+        let names = archive_names(builder.into_inner().unwrap());
+        assert!(
+            names
+                .iter()
+                .any(|(n, t)| n == "run/initctl" && *t == tar::EntryType::Fifo),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|(n, _)| n == "hostname"));
+        assert!(names.iter().all(|(n, _)| !n.starts_with('/')), "{names:?}");
     }
 
     fn q(pairs: &[(&str, &str)]) -> Query {
@@ -2530,6 +3090,72 @@ mod test {
         );
     }
 
+    /// The first chunk fills the declared length. The next chunk is refused
+    /// before it is sent, and the bytes already accepted are not parked.
+    #[tokio::test]
+    async fn an_oversize_chunk_is_refused_and_leaves_nothing() {
+        let dir = tempfile::TempDir::with_prefix("upload-oversize").unwrap();
+        let root = dir.path().to_path_buf();
+        let image = root.join("img.tpu");
+        let partial = root.join("img.tpu.partial");
+
+        let mut transfer = DataTransfer::remote(PathBuf::from("img.tpu"), 4, 8, None);
+        let sender = transfer.sender_half().expect("remote sender");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let worker_cancel = cancel.child_token();
+        let (written_sender, progress_watcher) = tokio::sync::watch::channel(0u64);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let service = web::Data::new(StreamingDataService::new());
+        let handle = service
+            .request_transfer(crate::streaming_data_service::TransferRequest {
+                process_name: "upload test".to_string(),
+                size: 4,
+                sender: Some(sender),
+                progress_watcher,
+                cancel,
+                worker: Box::pin(async move {
+                    let result = crate::app::upgrade_worker::UpgradeWorker::new(
+                        false,
+                        transfer,
+                        worker_cancel,
+                        written_sender,
+                    )
+                    .park_in(&root)
+                    .await;
+                    let _ = done_tx.send(());
+                    result
+                }),
+            })
+            .await
+            .expect("transfer starts");
+
+        let (upload_sender, size) = service.take_sender(handle).await.expect("the sender");
+        let chunks = futures::stream::iter([
+            Ok::<_, ()>(bytes::Bytes::from_static(b"abcd")),
+            Ok(bytes::Bytes::from_static(b"X")),
+        ]);
+        let refused = forward_upload(&service, upload_sender, size, chunks).await;
+
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("the copy finishes")
+            .expect("the copy task stays alive");
+
+        match refused {
+            Err(LegacyResponse::Error(status, message)) => {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert!(
+                    message.contains("longer than its declared length"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!image.exists(), "a cancelled prefix was parked");
+        assert!(!partial.exists(), "a partial was left behind");
+    }
+
     /// `firmware_unstage` is a state change like any `opt=set`: it must not be
     /// routed to the transfer machinery, which claims every `type` that starts
     /// with `firmware` unless the whole value is compared.
@@ -2541,5 +3167,184 @@ mod test {
             query_param(query, "type"),
             Some("flash" | "firmware")
         ));
+    }
+
+    fn query_of(pairs: &[(&str, &str)]) -> Query {
+        // `Query` is a type alias, so it cannot be used as the constructor.
+        web::Query(
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
+        )
+    }
+
+    /// `0` and `false` used to mean true, because the handler only asked
+    /// whether the key was present.
+    #[test]
+    fn zero_and_false_turn_each_legacy_flag_off() {
+        for name in [
+            "refresh",
+            "force",
+            "allow_downgrade",
+            "fel",
+            "alternative_port",
+            "park",
+        ] {
+            assert!(!flag(&query_of(&[]), name).unwrap(), "{name} absent");
+            for value in ["0", "false", "no", "off", "FALSE"] {
+                assert!(
+                    !flag(&query_of(&[(name, value)]), name).unwrap(),
+                    "{name}={value}"
+                );
+            }
+            for value in ["", "1", "true", "yes", "on", "TRUE"] {
+                assert!(
+                    flag(&query_of(&[(name, value)]), name).unwrap(),
+                    "{name}={value}"
+                );
+            }
+            assert!(flag(&query_of(&[(name, "maybe")]), name).is_err(), "{name}");
+        }
+    }
+
+    /// `merge_body` turns a JSON `false` into the string `false` and leaves
+    /// the key present. `flag` must still read that as false.
+    #[test]
+    fn a_json_false_is_false_after_the_body_is_merged() {
+        let mut params = std::collections::HashMap::new();
+        crate::api::paths::merge_body(
+            &mut params,
+            br#"{"force":false,"allow_downgrade":false,"refresh":false,"fel":false,"alternative_port":false,"park":false}"#,
+            "application/json",
+            None,
+        )
+        .unwrap();
+        let query = web::Query(params);
+        for name in [
+            "force",
+            "allow_downgrade",
+            "refresh",
+            "fel",
+            "alternative_port",
+            "park",
+        ] {
+            assert_eq!(query.get(name).map(String::as_str), Some("false"), "{name}");
+            assert!(!flag(&query, name).unwrap(), "{name}");
+        }
+    }
+
+    /// `force=1` used to cancel the staged update and only then read
+    /// `allow_downgrade`, so an unknown value was a 400 that had already
+    /// dropped the image. The refusal comes first.
+    #[tokio::test]
+    async fn an_invalid_allow_downgrade_does_not_unstage_when_force_is_set() {
+        let slots = slots_with_staged(Some("v2.57.0"));
+        let unstaged = std::sync::atomic::AtomicBool::new(false);
+        let refused = install_flags_then_unstage(
+            &query_of(&[("force", "1"), ("allow_downgrade", "maybe")]),
+            &slots,
+            async {
+                unstaged.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        match refused {
+            Err(LegacyResponse::Error(status, message)) => {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(message, "Invalid `allow_downgrade` value");
+            }
+            other => panic!("expected a 400, got {other:?}"),
+        }
+        assert!(
+            !unstaged.load(std::sync::atomic::Ordering::SeqCst),
+            "a 400 cancelled the staged update"
+        );
+
+        // A value `flag` accepts still cancels. Without this, the assertion
+        // above would pass even if unstage were never called.
+        let unstaged = std::sync::atomic::AtomicBool::new(false);
+        let allowed = install_flags_then_unstage(
+            &query_of(&[("force", "1"), ("allow_downgrade", "0")]),
+            &slots,
+            async {
+                unstaged.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(allowed, Ok(false));
+        assert!(unstaged.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_restart_command_is_the_init_script() {
+        let command = daemon_restart_command();
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_owned()).collect();
+        assert_eq!(command.get_program(), "sh");
+        assert_eq!(args, ["-c", "/etc/init.d/S94bmcd restart"]);
+    }
+
+    /// `spawn` returns while the child is still running. `status` would not.
+    #[test]
+    fn a_spawned_restart_is_not_waited_for() {
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let started = std::time::Instant::now();
+        let mut child = Reap(spawn_restart(command).expect("sleep can be spawned"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "spawn waited for the process"
+        );
+        assert!(
+            child.0.try_wait().expect("try_wait").is_none(),
+            "the child had already exited"
+        );
+    }
+
+    #[test]
+    fn a_restart_that_cannot_be_spawned_is_logged() {
+        let error = spawn_restart(Command::new("/no/such/bmcd-restart"))
+            .expect_err("a missing program does not start");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let message = daemon_restart_start_error(Ok(Err(error))).expect("logged");
+        assert!(
+            message.starts_with("could not start the daemon restart: "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_restart_that_exits_is_not_logged() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 7"]);
+        let mut child = spawn_restart(command).expect("sh starts");
+        let status = child.wait().expect("reap");
+        assert!(!status.success());
+        assert!(daemon_restart_start_error(Ok(Ok(child))).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_panic_while_starting_the_restart_is_logged() {
+        let started = tokio::task::spawn_blocking(|| -> io::Result<Child> {
+            panic!("blocking task");
+        })
+        .await;
+        let message = daemon_restart_start_error(started).expect("logged");
+        assert!(
+            message.starts_with("could not start the daemon restart: "),
+            "{message}"
+        );
+        assert!(message.contains("panicked"), "{message}");
     }
 }

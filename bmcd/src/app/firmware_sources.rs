@@ -50,7 +50,10 @@ pub enum SourceKind {
     Local,
 }
 
+/// `FirmwareSource` in the OpenAPI document. The chrony source is `NtpSource`;
+/// both used to be named `Source`, and the document kept only one of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "FirmwareSource")]
 pub struct Source {
     /// Stable identifier, used by the install call. Not the label: renaming a
     /// source in the interface must not change what an install refers to.
@@ -209,7 +212,11 @@ pub async fn load() -> Sources {
 pub async fn store(sources: &Sources) -> io::Result<()> {
     let body = serde_json::to_string_pretty(sources)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    tokio::fs::write(SOURCES_PATH, body).await
+    tokio::task::spawn_blocking(move || {
+        crate::utils::write_durably(std::path::Path::new(SOURCES_PATH), body.as_bytes())
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Whether the overlay is mounted, so a write can survive a reboot.

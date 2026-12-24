@@ -35,7 +35,9 @@
 //! `Tls::effective_*` in `crate::config` is where that precedence is decided.
 
 use crate::api::into_legacy_response::LegacyResponse;
-use crate::authentication::authentication_context::Actor;
+use crate::authentication::authentication_context::{Actor, AuthenticationContext};
+use crate::authentication::authentication_errors::AuthenticationError;
+use crate::authentication::passwd_validator::{UnixValidator, UNKNOWN_USER_HASH};
 use crate::config::{self, AccessOverrides};
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use openssl::x509::X509;
@@ -80,8 +82,10 @@ struct AccessState {
     /// not rewrite: the interface must send the operator to that file rather
     /// than pretend it can change it.
     client_ca_pinned_in_config: bool,
-    /// True while the board is still on `root` / `turing`, in which case this
-    /// endpoint and the password change are the only two that answer.
+    /// True while the board is still on `root` / `turing`, in which case
+    /// `/api/bmc/authenticate`, `/api/bmc/logout`, this endpoint,
+    /// `/api/bmc/access/password`, `GET /api/bmc/storage` and
+    /// `POST /api/bmc/storage/repair` are the only calls that answer.
     ///
     /// Reported positively rather than left for a client to infer from the
     /// 403s it collects: the interface has to decide what to render BEFORE it
@@ -199,7 +203,12 @@ fn name_to_string(name: &openssl::x509::X509NameRef) -> String {
 fn trial_load(pem: &[u8]) -> Result<(), String> {
     use openssl::ssl::{SslAcceptor, SslMethod};
 
-    let path = std::env::temp_dir().join(format!("bmcd-ca-trial-{}.pem", std::process::id()));
+    // One file per call: with a name per process, two uploads at once could
+    // each be judged by the other's bytes.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("bmcd-ca-trial-{}-{call}.pem", std::process::id()));
     std::fs::write(&path, pem).map_err(|e| e.to_string())?;
 
     let result = SslAcceptor::mozilla_modern_v5(SslMethod::tls())
@@ -229,9 +238,44 @@ async fn get_access(request: HttpRequest, tls: web::Data<config::Tls>) -> HttpRe
     HttpResponse::Ok().json(state)
 }
 
-/// The hash `username` currently has, straight out of `/etc/shadow`.
-fn shadow_hash(username: &str) -> Option<String> {
-    let content = std::fs::read_to_string(SHADOW_FILE).ok()?;
+/// Characters BusyBox `chpasswd` treats as syntax. A newline is a second
+/// line, which it applies; a colon splits the name from the password.
+fn password_text_forbidden(value: &str) -> bool {
+    value.chars().any(|c| matches!(c, '\n' | '\r' | ':' | '\0'))
+}
+
+fn wrong_password() -> LegacyResponse {
+    LegacyResponse::Error(
+        actix_web::http::StatusCode::FORBIDDEN,
+        "the current password is wrong".into(),
+    )
+}
+
+/// A ban is a 429 with `Retry-After`, the same shape a failed login uses.
+/// Anything else is the ordinary "current password is wrong" refusal: this
+/// endpoint does not say whether the account exists.
+fn refusal_for_guess(error: AuthenticationError) -> Result<HttpResponse, LegacyResponse> {
+    match error.retry_after() {
+        Some(seconds) => Ok(HttpResponse::TooManyRequests()
+            .insert_header((actix_web::http::header::RETRY_AFTER, seconds.to_string()))
+            .json(serde_json::json!({
+                "response": [{ "result": error.to_string() }]
+            }))),
+        None => Err(wrong_password()),
+    }
+}
+
+fn peer_of(request: &HttpRequest) -> String {
+    request
+        .connection_info()
+        .peer_addr()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The hash `username` currently has, straight out of the shadow file.
+fn shadow_hash(path: &Path, username: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
     for line in content.lines() {
         let mut fields = line.split(':');
         if fields.next() == Some(username) {
@@ -258,6 +302,14 @@ async fn set_password(
         return Err(LegacyResponse::bad_request("`username` is required"));
     }
 
+    // Before the length check. A short second line is still a second line.
+    if password_text_forbidden(&body.username) || password_text_forbidden(&body.new_password) {
+        return Err(LegacyResponse::bad_request(
+            "the account name and the new password cannot contain a newline, \
+             a carriage return, a colon or a NUL",
+        ));
+    }
+
     if body.new_password.chars().count() < MIN_PASSWORD_LEN {
         return Err(LegacyResponse::bad_request(
             "the new password is too short: at least 12 characters",
@@ -270,28 +322,67 @@ async fn set_password(
         ));
     }
 
-    let Some(hash) = shadow_hash(&body.username) else {
-        // Deliberately the same refusal as a wrong password. Which local
-        // accounts exist is not something an unauthenticated-guess loop
-        // should be able to enumerate through this endpoint.
-        return Err(LegacyResponse::Error(
-            actix_web::http::StatusCode::FORBIDDEN,
-            "the current password is wrong".into(),
-        ));
+    let peer = peer_of(&request);
+    let actor = actor_of(&request).name;
+    if let Err(error) = auth.password_guess_allowed(&peer, &actor).await {
+        return refusal_for_guess(error);
+    }
+
+    // A name that is not there is checked against a fixed hash and refused
+    // like a wrong password, in the same words and the same time. Which local
+    // accounts exist is not something a guess loop should learn here. It is
+    // still a guess, so it counts.
+    let (hash, known) = match shadow_hash(auth.shadow_file(), &body.username) {
+        Some(hash) => (hash, true),
+        None => (UNKNOWN_USER_HASH.to_string(), false),
     };
 
-    if pwhash::unix::crypt(body.current_password.as_str(), hash.as_str()).unwrap_or_default()
-        != hash
-    {
-        tracing::warn!(
-            "refused a password change for {}: current password wrong (asked by {})",
-            body.username,
-            actor_of(&request).name
-        );
-        return Err(LegacyResponse::Error(
-            actix_web::http::StatusCode::FORBIDDEN,
-            "the current password is wrong".into(),
-        ));
+    // The login validator: an empty, `!` or `*` hash is a failure, a crypt
+    // error is a failure, and the comparison is constant time. Off the
+    // authentication mutex, same as a login.
+    let outcome =
+        AuthenticationContext::<UnixValidator>::check_password(hash, body.current_password.clone())
+            .await;
+    let outcome = if known {
+        outcome
+    } else {
+        Err(AuthenticationError::IncorrectCredentials)
+    };
+    match outcome {
+        // The lock was free while the hash ran, so parallel guesses may have
+        // banned this caller since. Then the answer is the ban, as it is for a
+        // login: otherwise a burst learns which of its guesses was right.
+        Ok(()) => {
+            if let Err(error) = auth.password_guess_allowed(&peer, &actor).await {
+                return refusal_for_guess(error);
+            }
+        }
+        Err(AuthenticationError::IncorrectCredentials) => {
+            tracing::warn!(
+                "refused a password change for {}: {} (asked by {})",
+                body.username,
+                if known {
+                    "current password wrong"
+                } else {
+                    "no such account"
+                },
+                actor
+            );
+            return match auth.note_wrong_password(&peer, &actor).await {
+                Ok(()) => Err(wrong_password()),
+                Err(error) => refusal_for_guess(error),
+            };
+        }
+        Err(other) => {
+            // The validator's sentence, once. `other` already reads "the
+            // password could not be checked: ...". Wrapping that in anyhow
+            // makes `LegacyResponse` prefix "Failed to" and print the
+            // sentence again as the root cause.
+            return Err(LegacyResponse::Error(
+                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                other.to_string().into(),
+            ));
+        }
     }
 
     // chpasswd, with the pair on STDIN. Not `passwd` and not a shell: a
@@ -320,6 +411,7 @@ async fn set_password(
             // includes the caller's own: it signs in again with the new
             // password, and the API text says so.
             auth.clear_sessions().await;
+            auth.password_change_succeeded(&peer, &actor).await;
             tracing::info!(
                 "password changed for {} by {}",
                 body.username,
@@ -456,6 +548,11 @@ async fn delete_client_ca(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authentication::linux_authenticator::LinuxAuthenticator;
+    use crate::authentication::passwd_validator::PasswordValidator;
+    use actix_web::http::StatusCode;
+    use actix_web::test::TestRequest;
+    use actix_web::{HttpMessage, ResponseError};
 
     /// A scratch directory of our own. `tempfile` is not a dependency of this
     /// crate and one test is a poor reason to add one.
@@ -571,5 +668,267 @@ mod tests {
         assert_eq!(cyrillic.len(), 20);
         assert!(cyrillic.chars().count() >= MIN_PASSWORD_LEN);
         assert!("short".chars().count() < MIN_PASSWORD_LEN);
+    }
+
+    #[test]
+    fn a_newline_a_colon_or_a_nul_cannot_reach_chpasswd() {
+        for sample in ["ok\nroot:hunter2hunter2", "ok\r", "has:colon", "nul\0here"] {
+            assert!(
+                password_text_forbidden(sample),
+                "{sample:?} must be refused"
+            );
+        }
+        assert!(!password_text_forbidden("a perfectly fine passphrase"));
+    }
+
+    /// An empty hash used to compare equal to `crypt(...).unwrap_or_default()`,
+    /// so any current password was accepted. The login validator refuses it.
+    #[test]
+    fn an_empty_or_locked_hash_is_not_the_current_password() {
+        for hash in ["", "!", "*", "!$6$saltsalt$abc"] {
+            assert_eq!(
+                UnixValidator::validate(hash, "whatever-was-typed"),
+                Err(AuthenticationError::IncorrectCredentials),
+                "{hash:?}"
+            );
+        }
+    }
+
+    const REPLACEMENT: &str = "a-long-enough-pass";
+
+    fn request_as(peer: &str, actor: &str) -> HttpRequest {
+        let request = TestRequest::default()
+            .peer_addr(peer.parse().expect("a peer address"))
+            .to_http_request();
+        request.extensions_mut().insert(Actor::User {
+            name: actor.to_string(),
+            scheme: "bearer",
+        });
+        request
+    }
+
+    fn password_change(
+        username: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> web::Json<PasswordChange> {
+        web::Json(PasswordChange {
+            username: username.to_string(),
+            current_password: current_password.to_string(),
+            new_password: new_password.to_string(),
+        })
+    }
+
+    fn authenticator(attempts: usize, shadow: &Path) -> web::Data<LinuxAuthenticator> {
+        web::Data::new(LinuxAuthenticator::detached(attempts, shadow))
+    }
+
+    fn write_shadow(dir: &Path, hash: &str) -> std::path::PathBuf {
+        let path = dir.join("shadow");
+        std::fs::write(&path, format!("bmcd-pwtest:{hash}:19000:0:99999:7:::\n")).unwrap();
+        path
+    }
+
+    fn wrong_password_message(error: LegacyResponse) -> String {
+        match error {
+            LegacyResponse::Error(status, message) => {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                message.into_owned()
+            }
+            other => panic!("a wrong password is a refusal, got {other}"),
+        }
+    }
+
+    /// A newline, a carriage return, a colon or a NUL is a 400 from the
+    /// handler, including a second line too short to pass the length rule.
+    /// The refusal is the character one, so the text never reaches `chpasswd`.
+    #[actix_web::test]
+    async fn the_handler_rejects_a_newline_a_carriage_return_a_colon_or_a_nul() {
+        let dir = scratch("inject");
+        let shadow = write_shadow(&dir, "!");
+        let auth = authenticator(5, &shadow);
+        let refused = "the account name and the new password cannot contain a newline, \
+             a carriage return, a colon or a NUL";
+        for (username, new_password) in [
+            ("name\nline", REPLACEMENT),
+            ("name\rline", REPLACEMENT),
+            ("name:line", REPLACEMENT),
+            ("name\0line", REPLACEMENT),
+            ("bmcd-pwtest", "short\n"),
+            ("bmcd-pwtest", "short\r"),
+            ("bmcd-pwtest", "a:b"),
+            ("bmcd-pwtest", "a\0b"),
+        ] {
+            let Err(error) = set_password(
+                request_as("10.0.0.1:1", "ada"),
+                password_change(username, "whatever-was-typed", new_password),
+                auth.clone(),
+            )
+            .await
+            else {
+                panic!("{username:?} / {new_password:?} must be refused before chpasswd");
+            };
+            let LegacyResponse::Error(status, message) = error else {
+                panic!("{username:?} / {new_password:?} must be a refusal");
+            };
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{username:?} / {new_password:?}"
+            );
+            assert_eq!(
+                message.as_ref(),
+                refused,
+                "{username:?} / {new_password:?} reached chpasswd or the length check"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Restoring `crypt(...).unwrap_or_default()` accepts any current password
+    /// for an empty hash and the handler then runs `chpasswd`. An empty, `!`
+    /// or `*` hash is a wrong password instead.
+    #[actix_web::test]
+    async fn the_handler_refuses_an_empty_or_locked_hash() {
+        for (tag, hash) in [("empty", ""), ("bang", "!"), ("star", "*")] {
+            let dir = scratch(tag);
+            let shadow = write_shadow(&dir, hash);
+            let Err(error) = set_password(
+                request_as("10.1.0.1:9", "ada"),
+                password_change("bmcd-pwtest", "whatever-was-typed", REPLACEMENT),
+                authenticator(5, &shadow),
+            )
+            .await
+            else {
+                panic!("{hash:?} must not run chpasswd");
+            };
+            assert_eq!(
+                wrong_password_message(error),
+                "the current password is wrong",
+                "{hash:?}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// The first miss is 403. The actor's next miss, from a new address, is a
+    /// ban, and so is the original address's next miss as someone else.
+    #[actix_web::test]
+    async fn a_wrong_current_password_is_counted_for_the_peer_and_the_actor() {
+        let dir = scratch("counted");
+        let hash = pwhash::sha512_crypt::hash_with("$6$saltsalt$", "current-secret").unwrap();
+        let shadow = write_shadow(&dir, &hash);
+        let auth = authenticator(2, &shadow);
+        let body = || password_change("bmcd-pwtest", "not-the-current", REPLACEMENT);
+
+        let first = set_password(request_as("10.0.0.1:1", "ada"), body(), auth.clone())
+            .await
+            .expect_err("the first miss is not a ban yet");
+        assert_eq!(
+            wrong_password_message(first),
+            "the current password is wrong"
+        );
+
+        let second = set_password(request_as("10.0.0.2:1", "ada"), body(), auth.clone())
+            .await
+            .expect("the actor's second miss is a ban");
+        assert_banned(second);
+
+        let third = set_password(request_as("10.0.0.1:1", "bea"), body(), auth.clone())
+            .await
+            .expect("the peer's second miss is a ban");
+        assert_banned(third);
+
+        let fourth = set_password(request_as("10.0.0.3:1", "cy"), body(), auth)
+            .await
+            .expect_err("a fresh peer and actor are not banned");
+        assert_eq!(
+            wrong_password_message(fourth),
+            "the current password is wrong"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A burst of changes that all passed the first check. Counting each one
+    /// doubled the ban per request; a guess that ends under a ban is refused
+    /// without being counted, and a right one is refused with it.
+    #[actix_web::test]
+    async fn a_burst_of_password_changes_does_not_stack_the_ban() {
+        let dir = scratch("burst");
+        let hash = pwhash::sha512_crypt::hash_with("$6$saltsalt$", "current-secret").unwrap();
+        let shadow = write_shadow(&dir, &hash);
+        let auth = authenticator(5, &shadow);
+        let burst = (0..30).map(|_| {
+            set_password(
+                request_as("10.0.0.1:1", "ada"),
+                password_change("bmcd-pwtest", "not-the-current", REPLACEMENT),
+                auth.clone(),
+            )
+        });
+        let banned = futures::future::join_all(burst)
+            .await
+            .into_iter()
+            .filter_map(Result::ok)
+            .inspect(|response| assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS))
+            .count();
+        assert_eq!(banned, 26, "the fifth miss is the ban, the rest hear it");
+
+        let wait = auth
+            .password_guess_allowed("10.0.0.1", "ada")
+            .await
+            .expect_err("banned")
+            .retry_after()
+            .expect("a ban");
+        assert!(wait <= 60, "one ban of a minute, not {wait} s");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn assert_banned(response: HttpResponse) {
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            response
+                .headers()
+                .contains_key(actix_web::http::header::RETRY_AFTER),
+            "a ban carries Retry-After"
+        );
+    }
+
+    /// A hash `crypt` cannot read is the validator's failure, said once, and
+    /// it is not a guess: with the limit at one, a second try is still that
+    /// failure rather than a ban.
+    #[actix_web::test]
+    async fn a_hash_crypt_cannot_read_is_not_counted() {
+        let dir = scratch("unreadable");
+        let shadow = write_shadow(&dir, "$9$nonsense$");
+        let auth = authenticator(1, &shadow);
+        let sentence = UnixValidator::validate("$9$nonsense$", "whatever-was-typed")
+            .expect_err("the fixture hash is not readable")
+            .to_string();
+
+        for _ in 0..2 {
+            let error = set_password(
+                request_as("10.0.0.4:1", "ada"),
+                password_change("bmcd-pwtest", "whatever-was-typed", REPLACEMENT),
+                auth.clone(),
+            )
+            .await
+            .expect_err("an unreadable hash is a failure, not a ban");
+            assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(error.to_string(), sentence);
+
+            let response = error.error_response();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = actix_web::body::to_bytes(response.into_body())
+                .await
+                .expect("a body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(
+                body,
+                serde_json::json!({ "response": [{ "result": sentence }] })
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

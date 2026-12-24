@@ -33,17 +33,31 @@ use serde_json::{json, Value};
 /// Parameters this release knows for an operation, by legacy `type` and
 /// method. Anything not listed here is still accepted by the handler; the
 /// spec marks every operation `additionalProperties: true` for that reason.
+///
+/// `park` is not an alias. `opt=set&type=firmware` is the transfer branch,
+/// described by hand in [`flash_path`]: absent, `0`, `false`, `no` and `off`
+/// install the image; a bare key, an empty value, `1`, `true`, `yes` and
+/// `on` park it. Anything else is refused. `force` on that same branch is
+/// described there too, with the same reading as `firmware_install`.
 fn known_params(alias: &Alias) -> &'static [(&'static str, &'static str)] {
     match (alias.ty, alias.method) {
         ("firmware_available", Method::Get) => &[(
             "refresh",
-            "`1` starts a re-poll of every source behind the answer; the answer itself is what was cached",
+            "starts a re-poll behind the cached answer. Absent, `0`, `false`, `no` and `off` do not. A bare key, an empty value, `1`, `true`, `yes` and `on` do. Anything else is refused",
         )],
         ("reset", Method::Post) => &[("node", "1-4")],
+        ("reboot", Method::Post) => &[(
+            "fel",
+            "boot the recovery image. Absent, `0`, `false`, `no` and `off` reboot normally. A bare key, an empty value, `1`, `true`, `yes` and `on` select it. Anything else is refused",
+        )],
         ("usb", Method::Post) => &[
             ("node", "1-4: which node the bus is routed to"),
             ("mode", "0 host, 1 device, 2 flash"),
         ],
+        ("usb_node1", Method::Post) => &[(
+            "alternative_port",
+            "routes node 1's USB to the alternative port. Absent, `0`, `false`, `no` and `off` do not. A bare key, an empty value, `1`, `true`, `yes` and `on` do. Anything else is refused",
+        )],
         ("usb_boot", Method::Post) | ("node_to_msd", Method::Post) => &[("node", "1-4")],
         ("cooling", Method::Post) => &[("device", "as reported by GET /cooling"), ("speed", "a step, 0 to max_speed")],
         ("hostname", Method::Post) => &[("name", "one DNS label: letters, digits, hyphens; no dots")],
@@ -53,8 +67,8 @@ fn known_params(alias: &Alias) -> &'static [(&'static str, &'static str)] {
         ("firmware_install", Method::Post) => &[
             ("source", "a source id from GET /firmware/sources"),
             ("version", "a version that source offers"),
-            ("force", "`1` cancels an update that is already staged (as `POST /firmware/unstage` does) and then stages this one; without it a staged update is a 409"),
-            ("allow_downgrade", "`1` for a version that is not newer than the running one"),
+            ("force", "cancels a staged update and then stages this one. Absent, `0`, `false`, `no` and `off` leave a staged update as a 409. A bare key, an empty value, `1`, `true`, `yes` and `on` cancel it. Anything else is refused"),
+            ("allow_downgrade", "installs a version that is not newer. Absent, `0`, `false`, `no` and `off` refuse it. A bare key, an empty value, `1`, `true`, `yes` and `on` allow it. Anything else is refused"),
         ],
         ("power", Method::Post) => &[
             ("node1", "0 or 1"),
@@ -346,7 +360,8 @@ fn flash_path() -> Value {
             progress is `GET /api/bmc?opt=get&type=flash`. The image comes from one of: \
             `sdcard` (a file on the microSD card), `local` (an absolute path on the BMC), \
             an `http…` `file` (the BMC downloads it), or an upload to `/api/bmc/upload/{handle}` \
-            with `length`. `type=firmware` takes the same image parameters. A refusal is \
+            with `length`. `type=firmware` takes the same image parameters, plus `park` and \
+            `force` (see those parameters: `0` and `false` are false). A refusal is \
             `{\"response\":[{\"result\":\"…\"}]}` with status 400 (bad or conflicting \
             parameter) or 411 (an upload without `length`).",
         "parameters": [
@@ -368,6 +383,13 @@ fn flash_path() -> Value {
             param("skip_crc", "Skip verifying the written image. Skipped when present with \
                 an empty value or `1`, `true`, `yes`, `on` (any case); verified when absent or \
                 `0`, `false`, `no`, `off`. Any other value is 400 `Invalid `skip_crc` value`."),
+            param("force", "On `type=firmware`, when the image is installed rather than parked: \
+                cancels a staged update and then stages this one. Absent, `0`, `false`, `no` and \
+                `off` leave a staged update as a 409. A bare key, an empty value, `1`, `true`, \
+                `yes` and `on` cancel it. Anything else is refused."),
+            param("park", "On `type=firmware`, writes the image to the card and does not stage it. \
+                Absent, `0`, `false`, `no` and `off` install it. A bare key, an empty value, `1`, \
+                `true`, `yes` and `on` park it. Anything else is refused."),
         ],
         "responses": {
             "200": { "description": "`{\"handle\": N}`",
@@ -449,8 +471,10 @@ fn session_paths() -> Vec<(String, Value)> {
 /// the alternative is a cache that outlives a version bump.
 /// `/api/bmc/access` and its two writes, described by hand.
 ///
-/// A `problem+json` refusal is the same shape as everywhere else, so these
-/// reuse the `Problem` component rather than inventing a second error type.
+/// Switch, address, access and TLS return `LegacyResponse`:
+/// `{"response":[{"result":"…"}]}`. Their refusals are that envelope.
+/// Storage's default stays problem+json; its named errors already name the
+/// legacy envelope.
 fn access_paths() -> Vec<(String, Value)> {
     let problem = json!({
         "description": "A refusal, RFC 9457.",
@@ -465,6 +489,13 @@ fn access_paths() -> Vec<(String, Value)> {
         }}}
     });
 
+    // The envelope those four handlers actually return. `problem` stays for
+    // storage, whose default is still problem+json.
+    let legacy = json!({
+        "description": "A refusal. The body is {\"response\":[{\"result\":\"…\"}]}.",
+        "content": { "application/json": { "schema": legacy_error.clone() } }
+    });
+
     vec![
         (
             "/api/bmc/access".to_string(),
@@ -476,12 +507,13 @@ fn access_paths() -> Vec<(String, Value)> {
                                 read from, and how THIS request was authenticated. \
                                 `client_ca_pinned_in_config` means config.yaml chose it and the \
                                 daemon will not overwrite that choice. Also `factory_password`: true while the board is still on `root` / `turing`, \
-                                which is when this endpoint and the password change are the only \
-                                two that answer.",
+                                which is when `/api/bmc/authenticate`, `/api/bmc/logout`, this \
+                                endpoint, `/api/bmc/access/password`, `GET /api/bmc/storage` and \
+                                `POST /api/bmc/storage/repair` are the only calls that answer.",
                 "responses": {
                     "200": { "description": "The board's access configuration.",
                              "content": { "application/json": { "schema": component_ref("AccessState") } } },
-                    "default": problem
+                    "default": legacy
                 }
             }}),
         ),
@@ -509,8 +541,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "204": { "description": "Changed." },
                     "403": { "description": "The current password is wrong. The same answer is given for an \
                                              account that does not exist, so this cannot enumerate them.",
-                             "content": { "application/problem+json": { "schema": component_ref("Problem") } } },
-                    "default": problem
+                             "content": { "application/json": { "schema": legacy_error.clone() } } },
+                    "default": legacy
                 }
             }}),
         ),
@@ -525,7 +557,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     waiting to be confirmed, and the last revert with its reason.",
                     "responses": {
                         "200": { "description": "The switch, as the daemon sees it." },
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "put": {
@@ -564,7 +596,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                                  bond0 already exists and this daemon did not \
                                                  create it. Nothing was changed.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -593,8 +625,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "responses": {
                         "200": { "description": "Kept, and persisted." },
                         "403": { "description": "It came from the board itself and proves nothing.",
-                                 "content": { "application/problem+json": { "schema": component_ref("Problem") } } },
-                        "default": problem
+                                 "content": { "application/json": { "schema": legacy_error.clone() } } },
+                        "default": legacy
                     }
                 }
             }),
@@ -608,7 +640,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "description": "Rather than waiting out its window.",
                     "responses": {
                         "200": { "description": "Reverted." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -630,7 +662,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     match them. Lag presets put uplink VLANs on `bond0`.",
                     "responses": {
                         "200": { "description": "Every preset, with the board's own warnings." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -651,7 +683,7 @@ fn access_paths() -> Vec<(String, Value)> {
                         "200": { "description": "The verdict: document, refusal, warnings." },
                         "409": { "description": "The board has no br0, the bridge over the switch ports, so there is nothing to validate against.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -691,7 +723,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     hand-written file, or `null`.",
                     "responses": {
                         "200": { "description": "The address, as the daemon sees it." },
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "put": {
@@ -736,7 +768,7 @@ fn access_paths() -> Vec<(String, Value)> {
                         "202": { "description": "Applied, and waiting: token, applied_at, window_s." },
                         "409": { "description": "There is no br0 to change, or the interfaces file was written by hand and replace_hand_written was not sent. Nothing was changed.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -762,7 +794,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     })}}},
                     "responses": {
                         "200": { "description": "Kept and written; the view, as GET returns it." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -777,7 +809,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     this is the direction that cannot strand anybody.",
                     "responses": {
                         "200": { "description": "Reverted; the view, as GET returns it." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -799,7 +831,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     })}}},
                     "responses": {
                         "200": { "description": "The verdict: document, refusal, warnings." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -814,7 +846,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     maximum, so no client hard-codes a number the daemon publishes.",
                     "responses": {
                         "200": { "description": "prefix_min, prefix_max, window_default_s, window_min_s, window_max_s." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -924,7 +956,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "responses": {
                         "200": { "description": "What is on the wire now.",
                                  "content": { "application/json": { "schema": component_ref("TlsCertificate") } } },
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "put": {
@@ -950,7 +982,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "responses": {
                         "200": { "description": "Installed, and being served.",
                                  "content": { "application/json": { "schema": component_ref("TlsCertificate") } } },
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "delete": {
@@ -962,7 +994,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "responses": {
                         "200": { "description": "Removed; the board issued its own.",
                                  "content": { "application/json": { "schema": component_ref("TlsCertificate") } } },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -995,7 +1027,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                          "detail": { "type": "string" }
                                      }
                                  })}}},
-                        "default": problem
+                        "default": legacy
                     }
                 },
                 "delete": {
@@ -1007,7 +1039,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     pins the path.",
                     "responses": {
                         "202": { "description": "Removed; a reload is required." },
-                        "default": problem
+                        "default": legacy
                     }
                 }
             }),
@@ -1158,7 +1190,8 @@ pub fn document() -> Value {
                 "names": { "type": "array", "items": { "type": "string" },
                            "description": "Every name and address the certificate asserts." },
                 "chain_length": { "type": "integer", "description": "Intermediates sent with the leaf." }
-            }
+            },
+            "required": ["subject", "issuer", "not_before", "not_after", "fingerprint", "key", "source", "names", "chain_length"]
         }),
     );
     schema_components.insert(
@@ -1205,7 +1238,12 @@ pub fn document() -> Value {
                         "not_after": { "type": "string" },
                         "fingerprint": { "type": "string", "description": "SHA-256 over the DER, colon-separated." },
                         "count": { "type": "integer", "description": "Certificates in the bundle; all are trusted." }
-                    }
+                    },
+                    "required": ["subject", "issuer", "not_after", "fingerprint", "count"]
+                },
+                "factory_password": {
+                    "type": "boolean",
+                    "description": "True while the board is still on root / turing. `/api/bmc/authenticate`, `/api/bmc/logout`, `/api/bmc/access`, `/api/bmc/access/password`, `GET /api/bmc/storage` and `POST /api/bmc/storage/repair` are then the only calls that answer."
                 },
                 "identity_header": {
                     "type": "object",
@@ -1217,7 +1255,7 @@ pub fn document() -> Value {
                 },
                 "client_ca_pinned_in_config": { "type": "boolean" }
             },
-            "required": ["actor", "local_account", "identity_header", "client_ca_pinned_in_config"]
+            "required": ["actor", "local_account", "client_ca", "identity_header", "client_ca_pinned_in_config", "factory_password"]
         }),
     );
     schema_components.insert(
@@ -1408,20 +1446,89 @@ mod tests {
     #[test]
     fn a_refusal_is_described_on_every_operation() {
         let doc = document();
-        for (_, methods) in doc["paths"].as_object().unwrap() {
+        for (path, methods) in doc["paths"].as_object().unwrap() {
+            // These handlers return LegacyResponse. Everywhere else, a
+            // refusal is problem+json.
+            let legacy = path.starts_with("/api/bmc/access")
+                || path.starts_with("/api/bmc/network/switch")
+                || path.starts_with("/api/bmc/network/address")
+                || path == "/api/bmc/tls/certificate";
             for (_, op) in methods.as_object().unwrap() {
-                assert_eq!(
-                    op["responses"]["default"]["content"]["application/problem+json"]["schema"]
-                        ["$ref"],
-                    "#/components/schemas/Problem"
-                );
+                let content = &op["responses"]["default"]["content"];
+                if legacy {
+                    assert!(
+                        content.get("application/problem+json").is_none(),
+                        "{path} still describes a problem+json refusal"
+                    );
+                    assert_eq!(
+                        content["application/json"]["schema"]["properties"]["response"]["type"],
+                        "array",
+                        "{path}"
+                    );
+                } else {
+                    assert_eq!(
+                        content["application/problem+json"]["schema"]["$ref"],
+                        "#/components/schemas/Problem",
+                        "{path}"
+                    );
+                }
             }
+        }
+
+        // `default` is not the only refusal a client branches on. Password
+        // change and switch confirm name a 403, and that body is the same
+        // legacy envelope (`{"response":[{"result":"…"}]}`). A check that
+        // only reads `default` lets those two go back to problem+json.
+        for (path, method) in [
+            ("/api/bmc/access/password", "post"),
+            ("/api/bmc/network/switch/confirm", "post"),
+        ] {
+            let content = &doc["paths"][path][method]["responses"]["403"]["content"];
+            assert!(
+                content.get("application/problem+json").is_none(),
+                "{method} {path} names a problem+json 403"
+            );
+            let response = &content["application/json"]["schema"]["properties"]["response"];
+            assert_eq!(response["type"], "array", "{method} {path}");
+            assert_eq!(
+                response["items"]["properties"]["result"]["type"], "string",
+                "{method} {path}"
+            );
         }
     }
 
     #[test]
     fn the_document_is_openapi_3_1() {
         assert_eq!(document()["openapi"], "3.1.0");
+    }
+
+    /// `park` lives on the hand-written transfer operation. `alternative_port`
+    /// lives on `usb_node1`. Both say what [`crate::api::legacy`] `flag` does:
+    /// `0` and `false` are false.
+    #[test]
+    fn park_and_alternative_port_are_documented_as_flags() {
+        let doc = document();
+        let says_zero_and_false = |description: &str, name: &str| {
+            assert!(
+                description.contains("`0`") && description.contains("`false`"),
+                "{name}: {description}"
+            );
+        };
+
+        let alternative = doc["paths"]["/api/bmc/usb/node1"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["alternative_port"]["description"]
+            .as_str()
+            .expect("alternative_port");
+        says_zero_and_false(alternative, "alternative_port");
+
+        let parameters = doc["paths"]["/api/bmc"]["post"]["parameters"]
+            .as_array()
+            .expect("transfer parameters");
+        let park = parameters
+            .iter()
+            .find(|param| param["name"] == "park")
+            .expect("park");
+        says_zero_and_false(park["description"].as_str().expect("park text"), "park");
     }
 
     /// The one that stops the undescribed list growing by accident.
@@ -1853,6 +1960,74 @@ mod tests {
                 !cooler["properties"][field].is_null(),
                 "Cooler's schema is missing `{field}`"
             );
+        }
+    }
+
+    /// The firmware source and the chrony source were both named `Source`, and
+    /// the document kept whichever was inserted first. They are different
+    /// objects. A field is required only when this daemon always sends it.
+    #[test]
+    fn firmware_and_ntp_sources_have_their_own_names() {
+        let doc = document();
+        let schemas = doc["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas is an object");
+
+        assert!(schemas.get("Source").is_none(), "Source still collides");
+
+        let firmware = &schemas["FirmwareSource"];
+        assert!(firmware["properties"]["id"].is_object());
+        assert!(firmware["properties"]["location"].is_object());
+        assert!(schemas["Sources"]["properties"]["sources"]["items"]["$ref"]
+            .as_str()
+            .unwrap()
+            .ends_with("/FirmwareSource"));
+
+        let ntp = &schemas["NtpSource"];
+        assert!(ntp["properties"]["name"].is_object());
+        assert!(ntp["properties"]["stratum"].is_object());
+        assert!(schemas["Ntp"]["properties"]["sources"]["items"]["$ref"]
+            .as_str()
+            .unwrap()
+            .ends_with("/NtpSource"));
+
+        let access = &schemas["AccessState"];
+        assert_eq!(access["properties"]["factory_password"]["type"], "boolean");
+        let access_required: Vec<&str> = access["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for field in [
+            "actor",
+            "local_account",
+            "client_ca",
+            "identity_header",
+            "client_ca_pinned_in_config",
+            "factory_password",
+        ] {
+            assert!(access_required.contains(&field), "{field}");
+        }
+
+        let tls_required: Vec<&str> = schemas["TlsCertificate"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for field in [
+            "subject",
+            "issuer",
+            "not_before",
+            "not_after",
+            "fingerprint",
+            "key",
+            "source",
+            "names",
+            "chain_length",
+        ] {
+            assert!(tls_required.contains(&field), "{field}");
         }
     }
 }

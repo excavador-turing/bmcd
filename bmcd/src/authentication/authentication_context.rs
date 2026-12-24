@@ -16,6 +16,7 @@ use super::authentication_errors::SchemedAuthError;
 use super::ban_patrol::BanPatrol;
 use super::passwd_validator::PasswordValidator;
 use super::passwd_validator::UnixValidator;
+use super::passwd_validator::UNKNOWN_USER_HASH;
 use base64::{engine::general_purpose, Engine as _};
 use rand::distr::Alphanumeric;
 use rand::rng;
@@ -121,7 +122,9 @@ where
         peer: &str,
         token: &str,
     ) -> Result<String, AuthenticationError> {
-        self.ban_patrol.patrole_ban(peer)?;
+        // This address's own ban only. The shared budget is there for password
+        // guesses and anybody can spend it, so it must not end a session.
+        self.ban_patrol.patrole_key(peer)?;
 
         // An unknown token is refused but not penalised. The store is in
         // memory, so a restart forgets every session, and an expired token is
@@ -165,11 +168,12 @@ where
                 "basic authentication formatted wrong".to_string(),
             ));
         };
-        let hash = self.password_hash(peer, user)?;
+        let lookup = self.password_hash(peer, user)?;
         Ok(PendingAuthorization::Password {
             username: user.to_string(),
             password: pass.to_string(),
-            hash,
+            hash: lookup.hash,
+            known: lookup.known,
         })
     }
 
@@ -214,7 +218,16 @@ where
         peer: &str,
         username: String,
         outcome: Result<(), AuthenticationError>,
+        known: bool,
     ) -> Result<Actor, SchemedAuthError> {
+        // An unknown name was hashed against a fixed dummy so the check takes
+        // as long as a real one. The dummy's result is discarded: matching it
+        // does not make the name real.
+        let outcome = if known {
+            outcome
+        } else {
+            Err(AuthenticationError::IncorrectCredentials)
+        };
         self.record_password_check(peer, outcome)
             .map(|()| Actor::User {
                 name: username,
@@ -228,6 +241,57 @@ where
         tokio::task::spawn_blocking(move || P::validate(&hash, &password))
             .await
             .unwrap_or_else(|e| Err(AuthenticationError::CheckFailed(e.to_string())))
+    }
+
+    /// The ban key for the person asking, as distinct from their source address.
+    ///
+    /// A password change is already authenticated, so rotating the source
+    /// address would otherwise start the attempt count over. The prefix keeps
+    /// the key from colliding with a peer address of the same spelling.
+    pub fn actor_penalty_key(actor: &str) -> String {
+        format!("actor:{actor}")
+    }
+
+    /// Whether this peer and this actor may offer a current password.
+    ///
+    /// Checked before the hash, so a ban that is already standing is not
+    /// extended by another guess.
+    pub fn password_guess_allowed(
+        &mut self,
+        peer: &str,
+        actor: &str,
+    ) -> Result<(), AuthenticationError> {
+        self.ban_patrol.patrole_ban(peer)?;
+        self.ban_patrol.patrole_key(&Self::actor_penalty_key(actor))
+    }
+
+    /// Count a wrong current password against the peer and against the actor.
+    ///
+    /// Both are counted even when the first one has just crossed into a ban,
+    /// so the actor cannot continue from a fresh address on the next try.
+    /// `Ok` means the guess was counted and neither key is banned yet. One
+    /// call into the patrol: the two keys are one attempt.
+    ///
+    /// The bans are read again first. The hash runs with the lock released, so
+    /// a burst of parallel changes all pass the first check; counting each of
+    /// them would double the ban once per request, up to 17 hours. A guess
+    /// that finishes under a standing ban hears the ban and nothing else.
+    pub fn note_wrong_password(
+        &mut self,
+        peer: &str,
+        actor: &str,
+    ) -> Result<(), AuthenticationError> {
+        self.password_guess_allowed(peer, actor)?;
+        let actor_key = Self::actor_penalty_key(actor);
+        self.ban_patrol
+            .penalize_attempt(&[peer, actor_key.as_str()])
+    }
+
+    /// The password was changed: what this caller mistyped on the way is
+    /// forgiven, for the address and for the actor.
+    pub fn password_change_succeeded(&mut self, peer: &str, actor: &str) {
+        self.ban_patrol.clear_penalties(peer);
+        self.ban_patrol.forget(&Self::actor_penalty_key(actor));
     }
 
     /// The ban and penalty bookkeeping for a finished password check.
@@ -275,7 +339,8 @@ where
                 username,
                 password,
                 hash,
-            } => self.finish_basic(peer, username, P::validate(&hash, &password)),
+                known,
+            } => self.finish_basic(peer, username, P::validate(&hash, &password), known),
         }
     }
 
@@ -286,22 +351,25 @@ where
 
     /// The stored hash for `username`, after the ban check.
     ///
-    /// An unknown user is penalised here. The password check itself is the
-    /// caller's, so `sha512_crypt` does not run while the authentication
-    /// mutex is held.
+    /// An unknown name comes back as [`PasswordLookup::known`] `false` with
+    /// [`UNKNOWN_USER_HASH`], and is not penalised here. The caller runs
+    /// `crypt` against that hash outside this mutex and then records a wrong
+    /// password, so the refusal is not faster than a real account.
     pub fn password_hash(
         &mut self,
         peer: &str,
         username: &str,
-    ) -> Result<String, AuthenticationError> {
+    ) -> Result<PasswordLookup, AuthenticationError> {
         self.ban_patrol.patrole_ban(peer)?;
         match self.passwds.get(username) {
-            Some(hash) => Ok(hash.clone()),
-            None => Err(self
-                .ban_patrol
-                .penalize(peer)
-                .err()
-                .unwrap_or(AuthenticationError::IncorrectCredentials)),
+            Some(hash) => Ok(PasswordLookup {
+                hash: hash.clone(),
+                known: true,
+            }),
+            None => Ok(PasswordLookup {
+                hash: UNKNOWN_USER_HASH.to_string(),
+                known: false,
+            }),
         }
     }
 
@@ -344,8 +412,13 @@ where
         body: &[u8],
     ) -> Result<Session, AuthenticationError> {
         let (username, password) = Self::credentials_from_body(body)?;
-        let hash = self.password_hash(peer, &username)?;
-        let outcome = P::validate(&hash, &password);
+        let lookup = self.password_hash(peer, &username)?;
+        let outcome = P::validate(&lookup.hash, &password);
+        let outcome = if lookup.known {
+            outcome
+        } else {
+            Err(AuthenticationError::IncorrectCredentials)
+        };
         self.establish_session(peer, username, outcome).await
     }
 }
@@ -360,7 +433,16 @@ pub enum PendingAuthorization {
         username: String,
         password: String,
         hash: String,
+        /// False when `hash` is [`UNKNOWN_USER_HASH`] rather than a shadow entry.
+        known: bool,
     },
+}
+
+/// What [`AuthenticationContext::password_hash`] found.
+pub struct PasswordLookup {
+    pub hash: String,
+    /// `false` for a name that is not in the shadow cache.
+    pub known: bool,
 }
 
 /// Who a request is, for the audit line.
@@ -591,5 +673,127 @@ pub mod tests {
                 .unwrap_err(),
             AuthenticationError::IncorrectCredentials
         );
+    }
+
+    fn context_with_attempts(attempts: usize) -> AuthenticationContext<UnixValidator> {
+        AuthenticationContext {
+            token_store: HashMap::new(),
+            passwds: HashMap::new(),
+            password_validator: PhantomData,
+            expire_timeout: Duration::from_secs(20),
+            ban_patrol: BanPatrol::new(attempts),
+            local_token: None,
+        }
+    }
+
+    /// Two wrong current passwords ban the address and the actor. A new
+    /// address does not reset the actor, and a different actor does not
+    /// reset the address.
+    #[test]
+    fn a_wrong_password_change_counts_against_the_peer_and_the_actor() {
+        let mut context = context_with_attempts(2);
+        assert!(context.password_guess_allowed("10.0.0.1:1", "root").is_ok());
+        assert!(context.note_wrong_password("10.0.0.1:1", "root").is_ok());
+        assert!(context
+            .note_wrong_password("10.0.0.1:1", "root")
+            .unwrap_err()
+            .retry_after()
+            .is_some());
+        assert!(context
+            .password_guess_allowed("10.0.0.2:1", "root")
+            .is_err());
+        assert!(context
+            .password_guess_allowed("10.0.0.2:1", "other")
+            .is_ok());
+        assert!(context
+            .password_guess_allowed("10.0.0.1:1", "other")
+            .is_err());
+    }
+
+    /// Misses that finish under a ban are refused, not counted, and a change
+    /// that succeeds forgives the address and the actor.
+    #[test]
+    fn a_miss_under_a_ban_does_not_extend_it_and_a_success_clears_both_keys() {
+        let mut context = context_with_attempts(2);
+        for _ in 0..30 {
+            let _ = context.note_wrong_password("10.0.0.1", "ada");
+        }
+        for actor in ["ada", "bea"] {
+            let wait = context
+                .password_guess_allowed("10.0.0.1", actor)
+                .unwrap_err()
+                .retry_after()
+                .unwrap();
+            assert!(wait <= 60, "{wait}");
+        }
+
+        context.password_change_succeeded("10.0.0.1", "ada");
+        assert!(context.password_guess_allowed("10.0.0.1", "ada").is_ok());
+        assert!(
+            context.note_wrong_password("10.0.0.1", "ada").is_ok(),
+            "both counts start again"
+        );
+    }
+
+    /// Anybody who can reach the board can spend the shared budget. That must
+    /// not end a session, and the address that holds one may still log in.
+    #[tokio::test]
+    async fn the_shared_budget_does_not_refuse_a_session() {
+        let mut context = context_with_attempts(5);
+        context
+            .token_store
+            .insert("token".into(), ("root".into(), Instant::now()));
+        for i in 0..5 {
+            for _ in 0..5 {
+                let _ = context.ban_patrol.penalize(&format!("198.51.100.{i}"));
+            }
+        }
+        assert!(context.password_hash("192.0.2.1", "root").is_err());
+        assert!(context
+            .authorize_request("192.0.2.1", "Bearer token")
+            .await
+            .is_ok());
+        assert!(context.password_hash("192.0.2.1", "root").is_ok());
+        assert!(context.password_hash("192.0.2.2", "root").is_err());
+    }
+
+    #[test]
+    fn an_unknown_name_is_given_the_dummy_hash() {
+        let mut context = build_test_context(Vec::new(), Vec::new());
+        let lookup = context.password_hash("peer", "nobody").unwrap();
+        assert!(!lookup.known);
+        assert_eq!(lookup.hash, UNKNOWN_USER_HASH);
+    }
+
+    /// The dummy is a real `$6$` SHA-512 crypt, so `crypt` does the same work
+    /// it does for a shadow entry. A password that matches that crypt is still
+    /// refused, and the miss counts.
+    #[test]
+    fn the_dummy_hash_is_run_and_a_match_is_discarded_and_counted() {
+        let mut context = build_test_context(Vec::new(), Vec::new());
+        // One counted miss is enough to observe: it crosses straight into a ban.
+        context.ban_patrol = BanPatrol::new(1);
+
+        let lookup = context.password_hash("peer", "nobody").unwrap();
+        assert!(!lookup.known);
+        assert!(lookup.hash.starts_with("$6$"));
+        assert_eq!(lookup.hash, UNKNOWN_USER_HASH);
+        // `Ok` means `crypt` read the hash and the password matched it. A
+        // weakened stand-in (`!`, `*`, or a string crypt cannot read) cannot
+        // produce this.
+        assert_eq!(
+            UnixValidator::validate(&lookup.hash, "not-a-real-password"),
+            Ok(())
+        );
+
+        let refused = context.finish_basic("peer", "nobody".to_string(), Ok(()), false);
+        assert!(matches!(
+            refused.unwrap_err().1,
+            AuthenticationError::ExceededAllowedAttempts(_)
+        ));
+        assert!(matches!(
+            context.password_hash("peer", "nobody"),
+            Err(AuthenticationError::ExceededAllowedAttempts(_))
+        ));
     }
 }

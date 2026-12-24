@@ -36,7 +36,7 @@
 //! counters -- would be the same mistake twice.
 use crate::app::bmc_application::{BmcApplication, UsbConfig};
 use crate::app::cooling_device::CoolingDevice;
-use crate::app::firmware_info::{get_firmware_slots, FirmwareSlots};
+use crate::app::firmware_info::{get_firmware_slots, FirmwareSlots, Freshness};
 use crate::app::health_info::{get_health, Health};
 use crate::app::switch_info::{get_switch_ports, PortKind, SwitchPort};
 use crate::hal::{NodeId, UsbMode, UsbRoute};
@@ -244,7 +244,12 @@ async fn collect(bmc: &BmcApplication, certificate: Certificate) -> Snapshot {
         nodes,
         usb,
         health: get_health().await,
-        firmware: get_firmware_slots(super::legacy::firmware_version().await).await,
+        firmware: get_firmware_slots(
+            super::legacy::firmware_version().await,
+            // A scrape must not read the flash each time.
+            Freshness::MayBeKept,
+        )
+        .await,
         certificate,
     }
 }

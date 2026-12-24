@@ -125,6 +125,9 @@ impl UpgradeWorker {
         bmc: Arc<BmcApplication>,
         node: NodeId,
     ) -> anyhow::Result<()> {
+        // Before the node is switched off. A URL's content-length is on the
+        // response `reader()` consumes, and a short image must not boot.
+        let declared = self.data_transfer.size()?;
         // Read before anything switches the node off: afterwards the stored
         // state says what the flash did to it, not what it was doing.
         let was_on = bmc
@@ -152,6 +155,9 @@ impl UpgradeWorker {
                 BufStream::with_capacity(BLOCK_READ_SIZE, BLOCK_WRITE_SIZE, device);
             let (bytes_written, written_crc) =
                 self.try_write_node(node, reader, &mut buf_stream).await?;
+            // Before the CRC, and before this result can boot the node. A
+            // short image's CRC matches itself when sha256 was not asked for.
+            declared_length_was_copied(self.data_transfer.received(), declared)?;
 
             if self.do_crc_validation {
                 buf_stream.seek(std::io::SeekFrom::Start(0)).await?;
@@ -266,11 +272,10 @@ impl UpgradeWorker {
     /// Parking puts the file where the catalogue's `local` source reads, so
     /// an upload ends in the same list as every other candidate and installing
     /// is a separate, visible choice.
-    pub async fn os_park(mut self) -> anyhow::Result<()> {
+    pub async fn os_park(self) -> anyhow::Result<()> {
         let file_name = self.data_transfer.file_name()?.to_owned();
         require_image_name(&file_name)?;
         let image_size = self.data_transfer.size()?;
-        let source = self.data_transfer.reader().await?;
         tracing::info!("parking firmware image {}", file_name.to_string_lossy());
 
         let dir = std::path::Path::new(PARK_DIR);
@@ -302,6 +307,21 @@ impl UpgradeWorker {
             Err(e) => bail!("cannot check the space on {PARK_MOUNT}: {e}"),
         }
 
+        self.park_in(dir).await?;
+        // The catalogue's `local` source was read before this file existed, and
+        // would not read it again for up to half an hour.
+        crate::app::firmware_catalog::invalidate().await;
+        Ok(())
+    }
+
+    /// Writes the image beside `dir` and renames it into place only when every
+    /// declared byte was copied and the copy was not cancelled.
+    pub(crate) async fn park_in(mut self, dir: &Path) -> anyhow::Result<()> {
+        let file_name = self.data_transfer.file_name()?.to_owned();
+        require_image_name(&file_name)?;
+        let image_size = self.data_transfer.size()?;
+        let source = self.data_transfer.reader().await?;
+
         tokio::fs::create_dir_all(dir).await?;
 
         // Write beside the target and rename, so a transfer that is cancelled
@@ -325,14 +345,19 @@ impl UpgradeWorker {
             let _ = tokio::fs::remove_file(&partial_path).await;
             return Err(e.into());
         }
+        // Shorter than declared: a URL that closed early, or a file that
+        // shrank, or a copy that finished as the cancel became ready. The
+        // prefix must not be renamed into the catalogue. The same check
+        // stops `osupdate` and a node boot.
+        if let Err(e) = declared_length_was_copied(self.data_transfer.received(), image_size) {
+            let _ = tokio::fs::remove_file(&partial_path).await;
+            return Err(e);
+        }
         file.sync_all().await?;
         drop(file);
 
         tokio::fs::rename(&partial_path, &final_path).await?;
         tracing::info!("parked {}", final_path.to_string_lossy());
-        // The catalogue's `local` source was read before this file existed, and
-        // would not read it again for up to half an hour.
-        crate::app::firmware_catalog::invalidate().await;
         Ok(())
     }
 
@@ -373,6 +398,9 @@ impl UpgradeWorker {
         let crc = Crc::<u64>::new(&CRC_64_REDIS);
         let mut writer = WriteMonitor::new(&mut file, &mut self.written_sender, &crc);
         copy_or_cancel(source, &mut writer, &self.cancel).await?;
+        // Before the note and before `osupdate`. A short copy is not installed;
+        // the staging directory is removed when this function returns.
+        declared_length_was_copied(self.data_transfer.received(), image_size)?;
 
         // Record WHICH image is being staged, so the web interface can name the
         // pending version instead of only reporting that something is pending.
@@ -621,8 +649,26 @@ pub(crate) fn card_inserted() -> bool {
     Path::new(CARD_DEVICE).exists()
 }
 
-/// Copies bytes from `reader` to `writer` until the reader is exhausted. This function
-/// returns an `io::Error(Interrupted)` in case a cancel was issued.
+/// The declared length counts bytes taken from the source, before an `.xz`
+/// image is expanded. A short read must not be parked, passed to `osupdate`,
+/// or booted: without a sha256 the CRC of a short image matches itself.
+fn declared_length_was_copied(received: u64, declared: u64) -> anyhow::Result<()> {
+    if received != declared {
+        bail!(
+            "copied {} bytes, the declared length is {}",
+            format_size(received, DECIMAL),
+            format_size(declared, DECIMAL)
+        );
+    }
+    Ok(())
+}
+
+/// Copies bytes from `reader` to `writer` until the reader is exhausted.
+///
+/// Returns `io::Error(Interrupted)` when `cancel` is cancelled. When the
+/// cancel is already ready and the reader is also at its end, the cancel
+/// wins and the writer is not flushed. `select!` would otherwise choose at
+/// random and publish a transfer that had been cancelled.
 async fn copy_or_cancel<L, W>(
     mut reader: L,
     mut writer: &mut W,
@@ -633,17 +679,17 @@ where
     W: AsyncWrite + std::marker::Unpin,
 {
     let copy_task = tokio::io::copy(&mut reader, &mut writer);
-    let cancel = cancel.cancelled();
 
-    let bytes_copied: u64;
     tokio::select! {
-        res = copy_task =>  bytes_copied = res?,
-        _ = cancel => return Err(Error::from(ErrorKind::Interrupted)),
-    };
-
-    tracing::debug!("copied {} bytes", bytes_copied);
-    writer.flush().await?;
-    Ok(bytes_copied)
+        biased;
+        _ = cancel.cancelled() => Err(Error::from(ErrorKind::Interrupted)),
+        res = copy_task => {
+            let bytes_copied = res?;
+            tracing::debug!("copied {} bytes", bytes_copied);
+            writer.flush().await?;
+            Ok(bytes_copied)
+        }
+    }
 }
 
 async fn flush_file_caches() -> io::Result<()> {
@@ -710,12 +756,128 @@ mod test {
         assert_eq!(*receiver.borrow_and_update(), buffer.len() as u64);
     }
 
+    /// End of stream and cancel are both ready on the same poll. The cancel
+    /// has to win, and the writer must not be flushed: the bytes already
+    /// available are a complete body, so a copy that ran would publish them.
+    #[tokio::test]
+    async fn a_ready_cancel_is_not_published() {
+        for _ in 0..32 {
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let reader = std::io::Cursor::new(b"abcd".to_vec());
+            let mut writer = ReadyWriter { published: false };
+            let err = copy_or_cancel(reader, &mut writer, &cancel)
+                .await
+                .expect_err("cancel is ready");
+            assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+            assert!(
+                !writer.published,
+                "a ready cancel must not publish the bytes"
+            );
+        }
+    }
+
+    /// The reader ends before the declared length and nothing is renamed into
+    /// place. No cancel: the length itself is what keeps the prefix out.
+    #[tokio::test]
+    async fn a_short_copy_is_not_published() {
+        let dir = TempDir::with_prefix("park-short").unwrap();
+        let err = park_bytes(dir.path(), 8, b"short", false)
+            .await
+            .expect_err("short of the declared length");
+        assert!(format!("{err:#}").contains("declared length"), "{err:#}");
+        assert!(!dir.path().join("img.tpu").exists());
+        assert!(!dir.path().join("img.tpu.partial").exists());
+    }
+
+    /// Every declared byte, and no cancel, is still published.
+    #[tokio::test]
+    async fn a_complete_copy_is_published() {
+        let dir = TempDir::with_prefix("park-full").unwrap();
+        park_bytes(dir.path(), 4, b"full", false)
+            .await
+            .expect("a complete copy is parked");
+        assert_eq!(std::fs::read(dir.path().join("img.tpu")).unwrap(), b"full");
+        assert!(!dir.path().join("img.tpu.partial").exists());
+    }
+
+    async fn park_bytes(
+        dir: &Path,
+        declared: u64,
+        bytes: &'static [u8],
+        cancel_first: bool,
+    ) -> anyhow::Result<()> {
+        let mut transfer = crate::streaming_data_service::data_transfer::DataTransfer::remote(
+            PathBuf::from("img.tpu"),
+            declared,
+            4,
+            None,
+        );
+        let sender = transfer.sender_half().expect("remote sender");
+        sender
+            .send(::bytes::Bytes::from_static(bytes))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        if cancel_first {
+            cancel.cancel();
+        }
+        drop(sender);
+        let (written, _) = watch::channel(0);
+        UpgradeWorker::new(false, transfer, cancel, written)
+            .park_in(dir)
+            .await
+    }
+
+    /// Accepts a write and a flush in the same poll, so a finished copy and a
+    /// ready cancel are both ready together.
+    struct ReadyWriter {
+        published: bool,
+    }
+
+    impl AsyncWrite for ReadyWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.get_mut().published = true;
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.get_mut().published = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
     #[test]
     fn only_a_node_that_was_on_is_switched_back_on_and_only_after_a_good_flash() {
         assert!(switch_back_on(true, true));
         assert!(!switch_back_on(true, false), "a failed flash leaves it off");
         assert!(!switch_back_on(false, true), "an idle node stays off");
         assert!(!switch_back_on(false, false));
+    }
+
+    /// A short image is not a successful flash, so a node that was on stays off.
+    #[test]
+    fn a_short_image_is_not_a_reason_to_boot_the_node() {
+        assert!(declared_length_was_copied(8, 8).is_ok());
+        assert!(declared_length_was_copied(3, 8).is_err());
+        assert!(!switch_back_on(
+            true,
+            declared_length_was_copied(3, 8).is_ok()
+        ));
     }
 
     #[test]

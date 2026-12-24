@@ -8,7 +8,15 @@ version here only reaches hardware once `BMC-Firmware` bumps that pin.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [2.53.0] — 2026-12-24
+
+Most of this release is the work of Daniel Steinhauf
+([@danste22](https://github.com/danste22)), who reported the defects and sent
+the fixes: #103, #111 to #120, and #127. Thank you.
+
+Thank you, Mike Nason ([@nason](https://github.com/nason)), for tracing the NAND
+reads of an idle board to a metrics scrape, with measurements
+([BMC-Firmware#244](https://github.com/excavador-turing/BMC-Firmware/issues/244)).
 
 Thank you, Ayuei ([@Ayuei](https://github.com/Ayuei)), for the measurements on
 CM5 modules and the change that came out of them
@@ -29,6 +37,105 @@ CM5 modules and the change that came out of them
   follows a real switch from on to off, so a node that is already off is
   flashed or powered on at once. Whether one second was already enough for a
   CM5 was not established, and a CM4 does not mind the wait.
+- **The daemon rewrites a stock `/etc/network/interfaces` once, at its first
+  start.** The line `pre-up /etc/network/nfs_check` is no longer written, and it
+  is removed from the image's own file and from a file this daemon wrote. The
+  rewritten file is the same DHCP or static address, with the daemon's marker
+  on top. A hand-written file is left as it is, even when it contains the line.
+  The line never did anything here: the script it calls only skips an interface
+  that carries an NFS mount, and this firmware has no NFS client. A stock file
+  that still has the line counts as the image's own, so replacing it does not
+  ask for the hand-written opt-in.
+- **The switch skips its boot apply when the settings layer is temporary.**
+  It used to look for the word `safemode` on the kernel command line. It now
+  uses the mount table, the same reading storage status uses, so a failed
+  overlay mount is skipped as well as KEY1. An unreadable mount table still
+  applies the confirmed document.
+- **The firmware source and the chrony source have different names in the
+  OpenAPI document.** They were both `Source`, and the document kept one of
+  them. They are now `FirmwareSource` and `NtpSource`. `GET /api/bmc/access`
+  documents `factory_password`. A field is required only when this daemon
+  always sends it. The JSON a handler returns is unchanged.
+
+### Fixed
+
+- **A scrape of `/metrics` no longer reads the flash each time.** Every scrape
+  ran `fw_printenv` to say whether an update is staged, and the U-Boot
+  environment has no page cache, so an idle board read its SPI NAND every 30
+  seconds for nothing
+  ([BMC-Firmware#244](https://github.com/excavador-turing/BMC-Firmware/issues/244)).
+  The daemon now keeps the answer and reads again when something ran
+  `fw_setenv` or `fw_printenv`, inside the daemon or outside, when the last
+  read failed, and otherwise once an hour. The firmware page, an install and a
+  cancel still read it each time. This removes the regular reads; it is not a
+  fix for the read errors in that report, whose cause is still open.
+- **A password change rejects a newline, a carriage return, a colon or a NUL
+  in the account name or the new password.** Those characters are how a
+  second line reaches `chpasswd`. The current password is checked with the
+  same validator as a login, so an empty or locked hash is a wrong password;
+  before, an empty one accepted anything. A wrong current password is counted
+  once, against the caller's address and against the account that asks, on the
+  same ban as a failed login. Parallel guesses do not stack the ban, and a
+  successful change clears both counts.
+- **Login failures share one budget across source addresses.** Each address
+  still has its own counter, and its ban still doubles with every miss after
+  the limit. The count is now forgotten a day after the last miss, and at most
+  1024 are kept. New is a second counter for all addresses together, four times
+  the limit (20 by default): once it is full, addresses that have not logged in
+  during the last day wait one minute before they can try a password. If wrong
+  passwords keep arriving, that wait starts again, so it can last longer than a
+  minute. An address that has logged in, and any open session, is not affected
+  by it. Sessions and that list are kept in memory, so a daemon restart, this
+  update included, clears both.
+- **The time of a refusal no longer tells which accounts exist.** An unknown
+  name and a locked account cost the same hash as a wrong password.
+- **`force`, `allow_downgrade`, `refresh`, `fel`, `alternative_port` and
+  `park` follow `0` and `false`.** They used to be true whenever the key was
+  present, so `allow_downgrade=0` installed a downgrade and `force=0`
+  discarded a staged update. `0`, `false`, `no` and `off` are now false. A
+  value the reader does not know is refused before `force` cancels a staged
+  update, so that refusal leaves the update in place. Omitting the key stays
+  false. `park` is described on the firmware upload, and `alternative_port`
+  on `POST /api/bmc/usb/node1` (the existing `type=usb_node1` call), the same
+  way: `0` and `false` are false.
+- **The hostname, the NTP sources, the firmware sources and the firmware
+  catalogue cache are written so a power cut cannot leave a truncated file.**
+  Each goes through the same temp-file, fsync and rename the other persisted
+  files already use. The live hostname in `/proc` stays a direct write: it is
+  not a file that survives a reboot.
+- **A 401 no longer repeats the bearer token the client sent.** An unknown
+  token used to be interpolated into `error_description` and the body. Both
+  now say `token is not registered`. A header this daemon cannot parse says
+  `malformed Authorization header`, and an unsupported scheme is not repeated
+  either.
+- **`type=reload` logs it when the restart cannot be started.** The handler
+  answers success. It spawns `S94bmcd` and does not wait for it, so the
+  script's exit is not logged. A failure to spawn the restart, or a panic
+  in the task that spawns it, is an error in the log.
+- **The OpenAPI document describes switch, address, access and TLS refusals
+  as the legacy envelope.** Those handlers return
+  `{"response":[{"result":"…"}]}`. The document said `problem+json`, so a
+  generated client looked for `detail` and missed the reason. The bytes on
+  the wire are unchanged.
+- **A settings backup leaves out the usual SSH private keys and shell
+  history.**
+  `*/.ssh/id_*` and `.ash_history`, `.bash_history` and `.zsh_history` are
+  skipped, in any case, and so are the `.bak` and `~` copies of those history
+  files. A `.ssh` symlink, relative or absolute, is not followed; `id_*` in the
+  directory it points at is still left out. This does not find every key: one
+  with another name, or one reached through a chain of links, can still be in
+  the archive, so keep a backup as private as the board itself. A fifo in the overlay, such as
+  `/run/initctl`, no longer cuts the archive short after its first bytes. The shadow files, TLS keys and host keys were already
+  left out. `authorized_keys`, `config` and `known_hosts` still go.
+- **An upload longer than its declared length is refused.** The byte count
+  used to wrap when it was subtracted from the declared length, so a body
+  that overshot could be reported as a huge shortfall. The extra bytes are
+  not written, and a genuine shortfall uses a saturating subtraction. A
+  cancel that is already pending wins over the end of the copy, so those
+  bytes are not parked, installed, or booted. A copy that ends short of the
+  declared length is deleted the same way.
+- **Two client CA uploads at the same time are checked one by one.** They
+  shared a temporary file, so one could be judged by the other's bytes.
 
 ## [2.52.1] — 2026-12-18
 

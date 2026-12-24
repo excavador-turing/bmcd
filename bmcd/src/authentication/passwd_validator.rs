@@ -13,6 +13,12 @@
 // limitations under the License.
 use super::authentication_errors::AuthenticationError;
 
+/// SHA-512 crypt of the string `not-a-real-password`, salt `dummydummy`.
+///
+/// Not a credential. An unknown login name is verified against this so the
+/// work is the same as a name that has a hash, and the result is then ignored.
+pub const UNKNOWN_USER_HASH: &str = "$6$dummydummy$BqUtvE7fR3uVUc1VkSJdJPA7V7HvjoKo/K9VU3cOavalarl1U8CUk6/G18p7Oq2QzNMD0hC0pRqwXaFXhZYGP1";
+
 pub trait PasswordValidator {
     fn validate(hash: &str, password: &str) -> Result<(), AuthenticationError>;
 }
@@ -40,6 +46,9 @@ impl PasswordValidator for UnixValidator {
     /// guess against whoever tried.
     fn validate(hash: &str, password: &str) -> Result<(), AuthenticationError> {
         if hash.is_empty() || hash.starts_with('!') || hash.starts_with('*') {
+            // The same work as for a usable hash, so the time does not say
+            // which names are locked.
+            let _ = pwhash::unix::crypt(password, UNKNOWN_USER_HASH);
             return Err(AuthenticationError::IncorrectCredentials);
         }
         let computed = pwhash::unix::crypt(password, hash).map_err(|_| {
@@ -83,6 +92,22 @@ mod tests {
                 "{locked:?}"
             );
         }
+    }
+
+    /// `crypt` runs for a locked account too: a refusal that costs nothing
+    /// tells a stranger the account is locked. The bound is loose on purpose,
+    /// an instant refusal is thousands of times faster than a hash.
+    #[test]
+    fn a_locked_account_takes_as_long_as_a_wrong_password() {
+        let time = |hash: &str| {
+            let start = std::time::Instant::now();
+            for _ in 0..5 {
+                let _ = UnixValidator::validate(hash, "turing");
+            }
+            start.elapsed()
+        };
+        let wrong = time(UNKNOWN_USER_HASH);
+        assert!(time("!") > wrong / 10);
     }
 
     #[test]
