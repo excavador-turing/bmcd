@@ -65,6 +65,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   followed the way the board follows it: through a link in the middle of its
   path, and with more `..` than there are directories. The file that an `id_*`
   link in a `.ssh` directory points at is left out too, whatever its name.
+- **A login that is under way ends with a password change.** A login checking
+  the old password while it was being changed still got a session. The stored
+  hash is now compared again before the session is made, also for Basic.
 
 ## [2.53.0] — 2026-12-24
 

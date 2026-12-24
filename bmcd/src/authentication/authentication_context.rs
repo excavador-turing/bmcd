@@ -221,18 +221,9 @@ where
         &mut self,
         peer: &str,
         username: String,
-        outcome: Result<(), AuthenticationError>,
-        known: bool,
+        checked: CheckedPassword,
     ) -> Result<Actor, SchemedAuthError> {
-        // An unknown name was hashed against a fixed dummy so the check takes
-        // as long as a real one. The dummy's result is discarded: matching it
-        // does not make the name real.
-        let outcome = if known {
-            outcome
-        } else {
-            Err(AuthenticationError::IncorrectCredentials)
-        };
-        self.record_password_check(peer, outcome)
+        self.record_checked(peer, &username, checked)
             .map(|()| Actor::User {
                 name: username,
                 scheme: "basic",
@@ -262,9 +253,10 @@ where
         };
         let turn = queue.turn(peer).await?;
         let lookup = context.lock().await.password_hash(peer, username)?;
-        let (outcome, turn) = turn.check::<P>(lookup.hash, password).await;
+        let (outcome, turn) = turn.check::<P>(lookup.hash.clone(), password).await;
         let checked = CheckedPassword {
             outcome,
+            hash: lookup.hash,
             known: lookup.known,
         };
         Ok((checked, turn))
@@ -317,6 +309,32 @@ where
         self.ban_patrol.forget(&guesser.actor);
     }
 
+    /// What a finished check means now that the lock is held again.
+    fn record_checked(
+        &mut self,
+        peer: &str,
+        username: &str,
+        checked: CheckedPassword,
+    ) -> Result<(), AuthenticationError> {
+        // An unknown name was hashed against a fixed dummy so the check takes
+        // as long as a real one. The dummy's result is discarded: matching it
+        // does not make the name real.
+        if !checked.known {
+            return self
+                .record_password_check(peer, Err(AuthenticationError::IncorrectCredentials));
+        }
+        // The lock was free while the hash ran, and the password may have been
+        // changed since. The change dropped the sessions that were open; one
+        // made from the old password now would outlive it. It was the right
+        // password a moment ago, so it is no miss either.
+        if checked.outcome.is_ok() && self.passwds.get(username) != Some(&checked.hash) {
+            tracing::info!("refused {username}: the password was changed during the check");
+            self.ban_patrol.patrole_ban(peer)?;
+            return Err(AuthenticationError::IncorrectCredentials);
+        }
+        self.record_password_check(peer, checked.outcome)
+    }
+
     /// The ban and penalty bookkeeping for a finished password check.
     ///
     /// Only a wrong password is a penalty. A check that could not run
@@ -362,8 +380,8 @@ where
                 let lookup = self
                     .password_hash(peer, &username)
                     .map_err(AuthenticationError::into_basic_error)?;
-                let outcome = P::validate(&lookup.hash, &password);
-                self.finish_basic(peer, username, outcome, lookup.known)
+                let checked = lookup.check::<P>(&password);
+                self.finish_basic(peer, username, checked)
             }
         }
     }
@@ -405,9 +423,9 @@ where
         &mut self,
         peer: &str,
         username: String,
-        outcome: Result<(), AuthenticationError>,
+        checked: CheckedPassword,
     ) -> Result<Session, AuthenticationError> {
-        self.record_password_check(peer, outcome)?;
+        self.record_checked(peer, &username, checked)?;
 
         let token = super::secret::alphanumeric(64);
         self.new_and_remove_expired_tokens(token.clone(), username.clone())
@@ -433,13 +451,8 @@ where
     ) -> Result<Session, AuthenticationError> {
         let (username, password) = Self::credentials_from_body(body)?;
         let lookup = self.password_hash(peer, &username)?;
-        let outcome = P::validate(&lookup.hash, &password);
-        let outcome = if lookup.known {
-            outcome
-        } else {
-            Err(AuthenticationError::IncorrectCredentials)
-        };
-        self.establish_session(peer, username, outcome).await
+        let checked = lookup.check::<P>(&password);
+        self.establish_session(peer, username, checked).await
     }
 }
 
@@ -454,10 +467,12 @@ pub enum PendingAuthorization {
 
 /// A password check that has run and is not recorded yet.
 pub struct CheckedPassword {
-    pub outcome: Result<(), AuthenticationError>,
+    outcome: Result<(), AuthenticationError>,
+    /// The hash it was checked against, to see that it is still the stored one.
+    hash: String,
     /// False when the name has no shadow entry and [`UNKNOWN_USER_HASH`] was
     /// checked in its place. The outcome then says nothing.
-    pub known: bool,
+    known: bool,
 }
 
 /// Who a password offered inside an authenticated request counts against.
@@ -506,6 +521,18 @@ pub struct PasswordLookup {
     pub hash: String,
     /// `false` for a name that is not in the shadow cache.
     pub known: bool,
+}
+
+#[cfg(test)]
+impl PasswordLookup {
+    /// The check in place, for the tests that do not need the queue.
+    fn check<P: PasswordValidator>(self, password: &str) -> CheckedPassword {
+        CheckedPassword {
+            outcome: P::validate(&self.hash, password),
+            hash: self.hash,
+            known: self.known,
+        }
+    }
 }
 
 /// Who a request is, for the audit line.
@@ -850,7 +877,7 @@ pub mod tests {
                 Ok((checked, _turn)) => context
                     .lock()
                     .await
-                    .establish_session("peer", "root".into(), checked.outcome)
+                    .establish_session("peer", "root".into(), checked)
                     .await
                     .map(|_| ()),
                 Err(e) => Err(e),
@@ -915,7 +942,8 @@ pub mod tests {
             Ok(())
         );
 
-        let refused = context.finish_basic("peer", "nobody".to_string(), Ok(()), false);
+        let checked = lookup.check::<UnixValidator>("not-a-real-password");
+        let refused = context.finish_basic("peer", "nobody".to_string(), checked);
         assert!(matches!(
             refused.unwrap_err().1,
             AuthenticationError::ExceededAllowedAttempts(_)

@@ -115,10 +115,6 @@ impl LinuxAuthenticator {
         self.context.lock().await.revoke_bearer(token);
     }
 
-    pub async fn clear_sessions(&self) {
-        self.context.lock().await.clear_sessions();
-    }
-
     /// Whether a password change may check a current password for this caller.
     pub async fn password_guess_allowed(
         &self,
@@ -151,9 +147,17 @@ impl LinuxAuthenticator {
         self.context.lock().await.note_wrong_password(guesser)
     }
 
-    /// A password change went through: forget this caller's misses.
+    /// A password change went through.
+    ///
+    /// The new hash is read here rather than left to the shadow watcher, so
+    /// that a login which is still checking the old password finds, when it
+    /// is done, that the hash is another one. Every session is dropped, the
+    /// caller's own too, and this caller's misses are forgotten.
     pub async fn password_change_succeeded(&self, guesser: &Guesser) {
-        self.context.lock().await.password_change_succeeded(guesser);
+        reload(&self.shadow_file, &self.context).await;
+        let mut context = self.context.lock().await;
+        context.clear_sessions();
+        context.password_change_succeeded(guesser);
     }
 
     /// The shadow file a password change reads.
@@ -403,6 +407,52 @@ mod tests {
         assert!(auth.note_wrong_password(&guesser).await.is_err());
         drop(running);
         assert!(waiting.await.err().and_then(|e| e.retry_after()).is_some());
+    }
+
+    /// The old password was right when it was checked and is not any more when
+    /// the result is recorded. Neither a login nor a Basic request may go on
+    /// with it, and the owner's own new password is not held up by it.
+    #[tokio::test]
+    async fn a_login_in_progress_does_not_survive_a_password_change() {
+        let dir = scratch("in-progress");
+        let shadow = dir.join("shadow");
+        std::fs::write(&shadow, shadow_line("root", "old")).unwrap();
+        let auth = LinuxAuthenticator::detached(1, &shadow);
+        reload(&shadow, &auth.context).await;
+
+        let mut checks = Vec::new();
+        for _ in 0..2 {
+            let check =
+                LinuxContext::check_password(&auth.context, "peer", "root", "old".into()).await;
+            checks.push(check.unwrap_or_else(|e| panic!("{e}")).0);
+        }
+        replace(&shadow, &shadow_line("root", "new"));
+        auth.password_change_succeeded(&Guesser::direct("owner", "root"))
+            .await;
+
+        let mut context = auth.context.lock().await;
+        let login = context
+            .establish_session("peer", "root".into(), checks.pop().unwrap())
+            .await;
+        assert_eq!(
+            login.err(),
+            Some(crate::authentication::authentication_errors::AuthenticationError::IncorrectCredentials)
+        );
+        assert!(context
+            .finish_basic("peer", "root".into(), checks.pop().unwrap())
+            .is_err());
+        drop(context);
+        assert!(logs_in(&auth.context, "root", "new").await);
+        // With a limit of one miss, a counted one would be a ban here.
+        let body = br#"{"username":"root","password":"new"}"#;
+        assert!(auth
+            .context
+            .lock()
+            .await
+            .authenticate_request("peer", body)
+            .await
+            .is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Two renames in a row: the watch on the first replaced inode ends, and

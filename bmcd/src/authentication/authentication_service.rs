@@ -242,12 +242,9 @@ where
                     )
                     .await
                     {
-                        Ok((checked, _turn)) => context.lock().await.finish_basic(
-                            &peer,
-                            username,
-                            checked.outcome,
-                            checked.known,
-                        ),
+                        Ok((checked, _turn)) => {
+                            context.lock().await.finish_basic(&peer, username, checked)
+                        }
                         Err(e) => Err(e.into_basic_error()),
                     }
                 }
@@ -366,15 +363,9 @@ async fn authentication_request<B>(
                 };
             }
         };
-    let outcome = if checked.known {
-        checked.outcome
-    } else {
-        Err(AuthenticationError::IncorrectCredentials)
-    };
-
     let response = {
         let mut context = context.lock().await;
-        match context.establish_session(peer, username, outcome).await {
+        match context.establish_session(peer, username, checked).await {
             Ok(session) => authenticated_response(request.request(), session.id.clone(), session),
             Err(error) => match error.retry_after() {
                 Some(seconds) => too_many_requests_response(request.request(), seconds, error),
