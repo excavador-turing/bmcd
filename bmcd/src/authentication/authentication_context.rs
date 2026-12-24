@@ -14,6 +14,7 @@
 use super::authentication_errors::AuthenticationError;
 use super::authentication_errors::SchemedAuthError;
 use super::ban_patrol::BanPatrol;
+use super::hash_queue::{HashQueue, Turn};
 use super::passwd_validator::PasswordValidator;
 use super::passwd_validator::UnixValidator;
 use super::passwd_validator::UNKNOWN_USER_HASH;
@@ -22,6 +23,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant};
 
 pub struct AuthenticationContext<P>
@@ -39,6 +41,7 @@ where
     password_validator: PhantomData<P>,
     expire_timeout: Duration,
     ban_patrol: BanPatrol,
+    hashes: HashQueue,
     /// The on-board local token ([`super::local_token`]). Accepted from a
     /// loopback peer only, never expires, and is not dropped by a password
     /// change: the token store above is, this is not.
@@ -60,6 +63,7 @@ where
             password_validator: PhantomData::<UnixValidator>,
             expire_timeout,
             ban_patrol: BanPatrol::new(authentication_attempts),
+            hashes: HashQueue::default(),
             local_token: None,
         }
     }
@@ -152,13 +156,13 @@ where
         Err(AuthenticationError::TokenExpired(instant))
     }
 
-    /// The Basic credential's user and the stored hash, under the lock.
+    /// The Basic credential's user and password, under the lock.
     ///
     /// The password is not checked here: `sha512_crypt` takes long enough on
     /// the board that running it under the only authentication mutex stalls
     /// every other request. [`Self::check_password`] runs it after the lock
     /// is released, and [`Self::finish_basic`] records the result.
-    fn basic_hash(
+    fn basic_credential(
         &mut self,
         peer: &str,
         credentials: &str,
@@ -170,12 +174,10 @@ where
                 "basic authentication formatted wrong".to_string(),
             ));
         };
-        let lookup = self.password_hash(peer, user)?;
+        self.ban_patrol.patrole_ban(peer)?;
         Ok(PendingAuthorization::Password {
             username: user.to_string(),
             password: pass.to_string(),
-            hash: lookup.hash,
-            known: lookup.known,
         })
     }
 
@@ -202,7 +204,7 @@ where
                 })
                 .map_err(AuthenticationError::into_bearer_error),
             Some((scheme, credentials)) if scheme.eq_ignore_ascii_case("basic") => self
-                .basic_hash(peer, credentials)
+                .basic_credential(peer, credentials)
                 .map_err(AuthenticationError::into_basic_error),
             Some((auth, _)) => {
                 Err(AuthenticationError::SchemeNotSupported(auth.to_string()).into_unknown_error())
@@ -238,11 +240,39 @@ where
             .map_err(AuthenticationError::into_basic_error)
     }
 
-    /// The password check, on the blocking pool and without the lock.
-    pub async fn check_password(hash: String, password: String) -> Result<(), AuthenticationError> {
-        tokio::task::spawn_blocking(move || P::validate(&hash, &password))
-            .await
-            .unwrap_or_else(|e| Err(AuthenticationError::CheckFailed(e.to_string())))
+    /// Wait for a turn and run the password check, without holding the lock.
+    ///
+    /// The ban is asked twice. Before the wait, so a banned address does not
+    /// queue; and once the turn has come, because the checks that ran in the
+    /// meantime may have earned one. The hash is read then too, so it is the
+    /// one that is stored now.
+    ///
+    /// The caller keeps the [`Turn`] until it has recorded the outcome: the
+    /// next check starts when that is dropped.
+    pub async fn check_password(
+        context: &Mutex<Self>,
+        peer: &str,
+        username: &str,
+        password: String,
+    ) -> Result<(CheckedPassword, Option<Turn>), AuthenticationError> {
+        let queue = {
+            let mut context = context.lock().await;
+            context.ban_patrol.patrole_ban(peer)?;
+            context.hashes.clone()
+        };
+        let turn = queue.turn(peer).await?;
+        let lookup = context.lock().await.password_hash(peer, username)?;
+        let (outcome, turn) = turn.check::<P>(lookup.hash, password).await;
+        let checked = CheckedPassword {
+            outcome,
+            known: lookup.known,
+        };
+        Ok((checked, turn))
+    }
+
+    /// The queue every password hash waits in, a password change included.
+    pub fn hash_queue(&self) -> HashQueue {
+        self.hashes.clone()
     }
 
     /// Whether this caller may offer a current password.
@@ -328,12 +358,13 @@ where
             .await?
         {
             PendingAuthorization::Decided(actor) => Ok(actor),
-            PendingAuthorization::Password {
-                username,
-                password,
-                hash,
-                known,
-            } => self.finish_basic(peer, username, P::validate(&hash, &password), known),
+            PendingAuthorization::Password { username, password } => {
+                let lookup = self
+                    .password_hash(peer, &username)
+                    .map_err(AuthenticationError::into_basic_error)?;
+                let outcome = P::validate(&lookup.hash, &password);
+                self.finish_basic(peer, username, outcome, lookup.known)
+            }
         }
     }
 
@@ -418,13 +449,15 @@ pub enum PendingAuthorization {
     Decided(Actor),
     /// A Basic credential whose password is still to be checked, outside the
     /// lock.
-    Password {
-        username: String,
-        password: String,
-        hash: String,
-        /// False when `hash` is [`UNKNOWN_USER_HASH`] rather than a shadow entry.
-        known: bool,
-    },
+    Password { username: String, password: String },
+}
+
+/// A password check that has run and is not recorded yet.
+pub struct CheckedPassword {
+    pub outcome: Result<(), AuthenticationError>,
+    /// False when the name has no shadow entry and [`UNKNOWN_USER_HASH`] was
+    /// checked in its place. The outcome then says nothing.
+    pub known: bool,
 }
 
 /// Who a password offered inside an authenticated request counts against.
@@ -442,6 +475,11 @@ pub struct Guesser {
 }
 
 impl Guesser {
+    /// Whose place in the queue of password checks this caller takes.
+    pub fn queue_key(&self) -> &str {
+        self.peer.as_deref().unwrap_or(&self.actor)
+    }
+
     /// Somebody who signed in to this board from `peer`.
     pub fn direct(peer: &str, actor: &str) -> Self {
         Self {
@@ -544,6 +582,7 @@ pub mod tests {
             password_validator: PhantomData::<UnixValidator>,
             expire_timeout: Duration::from_secs(20),
             ban_patrol: BanPatrol::new(10),
+            hashes: HashQueue::default(),
             local_token: None,
         }
     }
@@ -718,6 +757,7 @@ pub mod tests {
             password_validator: PhantomData,
             expire_timeout: Duration::from_secs(20),
             ban_patrol: BanPatrol::new(attempts),
+            hashes: HashQueue::default(),
             local_token: None,
         }
     }
@@ -777,6 +817,48 @@ pub mod tests {
                 .is_ok(),
             "both counts start again"
         );
+    }
+
+    static HASHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Refuses everything, and counts how often it had to work.
+    struct Counting;
+    impl PasswordValidator for Counting {
+        fn validate(_: &str, _: &str) -> Result<(), AuthenticationError> {
+            HASHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(AuthenticationError::IncorrectCredentials)
+        }
+    }
+
+    /// A burst that passed the first ban check together. The third miss is the
+    /// ban, and nothing that waited behind it is hashed.
+    #[tokio::test]
+    async fn a_ban_earned_in_the_queue_stops_the_hashes_behind_it() {
+        let context = Mutex::new(AuthenticationContext {
+            token_store: HashMap::new(),
+            passwds: HashMap::from([("root".to_string(), "hash".to_string())]),
+            password_validator: PhantomData::<Counting>,
+            expire_timeout: Duration::from_secs(20),
+            ban_patrol: BanPatrol::new(3),
+            hashes: HashQueue::default(),
+            local_token: None,
+        });
+        let burst = (0..8).map(|_| async {
+            let checked =
+                AuthenticationContext::check_password(&context, "peer", "root", "x".into()).await;
+            match checked {
+                Ok((checked, _turn)) => context
+                    .lock()
+                    .await
+                    .establish_session("peer", "root".into(), checked.outcome)
+                    .await
+                    .map(|_| ()),
+                Err(e) => Err(e),
+            }
+        });
+        let refused = futures::future::join_all(burst).await;
+        assert!(refused.iter().all(Result::is_err));
+        assert_eq!(HASHES.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     /// Anybody who can reach the board can spend the shared budget. That must

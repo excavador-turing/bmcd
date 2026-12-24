@@ -14,6 +14,7 @@
 use super::{
     authentication_context::{AuthenticationContext, Guesser},
     authentication_service::AuthenticationService,
+    hash_queue::Turn,
     passwd_validator::UnixValidator,
 };
 use actix_web::{
@@ -124,6 +125,22 @@ impl LinuxAuthenticator {
         guesser: &Guesser,
     ) -> Result<(), crate::authentication::authentication_errors::AuthenticationError> {
         self.context.lock().await.password_guess_allowed(guesser)
+    }
+
+    /// Wait for a turn to check this caller's current password. The ban is
+    /// asked before the wait and again after it, as for a login.
+    pub async fn password_turn(
+        &self,
+        guesser: &Guesser,
+    ) -> Result<Turn, crate::authentication::authentication_errors::AuthenticationError> {
+        let queue = {
+            let mut context = self.context.lock().await;
+            context.password_guess_allowed(guesser)?;
+            context.hash_queue()
+        };
+        let turn = queue.turn(guesser.queue_key()).await?;
+        self.password_guess_allowed(guesser).await?;
+        Ok(turn)
     }
 
     /// Record a wrong current password against this caller.
@@ -369,6 +386,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A password change that waited while its caller earned a ban is told so
+    /// instead of getting its turn.
+    #[tokio::test]
+    async fn a_ban_earned_while_waiting_ends_the_wait_with_a_refusal() {
+        let auth = LinuxAuthenticator::detached(1, "/nonexistent/shadow");
+        let guesser = Guesser::direct("10.0.0.1", "ada");
+        let other = Guesser::direct("10.0.0.2", "bea");
+        let running = auth.password_turn(&other).await.expect("the first turn");
+        let waiting = auth.password_turn(&guesser);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        assert!(auth.note_wrong_password(&guesser).await.is_err());
+        drop(running);
+        assert!(waiting.await.err().and_then(|e| e.retry_after()).is_some());
     }
 
     /// Two renames in a row: the watch on the first replaced inode ends, and

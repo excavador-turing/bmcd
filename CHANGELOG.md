@@ -57,6 +57,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   now works during a ban, and only a correct password clears a count. A wrong
   current password from a person behind a gateway counts against that person,
   not against the gateway's address.
+- **A burst of logins no longer takes the CPU.** Every login ran its password
+  hash at once. Now one runs at a time and the others wait, at most eight for
+  one address; one more is a 429 that says to try again in a second. A check
+  that waited is not run if its address has been banned in the meantime.
 
 ## [2.53.0] — 2026-12-24
 

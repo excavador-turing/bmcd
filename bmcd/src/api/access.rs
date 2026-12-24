@@ -35,7 +35,7 @@
 //! `Tls::effective_*` in `crate::config` is where that precedence is decided.
 
 use crate::api::into_legacy_response::LegacyResponse;
-use crate::authentication::authentication_context::{Actor, AuthenticationContext, Guesser};
+use crate::authentication::authentication_context::{Actor, Guesser};
 use crate::authentication::authentication_errors::AuthenticationError;
 use crate::authentication::passwd_validator::{UnixValidator, UNKNOWN_USER_HASH};
 use crate::config::{self, AccessOverrides};
@@ -323,9 +323,10 @@ async fn set_password(
 
     let guesser = guesser_of(&request);
     let actor = actor_of(&request).name;
-    if let Err(error) = auth.password_guess_allowed(&guesser).await {
-        return refusal_for_guess(error);
-    }
+    let turn = match auth.password_turn(&guesser).await {
+        Ok(turn) => turn,
+        Err(error) => return refusal_for_guess(error),
+    };
 
     // A name that is not there is checked against a fixed hash and refused
     // like a wrong password, in the same words and the same time. Which local
@@ -338,10 +339,11 @@ async fn set_password(
 
     // The login validator: an empty, `!` or `*` hash is a failure, a crypt
     // error is a failure, and the comparison is constant time. Off the
-    // authentication mutex, same as a login.
-    let outcome =
-        AuthenticationContext::<UnixValidator>::check_password(hash, body.current_password.clone())
-            .await;
+    // authentication mutex, same as a login. `_turn` is held to the end, so
+    // no other password is checked while this one is counted or replaced.
+    let (outcome, _turn) = turn
+        .check::<UnixValidator>(hash, body.current_password.clone())
+        .await;
     let outcome = if known {
         outcome
     } else {

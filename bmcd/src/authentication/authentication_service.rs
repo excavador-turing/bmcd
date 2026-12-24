@@ -236,19 +236,20 @@ where
             };
             let authorized = match pending {
                 Ok(PendingAuthorization::Decided(actor)) => Ok(actor),
-                Ok(PendingAuthorization::Password {
-                    username,
-                    password,
-                    hash,
-                    known,
-                }) => {
-                    let outcome =
-                        AuthenticationContext::<UnixValidator>::check_password(hash, password)
-                            .await;
-                    context
-                        .lock()
-                        .await
-                        .finish_basic(&peer, username, outcome, known)
+                Ok(PendingAuthorization::Password { username, password }) => {
+                    match AuthenticationContext::check_password(
+                        &context, &peer, &username, password,
+                    )
+                    .await
+                    {
+                        Ok((checked, _turn)) => context.lock().await.finish_basic(
+                            &peer,
+                            username,
+                            checked.outcome,
+                            checked.known,
+                        ),
+                        Err(e) => Err(e.into_basic_error()),
+                    }
                 }
                 Err(e) => Err(e),
             };
@@ -353,23 +354,20 @@ async fn authentication_request<B>(
             Err(error) => return forbidden_response(request.request(), error),
         };
 
-    // Hash lookup and the ban check are the map. The crypt is not.
-    let lookup = {
-        let mut context = context.lock().await;
-        match context.password_hash(peer, &username) {
-            Ok(lookup) => lookup,
+    // The ban check and the hash lookup are the map. The crypt is not.
+    // `_turn` is held until the session is there or the miss is counted.
+    let (checked, _turn) =
+        match AuthenticationContext::check_password(context, peer, &username, password).await {
+            Ok(checked) => checked,
             Err(error) => {
                 return match error.retry_after() {
                     Some(seconds) => too_many_requests_response(request.request(), seconds, error),
                     None => forbidden_response(request.request(), error),
                 };
             }
-        }
-    };
-    let outcome =
-        AuthenticationContext::<UnixValidator>::check_password(lookup.hash, password).await;
-    let outcome = if lookup.known {
-        outcome
+        };
+    let outcome = if checked.known {
+        checked.outcome
     } else {
         Err(AuthenticationError::IncorrectCredentials)
     };

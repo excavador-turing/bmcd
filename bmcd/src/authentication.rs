@@ -16,6 +16,7 @@ pub mod authentication_errors;
 pub mod authentication_service;
 pub mod ban_patrol;
 pub mod factory_password;
+pub mod hash_queue;
 pub mod linux_authenticator;
 pub mod local_token;
 pub mod passwd_validator;
