@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Read-only DSA diagnostics. No client-supplied paths or commands.
+use crate::app::switch_info::switch_attribute;
 use actix_web::{web, HttpResponse};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -35,7 +36,7 @@ const STATS: [&str; 10] = [
 ];
 
 type Octets = (u64, [u64; 2]);
-fn sample() -> Option<(Value, Option<Vec<Octets>>)> {
+fn sample(active: bool) -> Option<(Value, Option<Vec<Octets>>)> {
     let uptime = read("/proc/uptime")
         .split_whitespace()
         .next()?
@@ -61,10 +62,12 @@ fn sample() -> Option<(Value, Option<Vec<Octets>>)> {
     } else {
         mode.split_whitespace().next().unwrap_or("unknown")
     };
-    let octets = octet_sample();
+    // The DSA stats above are cached by the driver. Only tp2_octets
+    // initiates new SMI transactions on pins shared with I2C.
+    let octets = if active { octet_sample() } else { None };
     Some((
         json!({"uptime":uptime, "ports":ports, "bond":{
-            "mode":mode, "active":read(dir.join("active_slave")), "slaves":slaves
+            "mode":mode, "slaves":slaves
         }}),
         octets,
     ))
@@ -82,19 +85,17 @@ const TICK: Duration = Duration::from_millis(500);
 const WINDOW: usize = 6;
 const HISTORY: usize = 120;
 type Rate = [f64; 2];
-const OCTETS: &str = "/sys/bus/platform/devices/switch@smi/tp2_octets";
 
 #[derive(Default)]
 struct Series {
     changes: Option<u64>,
     samples: VecDeque<(f64, [u64; 2])>,
     rates: VecDeque<Rate>,
-    octets: Option<(u64, [u64; 2])>,
-    octet_source: bool,
+    octets: Option<Octets>,
 }
 
 impl Series {
-    fn push(&mut self, time: f64, port: &Value, octets: Option<(u64, [u64; 2])>) {
+    fn push(&mut self, time: f64, port: &Value, octets: Option<Octets>) {
         let changes = port["carrier_changes"].as_u64();
         let (Some(rx), Some(tx)) = (port["rx_bytes"].as_u64(), port["tx_bytes"].as_u64()) else {
             *self = Self::default();
@@ -113,46 +114,35 @@ impl Series {
             return;
         }
         let bytes = [rx, tx];
-        if octets.is_some() != self.octet_source {
-            self.samples.clear();
-            self.rates.clear();
-            self.octets = None;
-            self.octet_source = octets.is_some();
-        }
-        if let Some((stamp, current)) = octets {
-            if let Some((old_stamp, old)) = self.octets {
-                let dt = stamp.saturating_sub(old_stamp);
-                if (1..=1_000_000_000).contains(&dt)
-                    && current.iter().zip(old).all(|(now, before)| now >= &before)
-                {
-                    let seconds = dt as f64 / 1e9;
-                    let rate = std::array::from_fn(|i| {
-                        ((current[i] - old[i]) as f64 * 8.0 / seconds).round() / 1e6
-                    });
-                    if self.rates.len() == HISTORY {
-                        self.rates.pop_front();
-                    }
-                    self.rates.push_back(rate);
-                } else {
-                    self.rates.clear();
-                }
-            }
-            self.octets = Some((stamp, current));
-        }
-        if self.octet_source {
-            return;
-        }
+        // Keep the Linux window warm even during live sampling. Use only
+        // consecutive hardware readings for fast deltas, never mixed totals.
         self.samples.push_back((time, bytes));
-        if self.samples.len() <= WINDOW {
-            return;
-        }
-        let (start, old) = self.samples.pop_front().unwrap();
-        let dt = time - start;
+        let baseline = if self.samples.len() > WINDOW {
+            self.samples.pop_front()
+        } else {
+            None
+        };
+        let previous = std::mem::replace(&mut self.octets, octets);
+        let (current, old, dt) = match (previous, octets) {
+            (Some((before, old)), Some((stamp, current))) => {
+                let ns = stamp.saturating_sub(before);
+                if !(1..=1_000_000_000).contains(&ns) || current[0] < old[0] || current[1] < old[1]
+                {
+                    self.rates.clear();
+                    return;
+                }
+                (current, old, ns as f64 / 1e9)
+            }
+            _ => match baseline {
+                Some((start, old)) => (bytes, old, time - start),
+                None => return,
+            },
+        };
         if self.rates.len() == HISTORY {
             self.rates.pop_front();
         }
         self.rates.push_back(std::array::from_fn(|i| {
-            let bits = (bytes[i] - old[i]) as f64 * 8.0;
+            let bits = (current[i] - old[i]) as f64 * 8.0;
             (bits / dt).round() / 1e6
         }));
     }
@@ -168,8 +158,8 @@ impl Series {
     }
 }
 
-fn octet_sample() -> Option<Vec<(u64, [u64; 2])>> {
-    let text = std::fs::read_to_string(OCTETS).ok()?;
+fn octet_sample() -> Option<Vec<Octets>> {
+    let text = fs::read_to_string(switch_attribute("tp2_octets")).ok()?;
     let mut result = Vec::with_capacity(PORTS.len());
     if text.lines().count() != PORTS.len() {
         return None;
@@ -191,7 +181,23 @@ fn octet_sample() -> Option<Vec<(u64, [u64; 2])>> {
 }
 
 // One producer per daemon, shared by both HTTP workers and all browsers.
-static SNAPSHOT: Mutex<Option<(Instant, web::Bytes)>> = Mutex::const_new(None);
+struct Sampler {
+    last_request: Option<Instant>,
+    snapshot: Option<(Instant, web::Bytes)>,
+}
+
+impl Sampler {
+    fn active(&self, now: Instant) -> bool {
+        // Clients poll every 0.5–1 s. Allow one missed poll.
+        self.last_request
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(2))
+    }
+}
+
+static SAMPLER: Mutex<Sampler> = Mutex::const_new(Sampler {
+    last_request: None,
+    snapshot: None,
+});
 
 pub(crate) fn start_sampler() {
     tokio::spawn(async {
@@ -200,8 +206,11 @@ pub(crate) fn start_sampler() {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
-            let Ok(Some((mut data, octets))) = tokio::task::spawn_blocking(sample).await else {
-                *SNAPSHOT.lock().await = None;
+            let active = SAMPLER.lock().await.active(Instant::now());
+            let Ok(Some((mut data, octets))) =
+                tokio::task::spawn_blocking(move || sample(active)).await
+            else {
+                SAMPLER.lock().await.snapshot = None;
                 continue;
             };
             let time = data["uptime"].as_f64().unwrap();
@@ -218,13 +227,15 @@ pub(crate) fn start_sampler() {
 
             data["history"] = Value::Object(history);
             let bytes = web::Bytes::from(data.to_string());
-            *SNAPSHOT.lock().await = Some((Instant::now(), bytes));
+            SAMPLER.lock().await.snapshot = Some((Instant::now(), bytes));
         }
     });
 }
 
 pub(super) async fn counters() -> HttpResponse {
-    match SNAPSHOT.lock().await.as_ref() {
+    let mut sampler = SAMPLER.lock().await;
+    sampler.last_request = Some(Instant::now());
+    match sampler.snapshot.as_ref() {
         Some((at, bytes)) if at.elapsed() < Duration::from_secs(2) => HttpResponse::Ok()
             .insert_header(("Cache-Control", "no-store"))
             .content_type("application/json")
@@ -354,13 +365,47 @@ mod tests {
         assert!(series.samples.is_empty());
     }
     #[test]
-    fn octets_use_hardware_timestamp_and_reset_on_source_change() {
+    fn fast_reads_expire_after_clients_stop_polling() {
+        let mut sampler = Sampler {
+            last_request: None,
+            snapshot: None,
+        };
+        let now = Instant::now();
+        assert!(!sampler.active(now));
+        sampler.last_request = Some(now);
+        assert!(sampler.active(now + Duration::from_millis(1500)));
+        assert!(!sampler.active(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn a_full_minute_survives_starting_and_stopping_fast_reads() {
+        let mut series = Series::default();
+        for n in 0..=140 {
+            let port = json!({"rx_bytes": n * 62500, "tx_bytes": n * 125000, "carrier_changes": 1});
+            let fast = match n {
+                130 => Some((1_000_000_000, [0, 0])),
+                131 => Some((1_100_000_000, [125_000, 250_000])),
+                135 => Some((1_200_000_000, [500_000, 750_000])),
+                _ => None,
+            };
+            series.push(n as f64 * 0.5, &port, fast);
+            if n >= 126 {
+                let history = series.history();
+                assert_eq!(history.len(), 60);
+                let expected = if n == 131 { [10., 20.] } else { [1., 2.] };
+                assert_eq!(history.last(), Some(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn octets_use_hardware_timestamp_and_reset_on_counter_decrease() {
         let mut series = Series::default();
         let port = json!({"rx_bytes": 1, "tx_bytes": 1, "carrier_changes": 1});
         series.push(1.0, &port, Some((1_000_000_000, [0, 0])));
         series.push(1.5, &port, Some((1_100_000_000, [125_000, 250_000])));
         assert_eq!(series.history().last(), Some(&[10., 20.]));
-        series.push(2.0, &port, None);
+        series.push(2.0, &port, Some((1_600_000_000, [0, 0])));
         assert!(series.history().is_empty());
     }
     #[test]

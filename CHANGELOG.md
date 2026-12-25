@@ -10,6 +10,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Switch diagnostics and port controls.** The API reports a minute of
+  traffic per port and learned MAC addresses by VLAN. Link speeds use
+  the existing switch confirmation window.
+  Supported boards can also try and confirm rate limits and priorities.
+
 ## [2.55.1] — 2026-12-25
 
 ### Fixed

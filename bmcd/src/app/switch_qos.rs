@@ -2,11 +2,12 @@
 //! Optional RTL8370MB QoS control surface.
 //! The kernel endpoint is deliberately capability-detected. Older images return
 //! `supported: false` and never accept a synthetic configuration.
+use super::switch_info::switch_attribute;
+use crate::utils::{install_synced, write_durably};
 use actix_web::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+use std::{fs, path::Path};
 
-const DEV: &str = "/sys/bus/platform/devices/switch@smi/tp2_qos";
 const PERSIST: &str = "/etc/tp2/qos.conf";
 const PORTS: [&str; 6] = ["node1", "node2", "node3", "node4", "ge0", "ge1"];
 
@@ -107,13 +108,16 @@ fn parse(text: &str) -> Option<(bool, u32, u32, Vec<QosPort>)> {
             .all(|p| p.ingress % RATE_STEP == 0 && p.egress % RATE_STEP == 0))
     .then_some((pending, seconds, id, ports))
 }
-fn state() -> Option<QosState> {
-    let dev = Path::new(DEV);
-    if !dev.exists() {
-        return None;
-    }
-    let (pending, seconds, id, ports) = parse(&fs::read_to_string(dev).ok()?)?;
-    Some(QosState {
+fn state(dev: &Path) -> Result<QosState, StatusCode> {
+    let text = match fs::read_to_string(dev) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StatusCode::NOT_IMPLEMENTED)
+        }
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    };
+    let (pending, seconds, id, ports) = parse(&text).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(QosState {
         supported: true,
         ports,
         pending,
@@ -125,9 +129,6 @@ fn state() -> Option<QosState> {
         },
     })
 }
-fn write_device(s: &str) -> io::Result<()> {
-    fs::write(DEV, s)
-}
 fn encode(ports: &[QosPort]) -> String {
     ports
         .iter()
@@ -136,61 +137,120 @@ fn encode(ports: &[QosPort]) -> String {
 }
 
 pub(crate) fn busy() -> bool {
-    Path::new(DEV).exists() && state().is_none_or(|s| s.pending)
+    trial_pending(&switch_attribute("tp2_qos"))
+}
+
+fn trial_pending(dev: &Path) -> bool {
+    // The header guards concurrent trials even if a port row is malformed.
+    // An unavailable QoS extension must not disable VLAN and link recovery.
+    match fs::read_to_string(dev) {
+        Ok(text) => text.split_whitespace().next() == Some("pending"),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("cannot read {}: {e}", dev.display());
+            }
+            false
+        }
+    }
 }
 
 pub(crate) fn view() -> Result<QosState, StatusCode> {
-    if !Path::new(DEV).exists() {
-        return Ok(QosState {
+    match state(&switch_attribute("tp2_qos")) {
+        Err(StatusCode::NOT_IMPLEMENTED) => Ok(QosState {
             supported: false,
             ports: defaults(),
             pending: false,
             seconds: 0,
             id: String::new(),
-        });
+        }),
+        result => result,
     }
-    state().ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn confirm(dev: &Path, persist: &Path, current: &QosState) -> Result<(), StatusCode> {
+    // The switch turn serializes confirmations. Stage the complete policy
+    // before contacting the driver, but only publish it if the trial is live.
+    let staged = persist.with_extension("conf.pending");
+    write_durably(&staged, encode(&current.ports).as_bytes())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if fs::write(dev, format!("confirm {}\n", current.id)).is_err() {
+        let _ = fs::remove_file(staged);
+        return Err(StatusCode::CONFLICT);
+    }
+    install_synced(&staged, persist).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub(crate) fn apply(request: QosRequest) -> Result<QosState, StatusCode> {
-    if !Path::new(DEV).exists() {
-        return Err(StatusCode::NOT_IMPLEMENTED);
-    }
-    let current = state().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let dev = switch_attribute("tp2_qos");
+    let current = state(&dev)?;
     match request.action.as_str() {
         "test" => {
             let ports = trial_ports(request.ports).ok_or(StatusCode::BAD_REQUEST)?;
             if current.pending {
                 return Err(StatusCode::CONFLICT);
             }
-            write_device(&encode(&ports)).map_err(|_| StatusCode::CONFLICT)?;
+            fs::write(&dev, encode(&ports)).map_err(|_| StatusCode::CONFLICT)?;
         }
         "confirm" | "revert" if current.pending && current.id == request.id => {
-            let confirm = request.action == "confirm";
-            let tmp = format!("{PERSIST}.new-{}", current.id);
-            if confirm {
-                fs::create_dir_all("/etc/tp2").map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                fs::write(&tmp, encode(&current.ports))
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            }
-            if write_device(&format!("{} {}\n", request.action, current.id)).is_err() {
-                if confirm {
-                    let _ = fs::remove_file(tmp);
-                }
-                return Err(StatusCode::CONFLICT);
-            }
-            if confirm && fs::rename(&tmp, PERSIST).is_err() {
-                let _ = fs::remove_file(tmp);
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            if request.action == "confirm" {
+                confirm(&dev, Path::new(PERSIST), &current)?;
+            } else {
+                fs::write(&dev, format!("revert {}\n", current.id))
+                    .map_err(|_| StatusCode::CONFLICT)?;
             }
         }
         _ => return Err(StatusCode::BAD_REQUEST),
     }
-    state().ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    state(&dev)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_pending_header_blocks_switch_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("tp2_qos");
+        assert!(!trial_pending(&dev));
+        assert_eq!(state(&dev).unwrap_err(), StatusCode::NOT_IMPLEMENTED);
+        assert!(!trial_pending(dir.path()));
+        assert_eq!(
+            state(dir.path()).unwrap_err(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        fs::write(&dev, "idle\ntruncated").unwrap();
+        assert!(!trial_pending(&dev));
+        assert_eq!(state(&dev).unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
+        fs::write(&dev, "pending 12 3\ntruncated").unwrap();
+        assert!(trial_pending(&dev));
+        for (header, expected) in [("idle", false), ("pending 12 3", true)] {
+            fs::write(&dev, format!("{header}\n{}", encode(&defaults()))).unwrap();
+            assert_eq!(trial_pending(&dev), expected);
+            assert_eq!(state(&dev).unwrap().pending, expected);
+        }
+    }
+
+    #[test]
+    fn publish_only_after_device_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("tp2_qos");
+        let persist = dir.path().join("qos.conf");
+        let policy = encode(&defaults());
+        fs::write(&dev, format!("pending 10 42\n{policy}")).unwrap();
+        let current = state(&dev).unwrap();
+        fs::write(&persist, "previous").unwrap();
+        assert_eq!(
+            confirm(dir.path(), &persist, &current),
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(fs::read_to_string(&persist).unwrap(), "previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        confirm(&dev, &persist, &current).unwrap();
+        assert_eq!(fs::read_to_string(dev).unwrap(), "confirm 42\n");
+        assert_eq!(fs::read_to_string(persist).unwrap(), policy);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
     #[test]
     fn parses_exact_pending_header_and_six_ports() {
         let s = "pending 119 42\nnode1 8 16 1\nnode2 0 0 2\nnode3 0 0 3\nnode4 0 0 4\nge0 1000000 8 5\nge1 0 0 7\n";

@@ -305,23 +305,6 @@ pub enum SecondUplink {
     /// ge0 and ge1 enslaved to `bond0` (802.3ad); the bond is the uplink face.
     /// Mutually exclusive with STP redundancy on two independent uplinks.
     Lag,
-    /// ge0 is primary and ge1 takes over when ge0 loses carrier.
-    #[serde(rename = "active-backup")]
-    ActiveBackup,
-}
-
-impl SecondUplink {
-    pub fn bond_mode(self) -> Option<&'static str> {
-        match self {
-            Self::Lag => Some("802.3ad"),
-            Self::ActiveBackup => Some("active-backup"),
-            _ => None,
-        }
-    }
-
-    pub fn bonded(self) -> bool {
-        self.bond_mode().is_some()
-    }
 }
 
 /// A named document.
@@ -364,7 +347,7 @@ impl Preset {
         let mut ports = BTreeMap::new();
         match self {
             Preset::Flat { second_uplink } => {
-                let lag = second_uplink.bonded();
+                let lag = matches!(second_uplink, SecondUplink::Lag);
                 for port in PortId::ALL {
                     let config = match (lag, port) {
                         (true, PortId::Ge0 | PortId::Ge1) => PortConfig::none(),
@@ -417,7 +400,7 @@ impl Preset {
                 node_vid,
                 second_uplink,
             } => {
-                let lag = second_uplink.bonded();
+                let lag = matches!(second_uplink, SecondUplink::Lag);
                 let uplink = PortConfig::tagged(&[management_vid, node_vid]);
                 for port in PortId::ALL {
                     let config = match port {
@@ -426,9 +409,7 @@ impl Preset {
                         PortId::Ge0 => uplink.clone(),
                         PortId::Ge1 => match second_uplink {
                             SecondUplink::Redundant => uplink.clone(),
-                            SecondUplink::Off | SecondUplink::Lag | SecondUplink::ActiveBackup => {
-                                PortConfig::none()
-                            }
+                            SecondUplink::Off | SecondUplink::Lag => PortConfig::none(),
                         },
                         _ => PortConfig::untagged(node_vid),
                     };
@@ -586,10 +567,10 @@ impl SwitchDocument {
             }
         }
 
-        if self.second_uplink.bonded() {
+        if self.second_uplink == SecondUplink::Lag {
             if self.stp {
                 return Some(Refusal::new(
-                    "Bonding and spanning-tree redundancy are different ways to use two uplinks; \
+                    "LACP and spanning-tree redundancy are different ways to use two uplinks; \
                      turn spanning tree off when bond0 carries them.",
                 ));
             }
@@ -685,7 +666,7 @@ impl SwitchDocument {
             return warnings;
         }
 
-        let lag = self.second_uplink.bonded();
+        let lag = self.second_uplink == SecondUplink::Lag;
         // With LACP, ge0 and ge1 are bond slaves: empty on purpose, and not
         // bridge ports at all. The bond is the uplink, so it is the one asked
         // about instead.

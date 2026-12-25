@@ -143,13 +143,6 @@ async fn get_presets() -> HttpResponse {
             },
         ),
         (
-            "flat-active-backup",
-            "One network with ge0 as the primary uplink and ge1 as its failover.",
-            Preset::Flat {
-                second_uplink: SecondUplink::ActiveBackup,
-            },
-        ),
-        (
             "split",
             "Two networks that never meet: the BMC out of ge0, the modules out of ge1. Nothing \
              is tagged, so the other end needs no VLAN configuration at all.",

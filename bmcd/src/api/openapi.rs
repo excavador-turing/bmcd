@@ -569,9 +569,9 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "applySwitch",
                     "description": "Takes a preset (`flat`, `split` or `trunk`; `flat` and \
                                     `trunk` take an optional `second_uplink`, and \
-                                    `second_uplink: lag` is LACP and `active-backup` is failover on `bond0`) or a whole document \
+                                    `second_uplink: lag` is LACP on `bond0`) or a whole document \
                                     (`SwitchDocument`, with `second_uplink` of `redundant`, `off` \
-                                    `lag`, or `active-backup`, and `bond0` in its ports when bonding is on; a \
+                                    or `lag`, and `bond0` in its ports when LACP is on; a \
                                     document without `second_uplink` has it inferred from its \
                                     ports and STP). The optional `link_speeds` map selects 10, 100, or 1000 Mbit/s \
                                     for a physical port. Absent entries use autonegotiation across supported rates. \
@@ -587,7 +587,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     forwarded by `window_s` plus 60 seconds after the apply, the \
                                     change is put back anyway: an uplink that never comes up \
                                     must not leave the board stranded. \
-                                    `replace_hand_written` matters for bonding only: a bond needs \
+                                    `replace_hand_written` matters for LACP only: LACP needs \
                                     `bond0` declared in `/etc/network/interfaces`, so a hand-written \
                                     file is refused with a **409** unless it is sent as true, and \
                                     a copy of the file is kept when the change is confirmed. \
@@ -658,7 +658,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "summary": "The switch presets, expanded by the board",
                     "operationId": "getSwitchPresets",
                     "description": "Each preset's full port table, so every client previews the \
-                                    same thing. Names are unique labels: `flat`, `flat-lag`, `flat-active-backup`, \
+                                    same thing. Names are unique labels: `flat`, `flat-lag`, \
                                     `split`, `trunk`, `trunk-lag`; each preset's `preset` field \
                                     is what to send back to choose it. A client that expanded a preset itself \
                                     would eventually disagree with the board about what it means, \

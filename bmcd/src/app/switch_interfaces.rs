@@ -27,8 +27,8 @@ use crate::app::address_document::{
     hook_argument, parse, resolv_conf, AddressDocument, INTERFACE, MARKER, NFS_HOOK_LINE,
 };
 use crate::app::switch_applier::{
-    interface_name, is_best_effort, plan, Command, BOND, BOND_LACP_RATE, BOND_MIIMON,
-    BOND_XMIT_HASH_POLICY,
+    interface_name, is_best_effort, layout_plan, Command, BOND, BOND_LACP_RATE, BOND_MIIMON,
+    BOND_MODE, BOND_XMIT_HASH_POLICY,
 };
 use crate::app::switch_document::{PortId, Preset, SecondUplink, SwitchDocument};
 use crate::utils::write_durably;
@@ -80,7 +80,7 @@ pub fn bridge_ports(switch: &SwitchDocument) -> String {
         .into_iter()
         .filter_map(interface_name)
         .collect();
-    if switch.second_uplink.bonded() {
+    if switch.second_uplink == SecondUplink::Lag {
         names.push(BOND);
     } else {
         names.extend(["ge0", "ge1"]);
@@ -125,26 +125,20 @@ pub fn render_with(
          \n"
     );
 
-    let lag = switch.second_uplink.bonded();
-    if let Some(mode) = switch.second_uplink.bond_mode().filter(|_| bond_executor) {
+    let lag = switch.second_uplink == SecondUplink::Lag;
+    if lag && bond_executor {
         // The bond executor passes every bond-* line to `ip link add`, so
         // this matches switch_applier's live bond.
         out.push_str(&format!(
             "auto {BOND}\n\
              iface {BOND} inet manual\n\
              \x20 bond-slaves ge0 ge1\n\
-             \x20 bond-mode {mode}\n\
-             \x20 bond-miimon {BOND_MIIMON}\n"
+             \x20 bond-mode {BOND_MODE}\n\
+             \x20 bond-miimon {BOND_MIIMON}\n\
+             \x20 bond-xmit-hash-policy {BOND_XMIT_HASH_POLICY}\n\
+             \x20 bond-lacp-rate {BOND_LACP_RATE}\n\
+             \n"
         ));
-        if switch.second_uplink == SecondUplink::Lag {
-            out.push_str(&format!(
-                "  bond-xmit-hash-policy {BOND_XMIT_HASH_POLICY}\n  bond-lacp-rate {BOND_LACP_RATE}\n"
-            ));
-        } else {
-            // The primary must already be a member when the option is set.
-            out.push_str("  post-up ip link set dev bond0 type bond primary ge0\n");
-        }
-        out.push('\n');
     }
 
     out.push_str(&format!("auto {INTERFACE}\n"));
@@ -193,11 +187,7 @@ pub fn render_with(
         }
     }
 
-    for command in plan(&boot_baseline(switch), switch) {
-        // bmcd applies PHY settings itself after the network comes up.
-        if command[0] == super::switch_applier::LINK_SPEED {
-            continue;
-        }
+    for command in layout_plan(&boot_baseline(switch), switch) {
         // ifupdown stops at a `post-up` that fails, and the lines after it
         // would never run. A delete that may find nothing to delete must not
         // be allowed to do that: see `is_best_effort`.

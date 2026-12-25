@@ -19,7 +19,21 @@
 use crate::app::sysfs::{read_attribute, read_attribute_string};
 use schemars::JsonSchema;
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Board images use different platform device names for the same switch.
+pub(crate) fn switch_attribute(name: &str) -> PathBuf {
+    attribute_in(Path::new("/sys/bus/platform/devices"), name)
+}
+
+fn attribute_in(platform: &Path, name: &str) -> PathBuf {
+    let path = platform.join("ethernet-switch").join(name);
+    if matches!(path.try_exists(), Ok(false)) {
+        platform.join("switch@smi").join(name)
+    } else {
+        path
+    }
+}
 
 /// Where the kernel exposes network interfaces.
 const NET_CLASS: &str = "/sys/class/net";
@@ -149,7 +163,21 @@ async fn read_port(net_class: &Path, name: &str, kind: PortKind) -> SwitchPort {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
+
+    #[test]
+    fn prefers_ethernet_switch_and_falls_back_per_attribute() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = dir.path();
+        for device in ["switch@smi", "ethernet-switch"] {
+            fs::create_dir(platform.join(device)).unwrap();
+            let path = platform.join(device).join("tp2_qos");
+            fs::write(&path, "").unwrap();
+            assert_eq!(attribute_in(platform, "tp2_qos"), path);
+        }
+        let legacy = platform.join("switch@smi/tp2_octets");
+        fs::write(&legacy, "").unwrap();
+        assert_eq!(attribute_in(platform, "tp2_octets"), legacy);
+    }
 
     /// Builds a `/sys/class/net` lookalike. Every value here was copied off a
     /// running board.
