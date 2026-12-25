@@ -78,6 +78,24 @@ pub fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// are serialised in this process, because two writers of one target would
 /// otherwise remove each other's temp file.
 pub fn write_durably_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+    // The rename already put the new bytes under `path`, so a failure to sync
+    // the directory must not be reported as "write failed" -- callers would
+    // undo backups of a live file. Logging it and returning Ok is deliberate,
+    // not an oversight. A caller that must not claim more than is on the media
+    // uses [`replace_durably`].
+    if let Err(e) = replace_durably(path, bytes, mode)? {
+        tracing::warn!(
+            "{} was replaced, but syncing its directory failed: {e}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [`write_durably_with_mode`] that tells the two failures apart. The outer
+/// error: nothing was replaced. The inner one: `path` holds the new bytes, but
+/// the directory could not be synced, so a power cut may bring the old back.
+pub fn replace_durably(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<io::Result<()>> {
     static WRITING: Mutex<()> = Mutex::new(());
     // The guard protects no data, so a poisoned lock is as good as a free one.
     let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
@@ -105,7 +123,7 @@ pub fn write_durably_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> 
 }
 
 /// Publish a synced file from the same directory and clean it up on failure.
-pub(crate) fn install_synced(tmp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn install_synced(tmp: &Path, path: &Path) -> io::Result<io::Result<()>> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -113,18 +131,8 @@ pub(crate) fn install_synced(tmp: &Path, path: &Path) -> io::Result<()> {
     std::fs::rename(tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(tmp);
     })?;
-    // The directory entry is what names the file; sync it too. The rename
-    // already put the new bytes under `path`, so a sync failure must not be
-    // reported as "write failed" -- callers would undo backups of a live file.
-    // Logging it and returning Ok is deliberate, not an oversight.
-    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
-        tracing::warn!(
-            "{} was replaced, but syncing {} failed: {e}",
-            path.display(),
-            dir.display()
-        );
-    }
-    Ok(())
+    // The directory entry is what names the file; sync it too.
+    Ok(std::fs::File::open(dir).and_then(|d| d.sync_all()))
 }
 
 pub struct Sha256StreamValidator<T>

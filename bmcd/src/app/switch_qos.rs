@@ -177,7 +177,9 @@ fn confirm(dev: &Path, persist: &Path, current: &QosState) -> Result<(), StatusC
         let _ = fs::remove_file(staged);
         return Err(StatusCode::CONFLICT);
     }
-    install_synced(&staged, persist).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    install_synced(&staged, persist)
+        .flatten()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub(crate) fn apply(request: QosRequest) -> Result<QosState, StatusCode> {

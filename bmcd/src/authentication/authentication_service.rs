@@ -1486,6 +1486,10 @@ mod tests {
             TestRequest::put().uri("/api/bmc/tls/certificate"),
             TestRequest::delete().uri("/api/bmc/tls/certificate"),
             TestRequest::put().uri("/api/bmc/access/client-ca"),
+            // A key left behind would outlive the password change.
+            TestRequest::get().uri("/api/bmc/access/ssh-keys"),
+            TestRequest::post().uri("/api/bmc/access/ssh-keys"),
+            TestRequest::delete().uri("/api/bmc/access/ssh-keys"),
             TestRequest::post().uri("/api/bmc/firmware/install"),
             TestRequest::post().uri("/api/bmc/hostname"),
             TestRequest::post().uri("/api/bmc?opt=set&type=reboot"),
@@ -1658,6 +1662,109 @@ mod tests {
         }
     }
 
+    /// `access::config` as `main` mounts it. Only requests that are refused
+    /// before the file is touched: the real one is root's.
+    #[actix_web::test]
+    async fn access_config_mounts_the_ssh_keys_routes_behind_the_middleware() {
+        let app = actix_web::test::init_service(
+            actix_web::App::new().service(
+                actix_web::web::scope("/api/bmc")
+                    .wrap(mounted_layer())
+                    .configure(crate::api::access::config),
+            ),
+        )
+        .await;
+        for method in [
+            actix_web::http::Method::POST,
+            actix_web::http::Method::DELETE,
+        ] {
+            let request = set_request(method.clone(), "/api/bmc/access/ssh-keys")
+                .insert_header((header::CONTENT_TYPE, "application/json"))
+                .set_payload("not json");
+            let anonymous = actix_web::test::call_service(&app, request.to_request()).await;
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{method}");
+
+            let request = set_request(method.clone(), "/api/bmc/access/ssh-keys")
+                .insert_header((header::AUTHORIZATION, format!("Bearer {TOKEN}")))
+                .insert_header((header::CONTENT_TYPE, "application/json"))
+                .set_payload("not json");
+            let response = actix_web::test::call_service(&app, request.to_request()).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method}");
+            let body = actix_web::test::read_body(response).await;
+            assert!(body.starts_with(b"{\"response\":"), "{method}: {body:?}");
+        }
+    }
+
+    /// The trusted proxy, over a real connection, since a `TestRequest` cannot
+    /// carry connection data. A connection is permitted when its certificate
+    /// was signed by the configured CA; the daemon has no further list of
+    /// subjects. `on_connect` stands for that TLS verdict here.
+    #[actix_web::test]
+    async fn only_a_verified_proxy_reaches_ssh_keys_by_naming_a_user() {
+        use crate::app::ssh_keys::AuthorizedKeys;
+
+        let dir = tempfile::TempDir::with_prefix("ssh-proxy").expect("temp dir");
+        let factory = factory_shadow(dir.path());
+        for (verified, named, shadow, expected) in [
+            (true, true, "/nonexistent/shadow", 200),
+            (false, true, "/nonexistent/shadow", 401),
+            (true, false, "/nonexistent/shadow", 401),
+            (true, true, factory.as_str(), 403),
+        ] {
+            let keys = AuthorizedKeys::new(dir.path().join(".ssh/authorized_keys"));
+            let shadow = shadow.to_string();
+            let server = actix_web::HttpServer::new(move || {
+                let keys = keys.clone();
+                actix_web::App::new().service(
+                    actix_web::web::scope("/api/bmc")
+                        .wrap(mounted_layer_with(&shadow))
+                        .configure(move |cfg| crate::api::access::mount(cfg, keys)),
+                )
+            })
+            .workers(1)
+            .on_connect(move |_, extensions| {
+                if verified {
+                    extensions.insert(VerifiedProxy::new("CN=envoy.hive"));
+                }
+            })
+            .bind(("127.0.0.1", 0))
+            .expect("a port");
+            let address = server.addrs()[0];
+            let server = server.run();
+            let handle = server.handle();
+            actix_web::rt::spawn(server);
+
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("a client");
+            let mut request = client.get(format!("http://{address}/api/bmc/access/ssh-keys"));
+            if named {
+                request = request.header(IDENTITY_HEADER, "oleg@tsarev.id");
+            }
+            let status = request.send().await.expect("an answer").status();
+            assert_eq!(status.as_u16(), expected, "{verified} {named}");
+            handle.stop(false).await;
+        }
+    }
+
+    #[actix_web::test]
+    async fn another_site_cannot_add_or_remove_an_ssh_key() {
+        for method in [
+            actix_web::http::Method::POST,
+            actix_web::http::Method::DELETE,
+        ] {
+            let response = call(
+                set_request(method.clone(), "/api/bmc/access/ssh-keys")
+                    .insert_header((header::AUTHORIZATION, format!("Bearer {TOKEN}")))
+                    .insert_header(("Sec-Fetch-Site", "cross-site"))
+                    .to_srv_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+        }
+    }
+
     /// Contract C3: a state change from another site is refused whatever the
     /// credential; from the same origin it is served.
     #[actix_web::test]
@@ -1703,6 +1810,14 @@ mod tests {
     /// where BMC-Firmware#132 got through.
     struct Mounted {
         context: Arc<Mutex<AuthenticationContext<UnixValidator>>>,
+        shadow: String,
+    }
+
+    fn mounted_layer_with(shadow: &str) -> Mounted {
+        Mounted {
+            shadow: shadow.to_string(),
+            ..mounted_layer()
+        }
     }
 
     fn mounted_layer() -> Mounted {
@@ -1716,6 +1831,7 @@ mod tests {
         context.set_local_token(LOCAL_TOKEN.to_string());
         Mounted {
             context: Arc::new(Mutex::new(context)),
+            shadow: "/nonexistent/shadow".to_string(),
         }
     }
 
@@ -1738,7 +1854,7 @@ mod tests {
                 "/api/bmc/authenticate",
                 "test realm",
                 IDENTITY_HEADER.into(),
-                Arc::new(FactoryPassword::new("/nonexistent/shadow")),
+                Arc::new(FactoryPassword::new(&self.shadow)),
             )))
         }
     }
