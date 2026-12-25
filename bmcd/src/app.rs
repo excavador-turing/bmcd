@@ -39,6 +39,8 @@ pub mod switch_change;
 pub mod switch_document;
 pub mod switch_info;
 pub mod switch_interfaces;
+mod switch_links;
+pub(crate) mod switch_qos;
 pub mod switch_service;
 pub mod sysfs;
 pub mod thermal_info;

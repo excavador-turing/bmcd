@@ -113,6 +113,7 @@ async fn main() -> anyhow::Result<()> {
     let switch = Data::new(crate::app::switch_service::SwitchService::load(
         crate::app::switch_service::SWITCH_CONFIG,
     ));
+    crate::api::network::start_sampler();
     if let Err(e) = switch.boot_apply().await {
         // Not fatal. A board that refuses to start because its switch
         // configuration would not apply is a board nobody can log in to and

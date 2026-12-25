@@ -28,6 +28,10 @@
 //! instead of letting somebody press it and be refused. The rules live in
 //! [`crate::app::switch_document`]; this is the way to ask them a question.
 
+mod diagnostics;
+
+pub(crate) use diagnostics::start_sampler;
+
 use crate::api::address::from_the_board_itself;
 use crate::api::into_legacy_response::LegacyResponse;
 use crate::app::switch_change::{DEFAULT_WINDOW, MAX_WINDOW, MIN_WINDOW};
@@ -35,6 +39,7 @@ use crate::app::switch_document::{
     Preset, Refusal, SecondUplink, SwitchDocument, Warning, SPLIT_MANAGEMENT_VID, SPLIT_NODE_VID,
     VID_MAX, VID_MIN,
 };
+use crate::app::switch_qos;
 use crate::app::switch_service::{SwitchError, SwitchService};
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use serde::{Deserialize, Serialize};
@@ -48,7 +53,11 @@ pub fn config(cfg: &mut web::ServiceConfig) {
             .route("/confirm", web::post().to(post_confirm))
             .route("/revert", web::post().to(post_revert))
             .route("/presets", web::get().to(get_presets))
-            .route("/validate", web::post().to(post_validate)),
+            .route("/validate", web::post().to(post_validate))
+            .route("/metrics", web::get().to(diagnostics::counters))
+            .route("/macs", web::get().to(diagnostics::macs))
+            .route("/qos", web::get().to(get_qos))
+            .route("/qos", web::post().to(post_qos)),
     );
 }
 
@@ -131,6 +140,13 @@ async fn get_presets() -> HttpResponse {
              the uplink.",
             Preset::Flat {
                 second_uplink: SecondUplink::Lag,
+            },
+        ),
+        (
+            "flat-active-backup",
+            "One network with ge0 as the primary uplink and ge1 as its failover.",
+            Preset::Flat {
+                second_uplink: SecondUplink::ActiveBackup,
             },
         ),
         (
@@ -253,13 +269,47 @@ fn refuse(e: SwitchError) -> LegacyResponse {
         SwitchError::Change(_) | SwitchError::MissingBondExecutor(_) => {
             LegacyResponse::bad_request(e.to_string())
         }
-        SwitchError::NoBridge(_) | SwitchError::HandWritten(_) | SwitchError::BondExists(_) => {
+        SwitchError::QosPending
+        | SwitchError::NoBridge(_)
+        | SwitchError::HandWritten(_)
+        | SwitchError::BondExists(_) => {
             LegacyResponse::Error(actix_web::http::StatusCode::CONFLICT, e.to_string().into())
         }
         SwitchError::Command { .. } | SwitchError::Io(_) => LegacyResponse::Error(
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
             e.to_string().into(),
         ),
+    }
+}
+
+async fn get_qos() -> HttpResponse {
+    match web::block(switch_qos::view).await {
+        Ok(Ok(state)) => HttpResponse::Ok()
+            .insert_header(("Cache-Control", "no-store"))
+            .json(state),
+        Ok(Err(status)) => HttpResponse::build(status).finish(),
+        Err(_) => HttpResponse::InternalServerError().finish(),
+    }
+}
+
+async fn post_qos(
+    request: HttpRequest,
+    switch: web::Data<SwitchService>,
+    body: web::Json<switch_qos::QosRequest>,
+) -> Result<HttpResponse, LegacyResponse> {
+    let body = body.into_inner();
+    if body.action == "confirm" && from_the_board_itself(&request) {
+        return Err(LegacyResponse::forbidden(CONFIRM_FROM_THE_BOARD));
+    }
+    let action = body.action.clone();
+    match switch.change_qos(body).await.map_err(refuse)? {
+        Ok(state) => {
+            tracing::info!("switch QoS {action} by {}", actor_name(&request));
+            Ok(HttpResponse::Ok()
+                .insert_header(("Cache-Control", "no-store"))
+                .json(state))
+        }
+        Err(status) => Ok(HttpResponse::build(status).finish()),
     }
 }
 

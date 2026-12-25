@@ -85,11 +85,13 @@ pub struct SwitchView {
     /// was not confirmed* rather than *something happened*.
     pub last_revert: Option<RevertRecord>,
     pub default_window_s: u64,
+    pub link_speed_settings: bool,
 }
 
 /// Something went wrong between the state machine and the hardware.
 #[derive(Debug)]
 pub enum SwitchError {
+    QosPending,
     /// The state machine refused. Not a fault: the caller asked for something
     /// the board will not do.
     Change(ChangeError),
@@ -116,6 +118,7 @@ pub enum SwitchError {
 impl std::fmt::Display for SwitchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SwitchError::QosPending => f.write_str("A QoS trial is already pending"),
             SwitchError::Change(e) => write!(f, "{e}"),
             SwitchError::Command { command, detail } => {
                 write!(f, "`{command}` failed: {detail}")
@@ -302,7 +305,7 @@ impl SwitchService {
     /// (DHCP failing on an untagged, unfiltered bridge is enough), the VLANs
     /// are not there and the file is no evidence otherwise.
     fn kernel_drift(&self, document: &SwitchDocument) -> Option<String> {
-        if document.second_uplink == SecondUplink::Lag && !self.bond_present() {
+        if document.second_uplink.bonded() && !self.bond_present() {
             return Some(format!("{BOND} does not exist"));
         }
         match self.kernel_filtering() {
@@ -432,12 +435,11 @@ impl SwitchService {
                     );
                     // A bond0 that is already up (a hand-written bond) is not
                     // ours to create again: plan from a baseline that has it.
-                    let baseline =
-                        if document.second_uplink == SecondUplink::Lag && self.bond_present() {
-                            boot_baseline(&document)
-                        } else {
-                            Preset::flat().expand()
-                        };
+                    let baseline = if document.second_uplink.bonded() && self.bond_present() {
+                        boot_baseline(&document)
+                    } else {
+                        Preset::flat().expand()
+                    };
                     Ok((Some(baseline), true))
                 }
             }
@@ -447,6 +449,14 @@ impl SwitchService {
             // The file matches, which says `ifup` was given the right lines,
             // not that it ran them. Look at the kernel before believing it.
             let Some(why) = self.kernel_drift(&document) else {
+                if !document.link_speeds.is_empty() {
+                    let commands = super::switch_applier::link_speed_commands(
+                        &Preset::flat().expand(),
+                        &document,
+                    );
+                    drop(inner);
+                    return self.run_all_owning_turn(turn, commands, document).await;
+                }
                 inner.running = document;
                 tracing::info!(
                     "switch configuration matches {} and the kernel; heal skipped",
@@ -461,7 +471,7 @@ impl SwitchService {
             );
             // With no bond the plan has to make it; otherwise only the
             // `post-up` part is missing, which is what the file's lines are.
-            let baseline = if document.second_uplink == SecondUplink::Lag && !self.bond_present() {
+            let baseline = if document.second_uplink.bonded() && !self.bond_present() {
                 Preset::flat().expand()
             } else {
                 boot_baseline(&document)
@@ -472,7 +482,8 @@ impl SwitchService {
             return Ok(());
         }
 
-        let baseline = baseline.unwrap_or_else(|| Preset::flat().expand());
+        let mut baseline = baseline.unwrap_or_else(|| Preset::flat().expand());
+        baseline.link_speeds.clear();
         let commands = plan(&baseline, &document);
         drop(inner);
         self.run_all_owning_turn(turn, commands, document).await?;
@@ -488,7 +499,19 @@ impl SwitchService {
             pending: inner.state.pending(),
             last_revert: inner.state.last_revert().cloned(),
             default_window_s: DEFAULT_WINDOW.as_secs(),
+            link_speed_settings: true,
         }
+    }
+
+    pub(crate) async fn change_qos(
+        &self,
+        request: super::switch_qos::QosRequest,
+    ) -> Result<Result<super::switch_qos::QosState, actix_web::http::StatusCode>, SwitchError> {
+        let turn = self.switch_turn().await;
+        if self.inner.lock().await.state.pending().is_some() {
+            return Ok(Err(actix_web::http::StatusCode::CONFLICT));
+        }
+        Self::run_owning_turn(turn, move || super::switch_qos::apply(request)).await
     }
 
     /// Apply a document and start waiting to be proved right.
@@ -506,8 +529,11 @@ impl SwitchService {
         replace_hand_written: bool,
     ) -> Result<Pending, SwitchError> {
         let turn = self.switch_turn().await;
+        if super::switch_qos::busy() {
+            return Err(SwitchError::QosPending);
+        }
         self.bridge_check()?;
-        let lag = document.second_uplink == SecondUplink::Lag;
+        let lag = document.second_uplink.bonded();
         if lag && !self.bond_native() {
             return Err(SwitchError::MissingBondExecutor(
                 "LACP needs ifupdown-ng's bond executor on this image so a reboot can bring \
@@ -535,7 +561,7 @@ impl SwitchService {
         let mut inner = self.inner.lock().await;
         // A bond this daemon did not make is not one it may create again, and
         // not one a failed attempt may take down.
-        if lag && inner.running.second_uplink != SecondUplink::Lag && self.bond_present() {
+        if lag && !inner.running.second_uplink.bonded() && self.bond_present() {
             return Err(SwitchError::BondExists(
                 "bond0 already exists on this board and this daemon did not create it (a \
                  hand-written interfaces file, or an earlier run). Creating it again would fail, \
@@ -642,7 +668,7 @@ impl SwitchService {
             return;
         };
 
-        let forwarding = if document.second_uplink == SecondUplink::Lag {
+        let forwarding = if document.second_uplink.bonded() {
             is_forwarding(&self.net_class, BOND)
         } else {
             document
@@ -713,7 +739,7 @@ impl SwitchService {
             // Nothing in this document needs the file: it is applied live and
             // at boot from `switch.json`, exactly as before the file was ever
             // written by this daemon. Not ours to replace.
-            Err(HandWrittenInterfaces) if document.second_uplink != SecondUplink::Lag => {
+            Err(HandWrittenInterfaces) if !document.second_uplink.bonded() => {
                 return Ok(());
             }
             // Opt-in already happened at apply. Keep the address from the hand
@@ -901,7 +927,15 @@ fn running_from_kernel(
         return fallback.clone();
     };
     let stp = kernel_stp_in(net_class).unwrap_or(fallback.stp);
-    document_from_kernel(&vlans, filtering, stp, bond_present_in(net_class), fallback)
+    let mut document =
+        document_from_kernel(&vlans, filtering, stp, bond_present_in(net_class), fallback);
+    if document.second_uplink.bonded()
+        && std::fs::read_to_string(net_class.join(BOND).join("bonding/mode"))
+            .is_ok_and(|mode| mode.split_whitespace().next() == Some("active-backup"))
+    {
+        document.second_uplink = SecondUplink::ActiveBackup;
+    }
+    document
 }
 
 /// The bridge port state that means "this port passes frames".
