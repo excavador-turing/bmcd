@@ -10,6 +10,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **You can list, add and remove the BMC's SSH keys through the API**, at
+  `/api/bmc/access/ssh-keys`: `GET` lists them, `POST` adds one
+  (`{"key": "ssh-ed25519 AAAA... me@laptop"}`), `DELETE` removes one
+  (`{"fingerprint": "SHA256:..."}`, as `ssh-keygen -lf` prints it). These keys
+  log in as `root`. Ed25519, RSA, ECDSA 256 and the two security key types are
+  accepted. What you wrote in the file by hand stays as it is. Change the
+  factory password first. There is no web page and no `tpi` command for this
+  yet.
+
 ## [2.55.1] — 2026-12-25
 
 ### Fixed
