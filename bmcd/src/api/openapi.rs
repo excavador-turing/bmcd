@@ -363,7 +363,8 @@ fn flash_path() -> Value {
             with `length`. `type=firmware` takes the same image parameters, plus `park` and \
             `force` (see those parameters: `0` and `false` are false). A refusal is \
             `{\"response\":[{\"result\":\"…\"}]}` with status 400 (bad or conflicting \
-            parameter) or 411 (an upload without `length`).",
+            parameter), 411 (an upload without `length`) or 507 (`type=firmware` without \
+            `park`: no room to stage the image).",
         "parameters": [
             param("opt", "`set`"),
             param("type", "`flash`"),
@@ -396,6 +397,9 @@ fn flash_path() -> Value {
                      "content": { "application/json": { "schema": {} } } },
             "400": { "description": "A parameter is missing, invalid or conflicting." },
             "411": { "description": "An upload without `length`." },
+            "507": { "description": "A firmware image to install has nowhere to be staged: \
+                not enough space, or not enough memory to hold it in the RAM disk. Nothing was \
+                received and a staged update is kept. Restart the BMC or insert an SD card." },
             "default": {
                 "description": "A refusal, RFC 9457.",
                 "content": { "application/problem+json": { "schema": component_ref("Problem") } }
