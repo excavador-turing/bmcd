@@ -409,6 +409,7 @@ impl AcmeService {
         state.failures = 0;
         state.retry_at = None;
         state.last_error = None;
+        state.last_attempt = None;
         state.next_attempt = None;
         state.waiting_for_clock = false;
         self.generation.send_modify(|g| *g += 1);
