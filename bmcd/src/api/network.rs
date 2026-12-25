@@ -30,10 +30,12 @@
 
 mod diagnostics;
 
+pub(crate) use crate::app::switch_document::SwitchProposal as Proposal;
 pub(crate) use diagnostics::start_sampler;
 
 use crate::api::address::from_the_board_itself;
 use crate::api::into_legacy_response::LegacyResponse;
+use crate::app::address_service::AddressService;
 use crate::app::switch_change::{DEFAULT_WINDOW, MAX_WINDOW, MIN_WINDOW};
 use crate::app::switch_document::{
     Preset, Refusal, SecondUplink, SwitchDocument, Warning, SPLIT_MANAGEMENT_VID, SPLIT_NODE_VID,
@@ -75,14 +77,6 @@ struct PresetView {
     /// The document this preset means, port by port.
     document: SwitchDocument,
     warnings: Vec<Warning>,
-}
-
-/// What `validate` will accept: a preset to expand, or a document outright.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum Proposal {
-    Preset(Preset),
-    Document(SwitchDocument),
 }
 
 #[derive(Debug, Serialize)]
@@ -208,10 +202,7 @@ async fn post_validate(
     body: web::Json<Proposal>,
 ) -> Result<HttpResponse, LegacyResponse> {
     switch.bridge_check().map_err(refuse)?;
-    let document = match body.into_inner() {
-        Proposal::Preset(preset) => preset.expand(),
-        Proposal::Document(document) => document,
-    };
+    let document = body.into_inner().resolve(&switch.view().await.running);
 
     let refusal = document.refusal();
     let warnings = document.warnings();
@@ -259,7 +250,7 @@ const CONFIRM_FROM_THE_BOARD: &str =
 
 fn refuse(e: SwitchError) -> LegacyResponse {
     match e {
-        SwitchError::Change(_) | SwitchError::MissingBondExecutor(_) => {
+        SwitchError::Invalid(_) | SwitchError::Change(_) | SwitchError::MissingBondExecutor(_) => {
             LegacyResponse::bad_request(e.to_string())
         }
         SwitchError::QosPending
@@ -288,6 +279,7 @@ async fn get_qos() -> HttpResponse {
 async fn post_qos(
     request: HttpRequest,
     switch: web::Data<SwitchService>,
+    address: web::Data<AddressService>,
     body: web::Json<switch_qos::QosRequest>,
 ) -> Result<HttpResponse, LegacyResponse> {
     let body = body.into_inner();
@@ -295,7 +287,7 @@ async fn post_qos(
         return Err(LegacyResponse::forbidden(CONFIRM_FROM_THE_BOARD));
     }
     let action = body.action.clone();
-    match switch.change_qos(body).await.map_err(refuse)? {
+    match switch.change_qos(&address, body).await.map_err(refuse)? {
         Ok(state) => {
             tracing::info!("switch QoS {action} by {}", actor_name(&request));
             Ok(HttpResponse::Ok()
@@ -321,24 +313,13 @@ async fn put_switch(
     body: web::Json<ApplyRequest>,
 ) -> Result<HttpResponse, LegacyResponse> {
     let body = body.into_inner();
-    let document = match body.proposal {
-        Proposal::Preset(preset) => preset.expand(),
-        Proposal::Document(document) => document,
-    };
-
-    // The refusals run here too, and here they ARE a rejection. `validate`
-    // answers a question; this one is being asked to do something.
-    if let Some(refusal) = document.refusal() {
-        return Err(LegacyResponse::bad_request(refusal.reason));
-    }
-
     let window = body
         .window_s
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_WINDOW);
 
     let pending = switch
-        .apply(document, window, body.replace_hand_written)
+        .apply(body.proposal, window, body.replace_hand_written)
         .await
         .map_err(refuse)?;
 
@@ -442,9 +423,7 @@ mod tests {
         }"#;
         let proposal: Proposal =
             serde_json::from_str(json).expect("a named document is a Document");
-        let Proposal::Document(document) = proposal else {
-            panic!("a document, not a preset");
-        };
+        let document = proposal.resolve(&Preset::flat().expand());
         assert_eq!(document.names.get(&1).map(String::as_str), Some("test"));
         assert_eq!(document.names.get(&50).map(String::as_str), Some("lab"));
         // The rules ran over a parsed document. Whatever they say about the
@@ -460,10 +439,34 @@ mod tests {
             json.trim_end().trim_end_matches('}')
         );
         let apply: ApplyRequest = serde_json::from_str(&wrapped).expect("PUT reads it too");
-        let Proposal::Document(document) = apply.proposal else {
-            panic!("a document, not a preset");
-        };
+        let document = apply.proposal.resolve(&Preset::flat().expand());
         assert_eq!(document.names.len(), 2);
+    }
+
+    #[test]
+    fn validate_and_put_distinguish_omitted_speeds_from_an_explicit_reset() {
+        use crate::app::switch_document::PortId;
+        let mut running = Preset::flat().expand();
+        running.link_speeds.insert(PortId::Node1, 100);
+        for mut body in [
+            serde_json::json!({"preset": "flat"}),
+            serde_json::to_value(Preset::flat().expand()).unwrap(),
+        ] {
+            for expected in [Some(100), Some(10), None] {
+                match expected {
+                    Some(100) => {}
+                    Some(speed) => body["link_speeds"] = serde_json::json!({"node1":speed}),
+                    None => body["link_speeds"] = serde_json::json!({}),
+                }
+                let validate: Proposal = serde_json::from_value(body.clone()).unwrap();
+                let put: ApplyRequest = serde_json::from_value(body.clone()).unwrap();
+                let document = validate.resolve(&running);
+                assert_eq!(document, put.proposal.resolve(&running));
+                assert_eq!(document.link_speeds.get(&PortId::Node1).copied(), expected);
+            }
+            body["link_speeds"] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<ApplyRequest>(body).is_err());
+        }
     }
 
     /// A key that is not a VLAN id is named for what it is, not hidden

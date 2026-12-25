@@ -654,7 +654,9 @@ fn access_paths() -> Vec<(String, Value)> {
                                     or `lag`, and `bond0` in its ports when LACP is on; a \
                                     document without `second_uplink` has it inferred from its \
                                     ports and STP). The optional `link_speeds` map selects 10, 100, or 1000 Mbit/s \
-                                    for a physical port. Absent entries use autonegotiation across supported rates. \
+                                    for a physical port. Omitting the map preserves running speeds, including \
+                                    for presets. A supplied map replaces all overrides. Use `{}` to reset \
+                                    every physical port to automatic negotiation. \
                                     Also accepts `window_s` and \
                                     `replace_hand_written`. Answers **202**, not 200: the change \
                                     is on the switch but it is not yours to keep yet. Confirm \
@@ -761,7 +763,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "validateSwitchConfiguration",
                     "description": "Takes a preset or a whole document and returns the document \
                                     as the board reads it, a refusal if it has one, and any \
-                                    warnings. Changes nothing. A refusal comes back inside a 200: \
+                                    warnings. As for PUT, omitted `link_speeds` inherit the running settings \
+                                    and an empty map resets all ports to automatic. Changes nothing. A refusal comes back inside a 200: \
                                     the caller asked a question and got an answer, and did not \
                                     make a bad request.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": switch_proposal_schema(false) }}},
@@ -836,7 +839,7 @@ fn access_paths() -> Vec<(String, Value)> {
                         "200": { "description": "QoS state after the change." },
                         "400": { "description": "Invalid policy or trial ID." },
                         "403": { "description": "Confirmation came from the board itself." },
-                        "409": { "description": "A switch or QoS trial is already pending, or the driver rejected the write." },
+                        "409": { "description": "An address, switch or QoS trial is already pending, or the driver rejected the write. Reverting QoS remains available during other trials." },
                         "501": { "description": "The driver has no QoS control." },
                         "503": { "description": "QoS is temporarily unreadable." },
                         "default": legacy
@@ -922,7 +925,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     })}}},
                     "responses": {
                         "202": { "description": "Applied, and waiting: token, applied_at, window_s." },
-                        "409": { "description": "There is no br0 to change, or the interfaces file was written by hand and replace_hand_written was not sent. Nothing was changed.",
+                        "409": { "description": "A QoS trial is pending, there is no br0 to change, or the interfaces file was written by hand and replace_hand_written was not sent. Nothing was changed.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
                         "default": legacy
                     }

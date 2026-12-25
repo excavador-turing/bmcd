@@ -49,7 +49,7 @@ use crate::app::switch_applier::{
 use crate::app::switch_change::{
     ChangeError, Effect, Pending, RevertRecord, SwitchState, DEFAULT_WINDOW,
 };
-use crate::app::switch_document::{PortId, Preset, SecondUplink, SwitchDocument};
+use crate::app::switch_document::{PortId, Preset, SecondUplink, SwitchDocument, SwitchProposal};
 use crate::app::switch_interfaces::{
     address_for_rewrite, bond_executor_in, bond_executor_paths, boot_baseline, render_with,
     switch_from_header, with_interfaces_lock, write_interfaces_with, HandWrittenInterfaces,
@@ -92,6 +92,7 @@ pub struct SwitchView {
 /// Something went wrong between the state machine and the hardware.
 #[derive(Debug)]
 pub enum SwitchError {
+    Invalid(String),
     QosPending,
     /// The state machine refused. Not a fault: the caller asked for something
     /// the board will not do.
@@ -120,6 +121,7 @@ impl std::fmt::Display for SwitchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SwitchError::QosPending => f.write_str("A QoS trial is already pending"),
+            SwitchError::Invalid(reason) => f.write_str(reason),
             SwitchError::Change(e) => write!(f, "{e}"),
             SwitchError::Command { command, detail } => {
                 write!(f, "`{command}` failed: {detail}")
@@ -502,13 +504,28 @@ impl SwitchService {
 
     pub(crate) async fn change_qos(
         &self,
+        address: &crate::app::address_service::AddressService,
         request: super::switch_qos::QosRequest,
     ) -> Result<Result<super::switch_qos::QosState, actix_web::http::StatusCode>, SwitchError> {
         let turn = self.switch_turn().await;
-        if self.inner.lock().await.state.pending().is_some() {
-            return Ok(Err(actix_web::http::StatusCode::CONFLICT));
-        }
-        Self::run_owning_turn(turn, move || super::switch_qos::apply(request)).await
+        // Keep recovery available even if a trial became visible again
+        // after a transient sysfs read error.
+        let guard = if request.action == "revert" {
+            None
+        } else {
+            if self.inner.lock().await.state.pending().is_some() {
+                return Ok(Err(actix_web::http::StatusCode::CONFLICT));
+            }
+            let Some(guard) = address.reserve_for_qos().await else {
+                return Ok(Err(actix_web::http::StatusCode::CONFLICT));
+            };
+            Some(guard)
+        };
+        Self::run_owning_turn(turn, move || {
+            let _guard = guard;
+            super::switch_qos::apply(request)
+        })
+        .await
     }
 
     /// Apply a document and start waiting to be proved right.
@@ -521,11 +538,17 @@ impl SwitchService {
     /// then a decision, and `replace_hand_written` is how the request makes it.
     pub async fn apply(
         &self,
-        document: SwitchDocument,
+        proposal: impl Into<SwitchProposal>,
         window: Duration,
         replace_hand_written: bool,
     ) -> Result<Pending, SwitchError> {
         let turn = self.switch_turn().await;
+        // Resolve omissions after acquiring the turn. A preceding apply or
+        // revert may have changed the speeds while this request was waiting.
+        let document = proposal.into().resolve(&self.inner.lock().await.running);
+        if let Some(refusal) = document.refusal() {
+            return Err(SwitchError::Invalid(refusal.reason));
+        }
         if super::switch_qos::busy() {
             return Err(SwitchError::QosPending);
         }
@@ -1385,6 +1408,43 @@ mod tests {
     }
 
     // ---- boot heal --------------------------------------------------------
+
+    #[tokio::test]
+    async fn legacy_saves_preserve_speeds_and_validate_the_resulting_lacp_pair() {
+        let mut saved = Preset::flat().expand();
+        saved.link_speeds.insert(PortId::Ge0, 100);
+        let rig = booted("legacy-speeds", &saved, false, false);
+        rig.exec.set_vlans(&show_vlans_json(&saved));
+        rig.service.boot_apply().await.unwrap();
+        rig.exec.forget();
+        let lag: SwitchProposal =
+            serde_json::from_str(r#"{"preset":"flat","second_uplink":"lag"}"#).unwrap();
+        assert!(matches!(
+            rig.service.apply(lag, DEFAULT_WINDOW, false).await,
+            Err(SwitchError::Invalid(_))
+        ));
+        let mut legacy = Preset::flat().expand();
+        legacy.names.insert(1, "LAN".into());
+        let proposal: SwitchProposal =
+            serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
+        let pending = rig
+            .service
+            .apply(proposal, DEFAULT_WINDOW, false)
+            .await
+            .unwrap();
+        rig.service.confirm(&pending.token).await.unwrap();
+        let stored = SwitchDocument::from_json_slice(&std::fs::read(&rig.switch).unwrap()).unwrap();
+        assert_eq!(stored.link_speeds, saved.link_speeds);
+        assert_eq!(stored.names, legacy.names);
+        assert!(rig.exec.ran().is_empty());
+        let clear: SwitchProposal =
+            serde_json::from_str(r#"{"preset":"flat","link_speeds":{}}"#).unwrap();
+        rig.service
+            .apply(clear, DEFAULT_WINDOW, false)
+            .await
+            .unwrap();
+        assert_eq!(rig.exec.ran(), ["switch-link-speed ge0 auto"]);
+    }
 
     #[tokio::test]
     async fn failed_boot_speed_keeps_the_vlan_layout_for_the_next_revert() {

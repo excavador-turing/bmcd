@@ -307,6 +307,53 @@ pub enum SecondUplink {
     Lag,
 }
 
+/// A request may come from a client that predates PHY controls. Keep the
+/// distinction between an omitted map and an explicit reset at the API boundary.
+/// Persisted documents remain complete snapshots, independent of running state.
+#[derive(Debug, Deserialize)]
+pub struct SwitchProposal {
+    #[serde(default, deserialize_with = "supplied_speeds")]
+    link_speeds: Option<BTreeMap<PortId, u16>>,
+    #[serde(flatten)]
+    layout: Layout,
+}
+
+// Reject null just like other non-map values. Only omission means "keep".
+fn supplied_speeds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<PortId, u16>>, D::Error> {
+    BTreeMap::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Layout {
+    Preset(Preset),
+    Document(SwitchDocument),
+}
+
+impl SwitchProposal {
+    pub fn resolve(self, running: &SwitchDocument) -> SwitchDocument {
+        let mut document = match self.layout {
+            Layout::Preset(preset) => preset.expand(),
+            Layout::Document(document) => document,
+        };
+        document.link_speeds = self
+            .link_speeds
+            .unwrap_or_else(|| running.link_speeds.clone());
+        document
+    }
+}
+
+impl From<SwitchDocument> for SwitchProposal {
+    fn from(mut document: SwitchDocument) -> Self {
+        Self {
+            link_speeds: Some(std::mem::take(&mut document.link_speeds)),
+            layout: Layout::Document(document),
+        }
+    }
+}
+
 /// A named document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "preset", rename_all = "lowercase")]
