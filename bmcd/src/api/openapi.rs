@@ -701,7 +701,8 @@ fn access_paths() -> Vec<(String, Value)> {
                 "operationId": "getSwitchMetrics",
                 "responses": {
                     "200": { "description": "Counters and per-port RX/TX history in Mbit/s, keyed by port." },
-                    "503": { "description": "No fresh sample is available." }
+                    "503": { "description": "No fresh sample is available." },
+                    "default": legacy
                 }
             }}),
         ),
@@ -712,7 +713,8 @@ fn access_paths() -> Vec<(String, Value)> {
                 "operationId": "getSwitchMacs",
                 "responses": {
                     "200": { "description": "Entries with port, MAC address and optional VLAN ID." },
-                    "503": { "description": "The bridge forwarding database could not be read." }
+                    "503": { "description": "The bridge forwarding database could not be read." },
+                    "default": legacy
                 }
             }}),
         ),
@@ -724,13 +726,17 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "getSwitchQos",
                     "responses": {
                         "200": { "description": "Current QoS state, including whether the driver supports QoS." },
-                        "503": { "description": "QoS is temporarily unreadable." }
+                        "503": { "description": "QoS is temporarily unreadable." },
+                        "default": legacy
                     }
                 },
                 "post": {
                     "summary": "Test, confirm, or revert a switch QoS policy",
                     "operationId": "changeSwitchQos",
-                    "description": "A test supplies all six ports in node1–node4, ge0, ge1 order. Rates are                                     integer kbit/s (zero means unlimited), and priority is 0–7. The driver                                     rolls back the trial after 120 seconds. Confirm or revert must send                                     the pending ID. Confirm from another machine to persist the policy.",
+                    "description": "A test supplies all six ports in node1–node4, ge0, ge1 order. Rates are \
+                                    integer kbit/s (zero means unlimited), and priority is 0–7. The driver \
+                                    rolls back the trial after 120 seconds. Confirm or revert must send \
+                                    the pending ID. Confirm from another machine to persist the policy.",
                     "requestBody": { "required": true, "content": { "application/json": {
                         "schema": { "type": "object", "required": ["action"], "properties": {
                             "action": { "type": "string", "enum": ["test", "confirm", "revert"] },
@@ -752,7 +758,8 @@ fn access_paths() -> Vec<(String, Value)> {
                         "403": { "description": "Confirmation came from the board itself." },
                         "409": { "description": "A switch or QoS trial is already pending, or the driver rejected the write." },
                         "501": { "description": "The driver has no QoS control." },
-                        "503": { "description": "QoS is temporarily unreadable." }
+                        "503": { "description": "QoS is temporarily unreadable." },
+                        "default": legacy
                     }
                 }
             }),
@@ -1452,6 +1459,10 @@ mod tests {
         ("/api/bmc/network/switch", "put"),
         ("/api/bmc/network/switch/confirm", "post"),
         ("/api/bmc/network/switch/revert", "post"),
+        ("/api/bmc/network/switch/metrics", "get"),
+        ("/api/bmc/network/switch/macs", "get"),
+        ("/api/bmc/network/switch/qos", "get"),
+        ("/api/bmc/network/switch/qos", "post"),
         ("/api/bmc/network/address", "get"),
         ("/api/bmc/network/address", "put"),
         ("/api/bmc/network/address/confirm", "post"),
