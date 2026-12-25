@@ -155,6 +155,12 @@ struct Tracking {
     synchronised: Option<bool>,
 }
 
+/// `MemAvailable` right now, in bytes, or `None` when it cannot be read.
+pub(crate) fn available_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string(Path::new(PROC).join("meminfo")).ok()?;
+    meminfo_bytes(&meminfo, "MemAvailable")
+}
+
 /// Reads the board's condition. Every source is optional and every absent one
 /// is reported as absent: an older kernel without `MemAvailable`, a board
 /// without UBI, a board without an RTC and a board without chrony all answer

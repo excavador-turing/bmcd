@@ -35,7 +35,7 @@ it is wrong.
 | **`type=update_check` reports whether a newer release exists** | Answered by `tpi-selfupdate --check --json`, so the interface and the updater cannot disagree about what an upgrade would install |
 | **HTTP/2 is refused rather than downgraded after the parser ran** | `curl --http2` negotiates HTTP/1.1. It previously answered `HTTP/2 401` -- the request had been through the h2 stack before authentication rejected it |
 | **A serial console per module over a websocket** | A browser cannot set `Authorization` on a WS handshake, so the token rides the subprotocol, the pattern Kubernetes uses |
-| **Firmware uploads are staged on disk, not in a 58 MB RAM disk** | Prefers `/mnt/sdcard`, then `/mnt/overlay`, then `/tmp` -- the first that is a real mount with room |
+| **Firmware uploads are staged on disk, not in a 58 MB RAM disk** | Prefers `/mnt/sdcard`, then `/mnt/overlay`, then `/tmp` -- the first that is a real mount with room; `/tmp` also needs the memory, else the request is refused |
 | **New API types**: `network`, `thermal`, `firmware_slots`, `health`, `metrics_token`, `update_check` | All answering on the board |
 
 

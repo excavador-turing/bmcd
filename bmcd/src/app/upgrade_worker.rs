@@ -19,6 +19,7 @@ use crate::utils::WriteMonitor;
 use anyhow::{bail, Context};
 use crc::{Crc, CRC_64_REDIS};
 use humansize::{format_size, DECIMAL};
+use nix::sys::statfs::{statfs, FsType, TMPFS_MAGIC};
 use nix::sys::statvfs::{statvfs, FsFlags};
 use std::io::{Error, ErrorKind};
 use std::os::unix::fs::MetadataExt;
@@ -48,8 +49,14 @@ use tokio_util::sync::CancellationToken;
 /// * `/tmp` is a tmpfs, which is RAM. The BMC has 116MB of it in total and the
 ///   tmpfs is capped at 58MB, so staging a 38MiB image here got the daemon
 ///   killed halfway through the copy. It stays last in the list because it is
-///   the only writable place left when nothing else is mounted.
+///   the only writable place left when nothing else is mounted, and it is used
+///   only when [`RAM_STAGING_MARGIN`] of memory would be left over.
 const UPGRADE_STAGING_DIRS: [&str; 3] = ["/mnt/sdcard", "/mnt/overlay", "/tmp"];
+/// Memory that must stay available beyond an image staged in a RAM disk, for
+/// the daemon, `osupdate` and the rest of the board. There is no swap.
+const RAM_STAGING_MARGIN: u64 = 16 * 1024 * 1024;
+/// `statfs` type of a ramfs, which `nix` has no constant for.
+const RAMFS_MAGIC: u32 = 0x8584_58f6;
 
 /// Widens a `statvfs` count to `u64`.
 ///
@@ -378,7 +385,9 @@ impl UpgradeWorker {
         let source = self.data_transfer.reader().await?;
         tracing::info!("start firmware upgrade {}", file_name.to_string_lossy());
 
-        let staging_dir = select_staging_dir(image_size);
+        // Asked again here: the request checked before any byte was sent, and
+        // memory and space can have changed since.
+        let staging_dir = select_staging_dir(image_size)?;
         let mut os_update_img = staging_dir.clone();
         os_update_img.push(&file_name);
 
@@ -549,62 +558,142 @@ fn staged_note(file_name: &str, running: Option<&str>) -> String {
     note
 }
 
-/// Selects the directory to stage a firmware image in. Returns the first entry
-/// of [`UPGRADE_STAGING_DIRS`] that is a mount point of its own, is mounted
-/// read-write, and has room for `image_size` bytes. When none of them
-/// qualifies it falls back to `/tmp`, which is where every image was staged
-/// before this function existed.
-fn select_staging_dir(image_size: u64) -> PathBuf {
-    for candidate in UPGRADE_STAGING_DIRS {
-        let path = Path::new(candidate);
+/// What [`choose_staging_dir`] needs to know about one staging location.
+#[derive(Debug, Clone, Copy)]
+struct StagingCandidate {
+    path: &'static str,
+    mounted: bool,
+    read_only: bool,
+    ram_disk: bool,
+    free: u64,
+}
 
-        if !is_mounted_or_false(path) {
-            tracing::debug!("staging: {} is not a mount point", candidate);
-            continue;
-        }
+/// Why no location can take the image. The text is what the client is told.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub(crate) enum StagingRefusal {
+    #[error(
+        "not enough memory to stage the image: holding it in RAM needs {} and {} is available. \
+         Restart the BMC to free memory, or insert an SD card, and try again",
+        format_size(*needed, DECIMAL),
+        format_size(*available, DECIMAL)
+    )]
+    Memory { needed: u64, available: u64 },
+    #[error(
+        "cannot tell how much memory is available, so the image ({}) is not staged in RAM. \
+         Restart the BMC, or insert an SD card, and try again",
+        format_size(*image_size, DECIMAL)
+    )]
+    UnknownMemory { image_size: u64 },
+    #[error(
+        "not enough space to stage the image: it needs {} and the most free in any writable \
+         location is {}. Restart the BMC to clear its RAM disk, or insert an SD card with \
+         enough free space, and try again",
+        format_size(*needed, DECIMAL),
+        format_size(*free, DECIMAL)
+    )]
+    Space { needed: u64, free: u64 },
+}
 
-        let stat = match statvfs(path) {
-            Ok(stat) => stat,
-            Err(e) => {
-                tracing::debug!("staging: cannot stat {}: {}", candidate, e);
-                continue;
-            }
-        };
-
-        if stat.flags().contains(FsFlags::ST_RDONLY) {
-            tracing::debug!("staging: {} is mounted read-only", candidate);
-            continue;
-        }
-
-        let free = stat.blocks_free() as u64 * stat.fragment_size() as u64;
-        if free < image_size {
-            tracing::debug!(
-                "staging: {} has {} free, the image needs {}",
-                candidate,
-                format_size(free, DECIMAL),
-                format_size(image_size, DECIMAL)
-            );
-            continue;
-        }
-
-        tracing::info!(
-            "staging firmware image in {}/{}: first of {:?} that is a writable mount with room for it ({} free, image is {})",
-            candidate,
-            UPGRADE_DIR_NAME,
-            UPGRADE_STAGING_DIRS,
-            format_size(free, DECIMAL),
-            format_size(image_size, DECIMAL)
-        );
-        return path.join(UPGRADE_DIR_NAME);
+/// The first candidate, in the order given, that is a writable mount with room
+/// for the image. A RAM disk also needs the image plus
+/// [`RAM_STAGING_MARGIN`] of `available` memory: its free space says nothing
+/// about whether the memory behind it is there.
+///
+/// Memory that cannot be read (`None`) rules a RAM disk out. A refusal costs a
+/// retry; a wrong yes gets the daemon killed, and nothing restarts it.
+///
+/// When none of the candidates is a mount point at all, which does not happen
+/// on a board (`/tmp` is always mounted) but does on a developer's machine,
+/// the answer is `/tmp` as it always was.
+fn choose_staging_dir(
+    candidates: &[StagingCandidate],
+    image_size: u64,
+    available: Option<u64>,
+) -> Result<&'static str, StagingRefusal> {
+    if candidates.iter().all(|c| !c.mounted) {
+        return Ok("/tmp");
     }
 
-    tracing::info!(
-        "staging firmware image in /tmp/{}: none of {:?} is a writable mount with room for {}, falling back to the RAM disk",
-        UPGRADE_DIR_NAME,
-        UPGRADE_STAGING_DIRS,
-        format_size(image_size, DECIMAL)
-    );
-    PathBuf::from("/tmp").join(UPGRADE_DIR_NAME)
+    let needed_memory = image_size.saturating_add(RAM_STAGING_MARGIN);
+    let mut most_free = 0;
+    let mut short_of_memory = false;
+    for c in candidates.iter().filter(|c| c.mounted && !c.read_only) {
+        most_free = most_free.max(c.free);
+        if c.free < image_size {
+            continue;
+        }
+        if c.ram_disk && !available.is_some_and(|available| available >= needed_memory) {
+            short_of_memory = true;
+            continue;
+        }
+        return Ok(c.path);
+    }
+
+    Err(match (short_of_memory, available) {
+        (true, Some(available)) => StagingRefusal::Memory {
+            needed: needed_memory,
+            available,
+        },
+        (true, None) => StagingRefusal::UnknownMemory { image_size },
+        (false, _) => StagingRefusal::Space {
+            needed: image_size,
+            free: most_free,
+        },
+    })
+}
+
+/// Reads the facts [`choose_staging_dir`] decides on. A location that cannot
+/// be examined is reported as one that cannot be written.
+fn staging_candidate(path: &'static str) -> StagingCandidate {
+    let mut candidate = StagingCandidate {
+        path,
+        mounted: is_mounted_or_false(Path::new(path)),
+        read_only: true,
+        ram_disk: false,
+        free: 0,
+    };
+    if !candidate.mounted {
+        return candidate;
+    }
+
+    match (statvfs(path), statfs(path)) {
+        (Ok(stat), Ok(fs)) => {
+            let kind = fs.filesystem_type();
+            let ramfs = kind == FsType(RAMFS_MAGIC as _);
+            candidate.read_only = stat.flags().contains(FsFlags::ST_RDONLY);
+            candidate.ram_disk = ramfs || kind == TMPFS_MAGIC;
+            // A ramfs reports no blocks at all; only memory limits it.
+            candidate.free = if ramfs {
+                u64::MAX
+            } else {
+                widen(stat.blocks_free()) * widen(stat.fragment_size())
+            };
+        }
+        (Err(e), _) | (_, Err(e)) => tracing::warn!("staging: cannot stat {path}: {e}"),
+    }
+    candidate
+}
+
+/// Selects the directory to stage a firmware image of `image_size` bytes in:
+/// see [`choose_staging_dir`] for the rule.
+fn select_staging_dir(image_size: u64) -> Result<PathBuf, StagingRefusal> {
+    let candidates = UPGRADE_STAGING_DIRS.map(staging_candidate);
+    let available = crate::app::health_info::available_memory();
+    let chosen = choose_staging_dir(&candidates, image_size, available);
+    match &chosen {
+        Ok(dir) => tracing::info!(
+            "staging firmware image ({}) in {dir}/{UPGRADE_DIR_NAME}",
+            format_size(image_size, DECIMAL)
+        ),
+        Err(e) => tracing::warn!("staging refused: {e} ({candidates:?})"),
+    }
+    Ok(Path::new(chosen?).join(UPGRADE_DIR_NAME))
+}
+
+/// Whether an image of `image_size` bytes can be staged now. Asked before a
+/// transfer starts, so the refusal comes before the image is sent.
+pub(crate) fn check_staging_room(image_size: u64) -> Result<(), StagingRefusal> {
+    select_staging_dir(image_size).map(drop)
 }
 
 /// True when `path` is the root of a mount, i.e. its device id differs from the
@@ -726,14 +815,105 @@ mod test {
         assert_eq!(is_mount_point(&dir.path().join("absent")).ok(), Some(false));
     }
 
+    const MIB: u64 = 1024 * 1024;
+
+    /// SD card, overlay and `/tmp`, all mounted and writable, with the free
+    /// space given in MiB.
+    fn candidates(sdcard: u64, overlay: u64, tmp: u64) -> [StagingCandidate; 3] {
+        let one = |path, ram_disk, free: u64| StagingCandidate {
+            path,
+            mounted: true,
+            read_only: false,
+            ram_disk,
+            free: free * MIB,
+        };
+        [
+            one("/mnt/sdcard", false, sdcard),
+            one("/mnt/overlay", false, overlay),
+            one("/tmp", true, tmp),
+        ]
+    }
+
     #[test]
-    fn staging_dir_falls_back_to_tmp() {
-        // no filesystem has room for this, so every candidate is skipped and
-        // the historic location is returned.
+    fn the_sd_card_wins_and_needs_no_memory() {
+        let all = candidates(1000, 100, 58);
+        assert_eq!(choose_staging_dir(&all, 36 * MIB, None), Ok("/mnt/sdcard"));
+    }
+
+    #[test]
+    fn an_unmounted_or_read_only_location_is_skipped() {
+        let mut all = candidates(1000, 100, 58);
+        all[0].mounted = false;
+        all[1].read_only = true;
         assert_eq!(
-            select_staging_dir(u64::MAX),
-            PathBuf::from("/tmp/os_upgrade")
+            choose_staging_dir(&all, 36 * MIB, Some(80 * MIB)),
+            Ok("/tmp")
         );
+    }
+
+    #[test]
+    fn a_ram_disk_is_used_when_the_memory_is_there() {
+        let mut all = candidates(0, 29, 58);
+        all[0].mounted = false;
+        assert_eq!(
+            choose_staging_dir(&all, 36 * MIB, Some(80 * MIB)),
+            Ok("/tmp")
+        );
+    }
+
+    #[test]
+    fn a_ram_disk_needs_the_image_and_the_margin_exactly() {
+        let all = candidates(0, 0, 58);
+        let limit = 36 * MIB + RAM_STAGING_MARGIN;
+        assert_eq!(choose_staging_dir(&all, 36 * MIB, Some(limit)), Ok("/tmp"));
+        let refused = choose_staging_dir(&all, 36 * MIB, Some(limit - 1)).unwrap_err();
+        assert_eq!(
+            refused,
+            StagingRefusal::Memory {
+                needed: limit,
+                available: limit - 1
+            }
+        );
+        let message = refused.to_string();
+        assert!(message.contains("not enough memory"), "{message}");
+        assert!(message.contains("Restart the BMC"), "{message}");
+        assert!(message.contains("SD card"), "{message}");
+    }
+
+    #[test]
+    fn unreadable_memory_rules_out_the_ram_disk() {
+        let all = candidates(0, 0, 58);
+        assert_eq!(
+            choose_staging_dir(&all, 36 * MIB, None),
+            Err(StagingRefusal::UnknownMemory {
+                image_size: 36 * MIB
+            })
+        );
+    }
+
+    #[test]
+    fn no_space_anywhere_names_the_space() {
+        let all = candidates(10, 29, 20);
+        let refused = choose_staging_dir(&all, 36 * MIB, Some(100 * MIB)).unwrap_err();
+        assert_eq!(
+            refused,
+            StagingRefusal::Space {
+                needed: 36 * MIB,
+                free: 29 * MIB
+            }
+        );
+        let message = refused.to_string();
+        assert!(message.contains("not enough space"), "{message}");
+        assert!(message.contains("SD card"), "{message}");
+    }
+
+    #[test]
+    fn with_nothing_mounted_at_all_tmp_is_used_as_before() {
+        let mut all = candidates(0, 0, 0);
+        for candidate in &mut all {
+            candidate.mounted = false;
+        }
+        assert_eq!(choose_staging_dir(&all, 36 * MIB, None), Ok("/tmp"));
     }
 
     #[tokio::test]

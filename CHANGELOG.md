@@ -10,6 +10,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A firmware upload no longer fills the memory until the daemon is killed.**
+  This mattered on a board with no SD card and too little room on the overlay,
+  such as a v2.4 board: the image was staged in the RAM disk even when the
+  memory for it was not there, and nothing restarted the daemon. The RAM disk
+  is now used only if the image and 16 MiB more are available. When no place
+  can take the image, the request is refused with 507 before the image is
+  sent, and says to restart the BMC or insert an SD card. This covers
+  installing an upload, a URL or a file, not `tpi install` by version.
+
 ## [2.55.0] — 2026-12-24
 
 Thank you, Ayuei ([@Ayuei](https://github.com/Ayuei)), for the

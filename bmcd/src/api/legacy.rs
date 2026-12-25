@@ -31,6 +31,7 @@ use crate::app::thermal_info::get_thermal_state;
 use crate::app::transfer_action::InitializeTransfer;
 use crate::app::transfer_action::UpgradeCommand;
 use crate::app::update_check;
+use crate::app::upgrade_worker::{check_staging_room, StagingRefusal};
 use crate::authentication::authentication_context::Actor;
 use crate::hal::{NodeId, UsbMode, UsbRoute};
 use crate::serial_service::serial::SerialConnections;
@@ -1637,10 +1638,11 @@ async fn handle_transfer_request(
             // with an unknown `skip_crc`, `local` or `sdcard` must be a 400
             // that leaves the staged update in place, not a cancel followed
             // by the refusal.
-            let force = flag(&query, "force")?;
+            flag(&query, "force")?;
             flag(&query, "skip_crc")?;
             local_and_sdcard(&query)?;
-            unstage_for_force(&lock, force).await?;
+            // The cancel itself comes below, once the new image is known to
+            // have somewhere to go.
             (
                 "firmware upgrade service".to_string(),
                 UpgradeCommand::OsUpgrade(lock),
@@ -1661,6 +1663,12 @@ async fn handle_transfer_request(
     };
 
     let data_transfer = create_data_transfer(&query).await?;
+    if let UpgradeCommand::OsUpgrade(lock) = &upgrade_command {
+        // Refused here, before the image is sent, and before `force` cancels
+        // a staged update that could then not be replaced.
+        check_staging_room(data_transfer.size()?).map_err(staging_refusal)?;
+        unstage_for_force(lock, flag(&query, "force")?).await?;
+    }
     let do_crc = !flag(&query, "skip_crc")?;
     let transfer_request =
         InitializeTransfer::new(process_name, upgrade_command, data_transfer, do_crc);
@@ -1676,6 +1684,12 @@ async fn handle_transfer_request(
     };
     let json = json!({"handle": handle});
     Ok(json.to_string())
+}
+
+/// An image with nowhere to be staged is a 507: the request is well formed,
+/// and the board has to be given room first.
+fn staging_refusal(refusal: StagingRefusal) -> LegacyResponse {
+    LegacyResponse::Error(StatusCode::INSUFFICIENT_STORAGE, refusal.to_string().into())
 }
 
 /// `local` and `sdcard` as [`flag`] reads them. Both set is the same 400
