@@ -14,7 +14,12 @@ default:
     @just --list
 
 # Everything CI checks, in CI's order — run before opening a pull request
-check: fmt clippy build test clippy-stubbed test-stubbed
+check: fmt clippy build test clippy-stubbed test-stubbed crypto
+
+# OpenSSL is the only cryptography this daemon ships. A dependency that brings
+# in a second stack (often through a default feature) fails here.
+crypto:
+    graph=$(cargo tree --workspace --locked -e normal --target all --prefix none) && ! printf '%s\n' "$graph" | grep -E '^(ring|rustls|aws-lc-rs|aws-lc-sys) v'
 
 # Formatting, as CI checks it
 fmt:

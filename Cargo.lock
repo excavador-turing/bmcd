@@ -600,9 +600,12 @@ dependencies = [
  "futures",
  "gpiod",
  "hex",
+ "http 1.5.0",
+ "http-body-util",
  "humansize",
  "if-addrs",
  "inotify",
+ "instant-acme",
  "jsonschema",
  "nix 0.29.0",
  "openssl",
@@ -613,6 +616,7 @@ dependencies = [
  "rockfile",
  "rockusb",
  "rusb",
+ "rustls-pki-types",
  "rustpiboot",
  "schemars 1.2.3",
  "serde",
@@ -1978,6 +1982,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.9.0"
+source = "git+https://github.com/djc/instant-acme?rev=31a938ae90c88587fa5ecc7987aeb1203d7de2d1#31a938ae90c88587fa5ecc7987aeb1203d7de2d1"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "http 1.5.0",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

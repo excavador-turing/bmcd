@@ -55,19 +55,29 @@ evdev = { version = "0.13.0", features = ["tokio"] }
 futures = "0.3.31"
 gpiod = { version = "0.3.0" }
 hex = "0.4.3"
+# The request and response types that instant-acme's HTTP client trait speaks.
+# `actix_web::http` is the older 0.2 line.
+http = "1"
+http-body-util = "0.1"
 humansize = "2.1.3"
 if-addrs = "0.13.3"
 inotify = "0.11.0"
+# ACME (RFC 8555). From git until 0.9.0 is on crates.io: only the unreleased
+# version lets the crypto and the HTTP client be ours. No default features, so
+# it brings no aws-lc-rs, ring or rustls: see `app/acme/provider.rs`.
+instant-acme = { git = "https://github.com/djc/instant-acme", rev = "31a938ae90c88587fa5ecc7987aeb1203d7de2d1", default-features = false }
 nix = { version = "0.29.0", features = ["fs", "feature", "signal", "term", "time"] }
 openssl = "0.10.70"
 pin-project = "1.1.9"
 pwhash = "1.0.0"
 rand = "0.9.0"
-reqwest = { version = "0.12.12", features = ["stream"] }
+reqwest = { version = "0.12.12", features = ["stream", "native-tls"] }
 rockfile = { version = "0.1.2" }
 rockusb = { version = "0.4.0", features = ["libusb"] }
 rusb = "0.9.4"
 rustpiboot = "0.3.0"
+# The key type in instant-acme's provider trait. Types only, not rustls.
+rustls-pki-types = "1"
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.138"
 serde_with = "3.12.0"
@@ -81,6 +91,7 @@ tokio = { version = "1.43.0", features = [
     "macros",
     "io-util",
     "net",
+    "sync",
 ] }
 tokio-serial = { version = "5.4.5", features = ["rt", "codec"] }
 tokio-stream = { version = "0.1.17", features = ["sync"] }

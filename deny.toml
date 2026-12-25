@@ -28,6 +28,14 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# One git dependency, and no other: instant-acme, until the version with a
+# pluggable crypto provider is on crates.io. bmcd/Cargo.toml pins the commit.
+[sources]
+unknown-git = "deny"
+unknown-registry = "deny"
+required-git-spec = "rev"
+allow-git = ["https://github.com/djc/instant-acme"]
+
 [[licenses.clarify]]
 crate = "ring"
 expression = "MIT AND ISC AND OpenSSL"
