@@ -56,7 +56,7 @@ use openssl::{
     asn1::Asn1Time,
     nid::Nid,
     pkey::{Id, PKey, Private},
-    ssl::{select_next_proto, AlpnError, SniError, SslAcceptor, SslMethod, SslVerifyMode},
+    ssl::{select_next_proto, AlpnError, SniError, SslAcceptor, SslVerifyMode},
     x509::{X509VerifyResult, X509},
 };
 use std::{
@@ -659,8 +659,7 @@ fn load_tls_config(
     // complete a handshake. Under TLS 1.3 the certificate curve is governed
     // by `signature_algorithms`. See
     // `a_client_with_envoys_default_curves_can_reach_a_p384_certificate`.
-    let mut tls = SslAcceptor::mozilla_modern_v5(SslMethod::tls())?;
-
+    //
     // The pair is NOT set on the builder. It lives in the store, and every
     // new connection is handed whatever is in there at the time -- which is
     // what makes installing a certificate something other than a restart.
@@ -669,8 +668,7 @@ fn load_tls_config(
     // internal checks, so the current pair is set here as well; the callback
     // below overrides it per connection. Both come from the same read, so a
     // board that never installs anything behaves exactly as before.
-    tls.set_private_key(&private_key)?;
-    tls.set_certificate(&cert)?;
+    let mut tls = tls_store::acceptor_builder(&private_key, &cert)?;
 
     let store = tls_store::ServedCertificate::new(tls_store::Served {
         key: private_key,
@@ -808,7 +806,7 @@ mod tests {
     use openssl::ec::{EcGroup, EcKey};
     use openssl::hash::MessageDigest;
     use openssl::rsa::Rsa;
-    use openssl::ssl::{SslConnector, SslVerifyMode, SslVersion};
+    use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
     use openssl::x509::X509Builder;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};

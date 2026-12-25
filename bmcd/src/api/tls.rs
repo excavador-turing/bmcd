@@ -351,7 +351,7 @@ async fn validate(upload: &CertificateUpload) -> Result<(PKey<Private>, X509, Ve
     let key = PKey::private_key_from_pem(upload.private_key.as_bytes())
         .map_err(|e| format!("not a PEM private key: {e}"))?;
 
-    check_certificate(&leaf, &key, 0).await?;
+    check_certificate(&leaf, &key, &chain, 0).await?;
 
     Ok((key, leaf, chain))
 }
@@ -361,6 +361,7 @@ async fn validate(upload: &CertificateUpload) -> Result<(PKey<Private>, X509, Ve
 pub(crate) async fn check_certificate(
     leaf: &X509,
     key: &PKey<Private>,
+    chain: &[X509],
     leeway_secs: i64,
 ) -> Result<(), String> {
     let cert_key = leaf
@@ -393,6 +394,10 @@ pub(crate) async fn check_certificate(
                 .to_string(),
         );
     }
+
+    // Stored, such a pair would end every handshake and stop the next start.
+    crate::tls_store::check_loadable(key, leaf, chain)
+        .map_err(|e| format!("the certificate cannot be served: {e}"))?;
 
     let board = board_names().await;
     let asserted = names_in(leaf);
@@ -549,6 +554,8 @@ mod tests {
         /// `None` leaves the extension out entirely, which means
         /// unrestricted.
         usages: Option<&'static [&'static str]>,
+        /// Signed with SHA-1, which OpenSSL will not serve.
+        sha1: bool,
     }
 
     impl Default for Fixture {
@@ -559,6 +566,7 @@ mod tests {
                 starts_in: Some(0),
                 lasts_days: 30,
                 usages: Some(&["serverAuth"]),
+                sha1: false,
             }
         }
     }
@@ -624,7 +632,20 @@ mod tests {
             builder.append_extension(eku).expect("append eku");
         }
 
-        builder.sign(&key, MessageDigest::sha384()).expect("sign");
+        if fixture.sha1 {
+            // By another issuer: the signature of a certificate that signed
+            // itself is not judged.
+            let mut issuer = X509NameBuilder::new().expect("name");
+            issuer
+                .append_entry_by_nid(Nid::COMMONNAME, "a private CA")
+                .expect("cn");
+            builder.set_issuer_name(&issuer.build()).expect("issuer");
+            let group = EcGroup::from_curve_name(Nid::SECP384R1).expect("curve");
+            let ca = PKey::from_ec_key(EcKey::generate(&group).expect("key")).expect("pkey");
+            builder.sign(&ca, MessageDigest::sha1()).expect("sign");
+        } else {
+            builder.sign(&key, MessageDigest::sha384()).expect("sign");
+        }
         let cert = builder.build();
 
         CertificateUpload {
@@ -641,6 +662,16 @@ mod tests {
     async fn a_good_pair_is_accepted() {
         let result = validate(&upload(Fixture::default())).await;
         assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_openssl_will_not_serve_is_refused() {
+        let weak = upload(Fixture {
+            sha1: true,
+            ..Fixture::default()
+        });
+        let error = validate(&weak).await.expect_err("SHA-1");
+        assert!(error.contains("cannot be served"), "{error}");
     }
 
     #[tokio::test]

@@ -24,8 +24,8 @@
 use super::order::{self, Failure, Tokens};
 use super::{
     fingerprint, identifier, parse_ca_bundle, parse_directory_url, parse_eab, parse_name,
-    parse_names, read_eab, read_json, remove, schedule, write_eab, write_json, Eab, Issued, Paths,
-    Settings, StoredAccount,
+    parse_names, read_eab, read_json, remove, remove_secret, schedule, write_eab, write_json, Eab,
+    Issued, Paths, Settings, StoredAccount,
 };
 use crate::tls_store::{Served, ServedCertificate, Source};
 use crate::utils::write_durably_with_mode;
@@ -50,6 +50,8 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
 /// How far ahead of the board's clock the CA's may be.
 const CLOCK_LEEWAY_SECS: i64 = 300;
 const MAX_CHAIN: usize = 8;
+/// Names a CA may add to those asked for, say the common name again.
+const EXTRA_NAMES: usize = 3;
 
 pub type Probe<T> = Arc<dyn Fn() -> BoxFuture<'static, T> + Send + Sync>;
 
@@ -58,6 +60,8 @@ pub type Probe<T> = Arc<dyn Fn() -> BoxFuture<'static, T> + Send + Sync>;
 pub struct Environment {
     pub clock_synchronised: Probe<bool>,
     pub hostname: Probe<Option<String>>,
+    /// Unix seconds.
+    pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl Default for Environment {
@@ -74,6 +78,7 @@ impl Default for Environment {
                     (!name.is_empty()).then_some(name)
                 })
             }),
+            now: Arc::new(unix_now),
         }
     }
 }
@@ -376,12 +381,12 @@ impl AcmeService {
             replace_fingerprint: installed.then(|| fingerprint(&served.leaf)).flatten(),
         };
         if new_account {
-            remove(&self.paths.account).map_err(Refusal::Failed)?;
+            remove_secret(&self.paths.account).map_err(Refusal::Failed)?;
         }
         match &new_eab {
             Some(eab) => write_eab(&self.paths.eab, eab).map_err(Refusal::Failed)?,
             None if settings.eab_key_id.is_none() => {
-                remove(&self.paths.eab).map_err(Refusal::Failed)?
+                remove_secret(&self.paths.eab).map_err(Refusal::Failed)?
             }
             None => {}
         }
@@ -413,8 +418,8 @@ impl AcmeService {
         state.next_attempt = None;
         state.waiting_for_clock = false;
         self.generation.send_modify(|g| *g += 1);
-        let account = remove(&self.paths.account);
-        let eab = remove(&self.paths.eab);
+        let account = remove_secret(&self.paths.account);
+        let eab = remove_secret(&self.paths.eab);
         drop(state);
         self.wake.notify_one();
         account.and(eab).map_err(Refusal::Failed)
@@ -469,7 +474,7 @@ impl AcmeService {
                     && state.issued.directory_url == settings.directory_url
                     && same_names(&state.issued.names, names);
                 let due = if current {
-                    Duration::from_secs(until_renewal(&served.leaf, unix_now()))
+                    Duration::from_secs(until_renewal(&served.leaf, (self.environment.now)()))
                 } else {
                     Duration::ZERO
                 };
@@ -510,7 +515,7 @@ impl AcmeService {
                 state.waiting_for_clock = false;
                 state.next_attempt = i64::try_from(wait.as_secs())
                     .ok()
-                    .map(|s| unix_now().saturating_add(s));
+                    .map(|s| (self.environment.now)().saturating_add(s));
                 return wait.min(TICK);
             }
             Plan::Blocked(why) => {
@@ -532,7 +537,7 @@ impl AcmeService {
             state.forced = false;
             state.waiting_for_clock = false;
             state.next_attempt = None;
-            state.last_attempt = Some(unix_now());
+            state.last_attempt = Some((self.environment.now)());
         }
 
         // In a task of its own: a panic in it ends the attempt, not the loop.
@@ -582,14 +587,15 @@ impl AcmeService {
             account,
             eab,
         };
-        let chain = tokio::time::timeout(
-            ATTEMPT_TIMEOUT,
-            order::issue(request, self.tokens.clone(), save),
-        )
+        // Everything that waits is under one limit. Storing is not: once the
+        // files are being written, nothing interrupts it.
+        let vetted = tokio::time::timeout(ATTEMPT_TIMEOUT, async {
+            let chain = order::issue(request, self.tokens.clone(), save).await?;
+            Ok::<_, Failure>(self.vet(&names, &key, &chain).await?)
+        })
         .await
         .map_err(|_| Failure::from("the CA did not answer in time".to_string()))??;
-        self.activate(generation, &settings, names, &key, &chain)
-            .await?;
+        self.store(generation, &settings, names, &key, vetted)?;
         Ok(())
     }
 
@@ -610,16 +616,13 @@ impl AcmeService {
         write_json(&self.paths.account, &account, 0o600)
     }
 
-    /// Checks what the CA sent, stores it and serves it. On any refusal or
-    /// failure the served certificate is as it was.
-    async fn activate(
+    /// Checks what the CA sent. The leaf comes back first, its chain after.
+    async fn vet(
         &self,
-        generation: u64,
-        settings: &Settings,
-        names: Vec<String>,
+        names: &[String],
         key: &PKey<Private>,
         pem: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(X509, Vec<X509>), String> {
         let mut chain = X509::stack_from_pem(pem.as_bytes())
             .map_err(|_| "the CA's certificate cannot be read".to_string())?;
         if chain.is_empty() || chain.len() > MAX_CHAIN {
@@ -630,9 +633,42 @@ impl AcmeService {
         if Source::of(&leaf) == Source::SelfSigned {
             return Err("the CA uses the name of the board's own issuer".to_string());
         }
-        crate::api::tls::check_certificate(&leaf, key, CLOCK_LEEWAY_SECS).await?;
-        if !covers(&leaf, &names) {
+        // Before the check below, which may look every name of the leaf up.
+        let named = crate::api::tls::names_in(&leaf).len();
+        if named > names.len() + EXTRA_NAMES {
+            return Err(format!(
+                "the certificate has {named} names; {} were asked for",
+                names.len()
+            ));
+        }
+        if !covers(&leaf, names) {
             return Err(format!("the certificate does not name all of {names:?}"));
+        }
+        crate::api::tls::check_certificate(&leaf, key, &chain, CLOCK_LEEWAY_SECS).await?;
+        Ok((leaf, chain))
+    }
+
+    /// Stores a checked certificate and serves it. On any refusal or failure
+    /// the served certificate is as it was, but for the one case below.
+    ///
+    /// A certificate that is already due would be ordered again at once, so it
+    /// is a failed attempt. It is stored only over an expired certificate,
+    /// which it is better than.
+    fn store(
+        &self,
+        generation: u64,
+        settings: &Settings,
+        names: Vec<String>,
+        key: &PKey<Private>,
+        (leaf, chain): (X509, Vec<X509>),
+    ) -> Result<(), String> {
+        let now = (self.environment.now)();
+        let due = until_renewal(&leaf, now) == 0;
+        let expired = unix(self.served.current().leaf.not_after()).is_some_and(|end| end < now);
+        if due && !expired {
+            return Err(
+                "the certificate from the CA is already due for renewal: not installed".to_string(),
+            );
         }
 
         // Written from what was parsed, so the file reads back at start-up.
@@ -665,7 +701,7 @@ impl AcmeService {
         issued.remember(print);
         issued.names = names;
         issued.directory_url.clone_from(&settings.directory_url);
-        issued.issued_at = unix_now();
+        issued.issued_at = now;
         write_json(&self.paths.issued, &issued, 0o644)?;
         if let Err(e) = write_durably_with_mode(&self.certificate_file, &file, Some(0o644)) {
             if let Err(undo) = write_json(&self.paths.issued, &state.issued, 0o644) {
@@ -686,6 +722,13 @@ impl AcmeService {
             chain,
             source: Source::Acme,
         });
+        if due {
+            return Err(
+                "the certificate from the CA is already due for renewal: installed, as the one \
+                 before it had expired"
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 
@@ -718,7 +761,7 @@ impl AcmeService {
                 );
                 state.last_error = Some(failure.message);
                 if failure.forget_account {
-                    if let Err(e) = remove(&self.paths.account) {
+                    if let Err(e) = remove_secret(&self.paths.account) {
                         tracing::warn!("ACME: {e}");
                     }
                 }
@@ -747,7 +790,7 @@ pub(crate) mod tests {
     use openssl::x509::extension::SubjectAlternativeName;
     use openssl::x509::{X509Builder, X509NameBuilder};
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
     pub(crate) const HMAC: &str = "c2VjcmV0LWVhYi1obWFjLWtleS12YWx1ZQ";
 
@@ -758,6 +801,16 @@ pub(crate) mod tests {
 
     /// A certificate for `key`, valid from `from` to `to` seconds from now.
     fn certificate(key: &PKey<Private>, issuer: &str, names: &[&str], from: i64, to: i64) -> X509 {
+        signed(key, issuer, names, (from, to), MessageDigest::sha384())
+    }
+
+    fn signed(
+        key: &PKey<Private>,
+        issuer: &str,
+        names: &[&str],
+        (from, to): (i64, i64),
+        digest: MessageDigest,
+    ) -> X509 {
         let name = |cn: &str| {
             let mut name = X509NameBuilder::new().expect("name");
             name.append_entry_by_nid(Nid::COMMONNAME, cn).expect("cn");
@@ -791,9 +844,7 @@ pub(crate) mod tests {
             .build(&builder.x509v3_context(None, None))
             .expect("san");
         builder.append_extension(extension).expect("san");
-        builder
-            .sign(&new_key(), MessageDigest::sha384())
-            .expect("sign");
+        builder.sign(&new_key(), digest).expect("sign");
         builder.build()
     }
 
@@ -808,6 +859,8 @@ pub(crate) mod tests {
         pub key: PKey<Private>,
         pub clock: Arc<AtomicBool>,
         pub host: Arc<Mutex<String>>,
+        /// What a step of the board's clock adds to the real time.
+        pub skew: Arc<AtomicI64>,
     }
 
     impl Board {
@@ -840,6 +893,7 @@ pub(crate) mod tests {
                 key,
                 clock: Arc::new(AtomicBool::new(true)),
                 host: Arc::new(Mutex::new("localhost".to_string())),
+                skew: Arc::default(),
             }
         }
 
@@ -855,6 +909,7 @@ pub(crate) mod tests {
 
         pub fn service(&self, port_80: bool) -> Arc<AcmeService> {
             let (clock, host) = (self.clock.clone(), self.host.clone());
+            let skew = self.skew.clone();
             let environment = Environment {
                 clock_synchronised: Arc::new(move || {
                     let synchronised = clock.load(Ordering::SeqCst);
@@ -864,6 +919,7 @@ pub(crate) mod tests {
                     let name = host.lock().expect("host").clone();
                     Box::pin(async move { Some(name) })
                 }),
+                now: Arc::new(move || unix_now() + skew.load(Ordering::SeqCst)),
             };
             Arc::new(AcmeService::new(
                 self.paths(),
@@ -904,9 +960,8 @@ pub(crate) mod tests {
         };
         let settings = settings.expect("enabled");
         let names = service.wanted_names(&settings).await.expect("names");
-        service
-            .activate(generation, &settings, names, &board.key, chain)
-            .await
+        let vetted = service.vet(&names, &board.key, chain).await?;
+        service.store(generation, &settings, names, &board.key, vetted)
     }
 
     fn own() -> Board {
@@ -965,7 +1020,10 @@ pub(crate) mod tests {
         ));
         for (chain, why) in [
             (other, "does not belong"),
-            (board.issued(&["elsewhere.example"], -60, 3600), "browser"),
+            (
+                board.issued(&["elsewhere.example"], -60, 3600),
+                "does not name",
+            ),
             (board.issued(&["localhost"], -3600, -60), "expired"),
             (board.issued(&["localhost"], 900, 3600), "not valid until"),
             (mimic, "own issuer"),
@@ -981,6 +1039,114 @@ pub(crate) mod tests {
         // A CA whose clock is a little ahead is fine.
         let early = board.issued(&["localhost"], 120, 3600);
         activate(&service, &board, &early).await.expect("leeway");
+    }
+
+    /// A pair that the listener cannot load would end every handshake, and
+    /// the daemon would not start with it.
+    #[tokio::test]
+    async fn a_certificate_that_openssl_will_not_serve_is_refused() {
+        let board = own();
+        let service = board.service(true);
+        service.configure(change(URL)).expect("configure");
+        let before = board.certificate_file();
+        let weak = |key: &PKey<Private>, names: &[&str]| {
+            pem(&signed(
+                key,
+                "a private CA",
+                names,
+                (-60, 3600),
+                MessageDigest::sha1(),
+            ))
+        };
+
+        let leaf = weak(&board.key, &["localhost"]);
+        let intermediate =
+            board.issued(&["localhost"], -60, 3600) + &weak(&new_key(), &["intermediate"]);
+        for chain in [leaf, intermediate] {
+            let error = activate(&service, &board, &chain).await.expect_err("sha1");
+            assert!(error.contains("cannot be served"), "{error}");
+        }
+        assert_eq!(board.certificate_file(), before);
+        assert_eq!(board.served.current().source, Source::SelfSigned);
+    }
+
+    /// Installed, it would be ordered again at once, for ever.
+    #[tokio::test]
+    async fn a_certificate_that_is_already_due_is_a_failed_attempt() {
+        let board = own();
+        let service = board.service(true);
+        service.configure(change(URL)).expect("configure");
+        let before = board.certificate_file();
+        let due = board.issued(&["localhost"], -600, 100);
+
+        let error = activate(&service, &board, &due).await.expect_err("due");
+        assert!(error.contains("already due"), "{error}");
+        assert_eq!(board.certificate_file(), before);
+
+        // Over an expired certificate it is still the better one.
+        let current = board.served.current();
+        board.served.replace(Served {
+            key: current.key.clone(),
+            leaf: certificate(
+                &board.key,
+                crate::tls_store::SELF_SIGNED_ISSUER,
+                &["localhost"],
+                -7200,
+                -3600,
+            ),
+            chain: Vec::new(),
+            source: Source::SelfSigned,
+        });
+        let error = activate(&service, &board, &due).await.expect_err("due");
+        assert!(error.contains("already due"), "{error}");
+        assert_eq!(board.certificate_file(), due);
+        assert_eq!(board.served.current().source, Source::Acme);
+    }
+
+    #[tokio::test]
+    async fn a_certificate_with_many_more_names_than_asked_for_is_refused() {
+        let board = own();
+        let service = board.service(true);
+        service.configure(change(URL)).expect("configure");
+        let extra: Vec<String> = (0..20).map(|n| format!("n{n}.invalid")).collect();
+        let mut names = vec!["localhost"];
+        names.extend(extra.iter().map(String::as_str));
+
+        let chain = board.issued(&names, -60, 3600);
+        let error = activate(&service, &board, &chain).await.expect_err("names");
+        assert!(error.contains("21 names"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn removing_a_secret_removes_what_an_interrupted_write_left() {
+        let board = own();
+        let service = board.service(true);
+        let paths = board.paths();
+        let left = [
+            board.dir.path().join("account_key.pem.tmp"),
+            board.dir.path().join("eab_key.pem.tmp"),
+        ];
+        let leave = || {
+            for path in left.iter().chain([&paths.account, &paths.eab]) {
+                std::fs::write(path, "secret").expect("write");
+            }
+        };
+
+        service.configure(with_eab(URL)).expect("configure");
+        leave();
+        service.disable().expect("disable");
+        for path in &left {
+            assert!(!path.exists(), "{}", path.display());
+        }
+
+        service.configure(with_eab(URL)).expect("configure");
+        leave();
+        let mut without = change(URL);
+        without.eab = EabChange::Remove;
+        service.configure(without).expect("without");
+        for path in &left {
+            assert!(!path.exists(), "{}", path.display());
+        }
     }
 
     #[tokio::test]
@@ -1028,15 +1194,10 @@ pub(crate) mod tests {
         service.disable().expect("disable");
 
         let chain = board.issued(&["localhost"], -60, 3600);
+        let names = vec!["localhost".to_string()];
+        let vetted = service.vet(&names, &board.key, &chain).await.expect("good");
         let error = service
-            .activate(
-                generation,
-                &settings,
-                vec!["localhost".into()],
-                &board.key,
-                &chain,
-            )
-            .await
+            .store(generation, &settings, names, &board.key, vetted)
             .expect_err("overtaken");
         assert!(error.contains("changed"), "{error}");
         assert_eq!(board.served.current().source, Source::SelfSigned);
@@ -1266,6 +1427,37 @@ pub(crate) mod tests {
         assert_eq!(service.view().last_error.as_deref(), Some("no"));
         service.renew_now().expect("renew");
         assert!(matches!(service.plan(&settings, &renamed), Plan::Attempt));
+    }
+
+    #[tokio::test]
+    async fn a_step_of_the_clock_moves_the_next_attempt() {
+        let board = own();
+        let service = board.service(true);
+        service.configure(change(URL)).expect("configure");
+        activate(&service, &board, &board.issued(&["localhost"], 0, 3000))
+            .await
+            .expect("activate");
+        service.state().forced = false;
+        let settings = service.state().settings.clone().expect("on");
+        let localhost = ["localhost".to_string()];
+        let wait = || match service.plan(&settings, &localhost) {
+            Plan::Wait(wait) => wait.as_secs(),
+            Plan::Attempt => 0,
+            Plan::Blocked(why) => panic!("{why}"),
+        };
+        assert!((1990..=2150).contains(&wait()));
+
+        // Forward, past the renewal time.
+        board.skew.store(2200, Ordering::SeqCst);
+        assert_eq!(wait(), 0);
+
+        // Back by a day: planned again from the dates, and looked at again
+        // within a tick, so a step forward after it is seen.
+        board.skew.store(-86_400, Ordering::SeqCst);
+        assert!(wait() > 86_400);
+        assert_eq!(service.step().await, TICK);
+        board.skew.store(2200, Ordering::SeqCst);
+        assert_eq!(wait(), 0);
     }
 
     #[test]

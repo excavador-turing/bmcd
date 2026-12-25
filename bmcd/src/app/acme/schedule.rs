@@ -18,6 +18,7 @@ use std::time::Duration;
 
 const FIRST_WAIT: u64 = 60;
 const LONGEST_WAIT: u64 = 3600;
+const SHORTEST_WAIT: u64 = 30;
 /// However long the CA asks for, the board comes back within a day.
 const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(24 * 3600);
 
@@ -37,13 +38,20 @@ pub fn renew_at(not_before: i64, not_after: i64, seed: u16) -> i64 {
 /// The wait after `failures` failures in a row: one minute, doubling, at most
 /// one hour, and at most a tenth of a short certificate's life. A CA that
 /// asked for longer gets it.
+///
+/// The tenth has a floor, so a short certificate does not mean a request
+/// every few seconds: a minute, or a sixth of the life when that is less (a
+/// certificate is due a third of its life before it ends, so two tries fit),
+/// and never under 30 s.
 pub fn wait_after(failures: u32, lifetime: Option<i64>, retry_after: Option<Duration>) -> Duration {
     let doubled = FIRST_WAIT << failures.saturating_sub(1).min(10);
-    let tenth = lifetime
-        .and_then(|l| u64::try_from(l / 10).ok())
-        .unwrap_or(LONGEST_WAIT)
-        .clamp(1, LONGEST_WAIT);
-    let ours = Duration::from_secs(doubled.min(tenth));
+    let cap = lifetime
+        .and_then(|l| u64::try_from(l).ok())
+        .map_or(LONGEST_WAIT, |l| {
+            (l / 10).max((l / 6).clamp(SHORTEST_WAIT, FIRST_WAIT))
+        })
+        .min(LONGEST_WAIT);
+    let ours = Duration::from_secs(doubled.min(cap));
     ours.max(retry_after.unwrap_or_default().min(LONGEST_RETRY_AFTER))
 }
 
@@ -76,9 +84,19 @@ mod tests {
     #[test]
     fn a_short_certificate_caps_the_wait_at_a_tenth_of_its_life() {
         assert_eq!(wait_after(8, Some(600), None).as_secs(), 60);
-        assert_eq!(wait_after(1, Some(300), None).as_secs(), 30);
+        assert_eq!(wait_after(1, Some(300), None).as_secs(), 50);
         assert_eq!(wait_after(8, Some(24 * 3600), None).as_secs(), 3600);
-        assert_eq!(wait_after(1, Some(0), None).as_secs(), 1);
+    }
+
+    /// However short the certificate, a failing CA is not asked every few
+    /// seconds; and one of a few minutes still has time for two tries.
+    #[test]
+    fn the_wait_has_a_floor() {
+        let cap = |lifetime| wait_after(8, Some(lifetime), None).as_secs();
+        assert_eq!(wait_after(1, Some(0), None).as_secs(), 30);
+        assert_eq!(cap(6), 30);
+        assert_eq!(cap(180), 30);
+        assert_eq!(cap(360), 60);
     }
 
     #[test]

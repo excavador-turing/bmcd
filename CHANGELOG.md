@@ -39,6 +39,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     show how it is going. There is no web page and no `tpi` command for this
     yet.
 
+### Fixed
+
+- **A certificate that the daemon cannot serve is now refused.** One with a
+  signature or a key that OpenSSL finds too weak (SHA-1, for example), in the
+  certificate or in its chain, was stored by
+  `PUT /api/bmc/tls/certificate`. After that every HTTPS connection failed and
+  the daemon did not start again.
+
 ## [2.56.0] — 2026-12-25
 
 ### Added

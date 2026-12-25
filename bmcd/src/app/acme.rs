@@ -164,6 +164,15 @@ pub fn remove(path: &Path) -> Result<(), String> {
     }
 }
 
+/// A secret goes with the temporary file that a write cut short by a power
+/// loss leaves beside it.
+pub fn remove_secret(path: &Path) -> Result<(), String> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let file = remove(path);
+    file.and(remove(Path::new(&temporary)))
+}
+
 pub fn write_eab(path: &Path, eab: &Eab) -> Result<(), String> {
     let stored = StoredEab {
         key_id: eab.key_id.clone(),
