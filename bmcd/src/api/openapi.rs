@@ -578,7 +578,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "summary": "Add an SSH public key for root",
                     "operationId": "addSshKey",
                     "description": "One public key line, without options: ssh-ed25519, ssh-rsa (2048 \
-                                    to 16384 bits), ecdsa-sha2-nistp256/384/521, \
+                                    to 16384 bits), ecdsa-sha2-nistp256, \
                                     sk-ssh-ed25519@openssh.com or \
                                     sk-ecdsa-sha2-nistp256@openssh.com. A private key, a \
                                     certificate, DSA and a second line are refused with 400. The \

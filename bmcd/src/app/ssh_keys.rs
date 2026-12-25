@@ -62,10 +62,10 @@ const ECDSA_521: &str = "ecdsa-sha2-nistp521";
 const SK_ED25519: &str = "sk-ssh-ed25519@openssh.com";
 const SK_ECDSA: &str = "sk-ecdsa-sha2-nistp256@openssh.com";
 
-/// The types that can be added.
-const ACCEPTED: [&str; 7] = [
-    ED25519, RSA, ECDSA_256, ECDSA_384, ECDSA_521, SK_ED25519, SK_ECDSA,
-];
+/// The types that can be added. They follow `PubkeyAcceptedAlgorithms` in the
+/// firmware's `sshd_config`, so that no key is taken that cannot log in; change
+/// the two together.
+const ACCEPTED: [&str; 5] = [ED25519, RSA, ECDSA_256, SK_ED25519, SK_ECDSA];
 
 /// One key, as the list shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -134,9 +134,14 @@ pub enum KeyError {
     #[error("DSA (ssh-dss) keys are not accepted")]
     Dsa,
     #[error(
-        "not an accepted public key. Accepted: ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256, \
-         ecdsa-sha2-nistp384, ecdsa-sha2-nistp521, sk-ssh-ed25519@openssh.com, \
+        "the board's SSH server does not accept ECDSA keys of 384 or 521 bits. Use \
+         ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256, sk-ssh-ed25519@openssh.com or \
          sk-ecdsa-sha2-nistp256@openssh.com"
+    )]
+    EcdsaCurve,
+    #[error(
+        "not an accepted public key. Accepted: ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256, \
+         sk-ssh-ed25519@openssh.com, sk-ecdsa-sha2-nistp256@openssh.com"
     )]
     NotAKey,
     #[error("the key data is damaged or incomplete")]
@@ -249,6 +254,8 @@ fn looks_private(input: &str) -> bool {
 fn refuse_kind(kind: &str, rest: &str) -> KeyError {
     if kind == DSA {
         KeyError::Dsa
+    } else if kind == ECDSA_384 || kind == ECDSA_521 {
+        KeyError::EcdsaCurve
     } else if kind.ends_with("-cert-v01@openssh.com") {
         KeyError::Certificate
     } else if kind.starts_with("rsa-sha2-") {
@@ -439,11 +446,11 @@ fn read_line(line: &[u8]) -> Line {
     }
 }
 
-/// `type base64 [comment]`. Looser than what can be added: a short RSA or a
-/// DSA key put there by hand is listed, so that it can be removed.
+/// `type base64 [comment]`. Looser than what can be added: a short RSA, a DSA
+/// or a larger ECDSA key put there by hand is listed, so that it can be removed.
 fn read_key(text: &str) -> Option<Key> {
     let (kind, rest) = split_token(text);
-    if !ACCEPTED.contains(&kind) && kind != DSA {
+    if !ACCEPTED.contains(&kind) && ![DSA, ECDSA_384, ECDSA_521].contains(&kind) {
         return None;
     }
     let (encoded, comment) = split_token(rest);
@@ -729,16 +736,6 @@ pub mod tests {
                 256,
             ),
             (
-                ECDSA384_KEY,
-                "SHA256:I+N5OtCzsV6TNDTAk0r241qqIUrK1tl3VqIgzjRxc4A",
-                384,
-            ),
-            (
-                ECDSA521_KEY,
-                "SHA256:cLOAPwO5oGkSyDdPzEz3U+DrLRdaslW6doXg2me/ajQ",
-                521,
-            ),
-            (
                 SK_ED25519_KEY,
                 "SHA256:c/3vAQK71VH3tiPw+eWPowglqzC45ljISgdYDmpjCGE",
                 256,
@@ -755,6 +752,52 @@ pub mod tests {
             assert!(is_fingerprint(&parsed.key.fingerprint));
             assert_eq!(parsed.line, line, "written as it was sent");
         }
+    }
+
+    /// The list follows `PubkeyAcceptedAlgorithms` in the firmware's
+    /// `sshd_config`: ssh-ed25519, rsa-sha2-256/512 (the key type `ssh-rsa`),
+    /// ecdsa-sha2-nistp256 and the two `sk-` types. A key of any other type
+    /// could be added and would never log in.
+    #[test]
+    fn the_accepted_types_are_those_sshd_on_the_board_accepts() {
+        assert_eq!(
+            ACCEPTED,
+            [
+                "ssh-ed25519",
+                "ssh-rsa",
+                "ecdsa-sha2-nistp256",
+                "sk-ssh-ed25519@openssh.com",
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+            ]
+        );
+        for line in [ECDSA384_KEY, ECDSA521_KEY] {
+            let error = NewKey::parse(line).unwrap_err();
+            assert_eq!(error, KeyError::EcdsaCurve);
+            for kind in ACCEPTED {
+                assert!(error.to_string().contains(kind), "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_larger_ecdsa_key_added_by_hand_is_listed_and_removable() {
+        let (_dir, store) = store();
+        put(
+            &store,
+            format!("{ECDSA384_KEY}\n{ECDSA521_KEY}\n").as_bytes(),
+        );
+        let listing = store.list().unwrap();
+        assert_eq!(listing.unreadable_lines, 0);
+        let shown: Vec<_> = listing
+            .keys
+            .iter()
+            .map(|k| (k.fingerprint.as_str(), k.bits))
+            .collect();
+        let p384 = "SHA256:I+N5OtCzsV6TNDTAk0r241qqIUrK1tl3VqIgzjRxc4A";
+        let p521 = "SHA256:cLOAPwO5oGkSyDdPzEz3U+DrLRdaslW6doXg2me/ajQ";
+        assert_eq!(shown, [(p384, Some(384)), (p521, Some(521))]);
+        assert_eq!(store.remove(p384).unwrap().keys, 1);
+        assert_eq!(store.remove(p521).unwrap().keys, 0);
     }
 
     #[test]

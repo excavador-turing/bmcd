@@ -12,19 +12,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **You can list, add and remove the BMC's SSH keys through the API.** These are
-  the public keys that may log in as `root` over SSH, in
-  `/root/.ssh/authorized_keys`. Before, you had to log in and edit the file by
-  hand. The address is `/api/bmc/access/ssh-keys`: `GET` lists the keys, `POST`
-  adds one (`{"key": "ssh-ed25519 AAAA... me@laptop"}`), and `DELETE` removes
-  one by its fingerprint (`{"fingerprint": "SHA256:..."}`), the same text that
-  `ssh-keygen -lf` prints. What you wrote in the file by hand stays as it is.
-  A private key sent by mistake is refused and is not stored or logged. These
-  calls do not answer while the board is still on its factory password. You may
-  remove the last key, because password login still works. ECDSA keys of 384
-  and 521 bits can be added, but the SSH server of the current firmware does not
-  accept them for login: use Ed25519, ECDSA 256 or RSA. There is no page for
-  this in the web interface yet, and no `tpi` command.
+- **You can list, add and remove the BMC's SSH keys through the API**, at
+  `/api/bmc/access/ssh-keys`: `GET` lists them, `POST` adds one
+  (`{"key": "ssh-ed25519 AAAA... me@laptop"}`), `DELETE` removes one
+  (`{"fingerprint": "SHA256:..."}`, as `ssh-keygen -lf` prints it). These keys
+  log in as `root`. Ed25519, RSA, ECDSA 256 and the two security key types are
+  accepted. What you wrote in the file by hand stays as it is. Change the
+  factory password first. There is no web page and no `tpi` command for this
+  yet.
 
 ## [2.55.1] — 2026-12-25
 
