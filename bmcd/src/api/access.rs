@@ -35,6 +35,7 @@
 //! `Tls::effective_*` in `crate::config` is where that precedence is decided.
 
 use crate::api::into_legacy_response::LegacyResponse;
+use crate::app::ssh_keys::{AuthorizedKeys, AUTHORIZED_KEYS};
 use crate::authentication::authentication_context::{Actor, Guesser};
 use crate::authentication::authentication_errors::AuthenticationError;
 use crate::authentication::passwd_validator::{UnixValidator, UNKNOWN_USER_HASH};
@@ -63,7 +64,10 @@ pub fn config(cfg: &mut web::ServiceConfig) {
             .route("", web::get().to(get_access))
             .route("/password", web::post().to(set_password))
             .route("/client-ca", web::put().to(put_client_ca))
-            .route("/client-ca", web::delete().to(delete_client_ca)),
+            .route("/client-ca", web::delete().to(delete_client_ca))
+            .service(crate::api::ssh_keys::resource(AuthorizedKeys::new(
+                AUTHORIZED_KEYS,
+            ))),
     );
 }
 

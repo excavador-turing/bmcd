@@ -551,6 +551,80 @@ fn access_paths() -> Vec<(String, Value)> {
             }}),
         ),
         (
+            "/api/bmc/access/ssh-keys".to_string(),
+            json!({
+                "get": {
+                    "summary": "The SSH keys root trusts",
+                    "operationId": "getSshKeys",
+                    "description": "What is in `/root/.ssh/authorized_keys`, one entry per key \
+                                    line. Lines that are neither blank, a comment nor a readable \
+                                    key are counted, and are never changed. Refused while the \
+                                    board is on its factory password, as are the two writes. 409 \
+                                    when the file or its directory is a symbolic link.",
+                    "responses": {
+                        "200": { "description": "The keys.",
+                                 "content": { "application/json": { "schema": json!({
+                                     "type": "object",
+                                     "required": ["keys", "unreadable_lines"],
+                                     "properties": {
+                                         "keys": { "type": "array", "items": component_ref("SshKey") },
+                                         "unreadable_lines": { "type": "integer" }
+                                     }
+                                 })}}},
+                        "default": legacy
+                    }
+                },
+                "post": {
+                    "summary": "Add an SSH public key for root",
+                    "operationId": "addSshKey",
+                    "description": "One public key line, without options: ssh-ed25519, ssh-rsa (2048 \
+                                    to 16384 bits), ecdsa-sha2-nistp256/384/521, \
+                                    sk-ssh-ed25519@openssh.com or \
+                                    sk-ecdsa-sha2-nistp256@openssh.com. A private key, a \
+                                    certificate, DSA and a second line are refused with 400. The \
+                                    comment is at most 256 bytes, the request at most 16 KiB, the \
+                                    file at most 64 keys (409). Adding a key that is there already \
+                                    changes nothing and answers 200.",
+                    "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
+                        "type": "object",
+                        "required": ["key"],
+                        "properties": { "key": { "type": "string", "description": "As in a .pub file." } }
+                    })}}},
+                    "responses": {
+                        "200": { "description": "The key was there already.",
+                                 "content": { "application/json": { "schema": component_ref("SshKeyAdded") } } },
+                        "201": { "description": "Added.",
+                                 "content": { "application/json": { "schema": component_ref("SshKeyAdded") } } },
+                        "default": legacy
+                    }
+                },
+                "delete": {
+                    "summary": "Remove an SSH key by its fingerprint",
+                    "operationId": "removeSshKey",
+                    "description": "Takes away every line holding that key and nothing else. The \
+                                    last key may be removed. 404 when no line has the fingerprint.",
+                    "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
+                        "type": "object",
+                        "required": ["fingerprint"],
+                        "properties": { "fingerprint": { "type": "string",
+                            "pattern": "^SHA256:[A-Za-z0-9+/]{43}$" } }
+                    })}}},
+                    "responses": {
+                        "200": { "description": "Removed.",
+                                 "content": { "application/json": { "schema": json!({
+                                     "type": "object",
+                                     "required": ["removed", "keys"],
+                                     "properties": {
+                                         "removed": { "type": "integer", "description": "Lines taken away." },
+                                         "keys": { "type": "integer", "description": "Key lines left." }
+                                     }
+                                 })}}},
+                        "default": legacy
+                    }
+                }
+            }),
+        ),
+        (
             "/api/bmc/network/switch".to_string(),
             json!({
                 "get": {
@@ -1263,6 +1337,33 @@ pub fn document() -> Value {
         }),
     );
     schema_components.insert(
+        "SshKey".to_string(),
+        json!({
+            "type": "object",
+            "required": ["fingerprint", "type", "comment", "bits", "options"],
+            "properties": {
+                "fingerprint": { "type": "string", "description": "As `ssh-keygen -lf` prints it." },
+                "type": { "type": "string" },
+                "comment": { "type": "string" },
+                "bits": { "type": ["integer", "null"] },
+                "options": { "type": "boolean",
+                             "description": "The line starts with options such as `from=`." }
+            }
+        }),
+    );
+    schema_components.insert(
+        "SshKeyAdded".to_string(),
+        json!({
+            "type": "object",
+            "required": ["added", "key", "keys"],
+            "properties": {
+                "added": { "type": "boolean" },
+                "key": component_ref("SshKey"),
+                "keys": { "type": "integer", "description": "Key lines in the file now." }
+            }
+        }),
+    );
+    schema_components.insert(
         "Problem".to_string(),
         json!({
             "type": "object",
@@ -1376,6 +1477,9 @@ mod tests {
         ("/api/bmc/upload/{handle}/cancel", "post"),
         ("/api/bmc/access", "get"),
         ("/api/bmc/access/password", "post"),
+        ("/api/bmc/access/ssh-keys", "get"),
+        ("/api/bmc/access/ssh-keys", "post"),
+        ("/api/bmc/access/ssh-keys", "delete"),
         ("/api/bmc/access/client-ca", "put"),
         ("/api/bmc/access/client-ca", "delete"),
         ("/api/bmc/tls/certificate", "get"),
@@ -1721,6 +1825,28 @@ mod tests {
     ///
     /// So: build what the board would send, and hold it against what the
     /// document promises.
+    #[test]
+    fn what_the_ssh_key_endpoints_serialise_matches_the_schema() {
+        use crate::app::ssh_keys::{Added, Key};
+        for (bits, added) in [(Some(256), true), (None, false)] {
+            let key = Key {
+                fingerprint: "SHA256:x".into(),
+                kind: "ssh-ed25519".into(),
+                comment: String::new(),
+                bits,
+                options: false,
+            };
+            assert_valid("SshKey", &serde_json::to_value(&key).unwrap());
+            let answer = Added {
+                added,
+                key,
+                keys: 1,
+            };
+            assert_valid("SshKeyAdded", &serde_json::to_value(&answer).unwrap());
+        }
+    }
+
+    /// The same check for the storage report.
     #[test]
     fn what_the_storage_report_serialises_matches_its_schema() {
         use crate::app::storage_status::tests::{board_mounts, SAFEMODE_LINE};

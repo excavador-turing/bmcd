@@ -155,10 +155,18 @@ string**. So the operations that carry a secret cannot go through it:
 | `/api/bmc/access` | `GET` | who may reach this board, and how you reached it |
 | `/api/bmc/access/password` | `POST` | change the local password |
 | `/api/bmc/access/client-ca` | `PUT`, `DELETE` | the CA whose client certificates name an operator |
+| `/api/bmc/access/ssh-keys` | `GET`, `POST`, `DELETE` | the public keys that may log in as `root` over SSH |
 | `/api/bmc/tls/certificate` | `GET`, `PUT`, `DELETE` | the certificate this board serves over HTTPS |
 
-Each logs the action, the actor and what changed — a certificate's subject and
-expiry, a bundle's subject count — and never the key or the password.
+Each change logs the action, the actor and what changed — a certificate's
+subject and expiry, a bundle's subject count, a key's fingerprint and the peer
+— and never the key or the password.
+
+`ssh-keys` works on `/root/.ssh/authorized_keys`. A key is added only if its
+data parses as the type it claims, without options, and it is removed by the
+fingerprint `ssh-keygen -lf` prints. Everything else in the file is kept byte
+for byte, so editing it by hand stays possible. A symbolic link there is
+refused rather than followed.
 
 `PUT /api/bmc/tls/certificate` validates before it writes anything: the key
 must belong to the certificate, the certificate must be valid now, it must

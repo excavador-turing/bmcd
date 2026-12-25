@@ -20,6 +20,7 @@ pub mod network;
 pub mod openapi;
 pub mod paths;
 pub mod responses;
+pub mod ssh_keys;
 pub mod storage;
 pub mod tls;
 pub mod x509_name;

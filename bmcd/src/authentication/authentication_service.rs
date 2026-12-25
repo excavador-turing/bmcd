@@ -1486,6 +1486,10 @@ mod tests {
             TestRequest::put().uri("/api/bmc/tls/certificate"),
             TestRequest::delete().uri("/api/bmc/tls/certificate"),
             TestRequest::put().uri("/api/bmc/access/client-ca"),
+            // A key left behind would outlive the password change.
+            TestRequest::get().uri("/api/bmc/access/ssh-keys"),
+            TestRequest::post().uri("/api/bmc/access/ssh-keys"),
+            TestRequest::delete().uri("/api/bmc/access/ssh-keys"),
             TestRequest::post().uri("/api/bmc/firmware/install"),
             TestRequest::post().uri("/api/bmc/hostname"),
             TestRequest::post().uri("/api/bmc?opt=set&type=reboot"),
@@ -1655,6 +1659,23 @@ mod tests {
             )
             .await;
             assert_eq!(response.status(), StatusCode::OK, "{credential}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn another_site_cannot_add_or_remove_an_ssh_key() {
+        for method in [
+            actix_web::http::Method::POST,
+            actix_web::http::Method::DELETE,
+        ] {
+            let response = call(
+                set_request(method.clone(), "/api/bmc/access/ssh-keys")
+                    .insert_header((header::AUTHORIZATION, format!("Bearer {TOKEN}")))
+                    .insert_header(("Sec-Fetch-Site", "cross-site"))
+                    .to_srv_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
         }
     }
 
