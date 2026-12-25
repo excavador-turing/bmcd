@@ -21,11 +21,15 @@ use http_body_util::BodyExt;
 use instant_acme::{BodyWrapper, BytesResponse, Error, HttpClient};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// A directory, an order or a chain is a few kilobytes.
 const MAX_RESPONSE: usize = 512 * 1024;
+/// Everything one attempt reads. A real one is well under 100 KiB; a CA can
+/// ask for the same answer again and again.
+const MAX_ATTEMPT: usize = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -47,6 +51,8 @@ impl RetryAfter {
 pub struct Https {
     client: reqwest::Client,
     retry_after: RetryAfter,
+    /// Bytes of answers so far. A client is made for each attempt.
+    read: Arc<AtomicUsize>,
 }
 
 impl Https {
@@ -73,6 +79,7 @@ impl Https {
         Ok(Https {
             client,
             retry_after,
+            read: Arc::default(),
         })
     }
 }
@@ -98,6 +105,7 @@ impl HttpClient for Https {
     ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, Error>> + Send>> {
         let client = self.client.clone();
         let retry_after = self.retry_after.clone();
+        let total = self.read.clone();
         Box::pin(async move {
             let (parts, body) = request.into_parts();
             // The library's body cannot fail to collect.
@@ -137,6 +145,9 @@ impl HttpClient for Https {
             {
                 if read.len() + chunk.len() > MAX_RESPONSE {
                     return Err(other("the CA's answer is too large"));
+                }
+                if total.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len() > MAX_ATTEMPT {
+                    return Err(other("the CA sent too much in one attempt"));
                 }
                 read.extend_from_slice(&chunk);
             }

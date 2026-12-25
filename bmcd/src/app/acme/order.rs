@@ -257,6 +257,15 @@ async fn run(
         .new_order(&NewOrder::new(&identifiers))
         .await
         .map_err(|e| acme_failure("the CA refused the order", e))?;
+    // One for each name; each is a request and a challenge to hold.
+    let asked = order.state().authorizations.len();
+    if asked > request.names.len() {
+        return Err(format!(
+            "the order has {asked} authorizations for {} names",
+            request.names.len()
+        )
+        .into());
+    }
 
     let mut published = Vec::new();
     let mut authorizations = order.authorizations();
@@ -309,9 +318,176 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openssl::asn1::Asn1Time;
     use openssl::ec::{EcGroup, EcKey};
     use openssl::nid::Nid;
-    use openssl::x509::X509Req;
+    use openssl::ssl::{SslAcceptor, SslMethod};
+    use openssl::x509::extension::SubjectAlternativeName;
+    use openssl::x509::{X509NameBuilder, X509Req, X509};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A CA that means harm: it names as many authorizations as it likes, and
+    /// each one is large. Returns the directory, its root and the count of
+    /// authorizations that were fetched.
+    fn hostile_ca(authorizations: usize) -> (String, String, Arc<AtomicUsize>) {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("curve");
+        let key = PKey::from_ec_key(EcKey::generate(&group).expect("key")).expect("pkey");
+        let mut name = X509NameBuilder::new().expect("name");
+        name.append_entry_by_nid(Nid::COMMONNAME, "hostile")
+            .expect("cn");
+        let name = name.build();
+        let mut certificate = X509::builder().expect("builder");
+        certificate.set_version(2).expect("version");
+        certificate.set_subject_name(&name).expect("subject");
+        certificate.set_issuer_name(&name).expect("issuer");
+        certificate.set_pubkey(&key).expect("pubkey");
+        certificate
+            .set_not_before(&Asn1Time::days_from_now(0).expect("now"))
+            .expect("from");
+        certificate
+            .set_not_after(&Asn1Time::days_from_now(1).expect("then"))
+            .expect("to");
+        let alternative = SubjectAlternativeName::new()
+            .ip("127.0.0.1")
+            .build(&certificate.x509v3_context(None, None))
+            .expect("san");
+        certificate.append_extension(alternative).expect("san");
+        certificate
+            .sign(&key, MessageDigest::sha256())
+            .expect("sign");
+        let certificate = certificate.build();
+        let root = String::from_utf8(certificate.to_pem().expect("pem")).expect("utf8");
+
+        let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).expect("tls");
+        tls.set_private_key(&key).expect("key");
+        tls.set_certificate(&certificate).expect("certificate");
+        let tls = tls.build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("https://{}", listener.local_addr().expect("addr"));
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let (url, count) = (base.clone(), fetched.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let Ok(mut stream) = tls.accept(stream) else {
+                    continue;
+                };
+                let Some(path) = request_path(&mut stream) else {
+                    continue;
+                };
+                let (status, location, body) = match path.as_str() {
+                    "/dir" => (
+                        "200 OK",
+                        "",
+                        format!(
+                            r#"{{"newNonce":"{url}/nonce","newAccount":"{url}/account","newOrder":"{url}/order"}}"#
+                        ),
+                    ),
+                    "/nonce" => ("200 OK", "", String::new()),
+                    "/account" => ("201 Created", "/account/1", r#"{"status":"valid"}"#.into()),
+                    "/order" => {
+                        let list = vec![format!(r#""{url}/authz""#); authorizations].join(",");
+                        (
+                            "201 Created",
+                            "/order/1",
+                            format!(
+                                r#"{{"status":"pending","authorizations":[{list}],"finalize":"{url}/f"}}"#
+                            ),
+                        )
+                    }
+                    "/authz" => {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let padding = "a".repeat(500_000);
+                        (
+                            "200 OK",
+                            "",
+                            format!(
+                                r#"{{"status":"valid","identifier":{{"type":"dns","value":"bmc.lan"}},"challenges":[],"pad":"{padding}"}}"#
+                            ),
+                        )
+                    }
+                    _ => ("403 Forbidden", "", r#"{"detail":"stop here"}"#.into()),
+                };
+                let location = match location {
+                    "" => String::new(),
+                    path => format!("Location: {url}{path}\r\n"),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\n{location}Replay-Nonce: n\r\nConnection: close\r\n\
+                     Content-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                // The client may hang up in the middle: that is the point.
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.shutdown();
+            }
+        });
+        (format!("{base}/dir"), root, fetched)
+    }
+
+    /// The path of one request, its body read and dropped.
+    fn request_path(stream: &mut impl Read) -> Option<String> {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        let path = line.split(' ').nth(1)?.to_string();
+        let mut length = 0;
+        loop {
+            line.clear();
+            reader.read_line(&mut line).ok()?;
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().ok()?;
+                }
+            }
+        }
+        std::io::copy(&mut reader.take(length), &mut std::io::sink()).ok()?;
+        Some(path)
+    }
+
+    /// The failure of an order for `names` names from that CA, and how many
+    /// authorizations were fetched.
+    async fn order_from_hostile_ca(names: usize, authorizations: usize) -> (String, usize) {
+        let (directory_url, ca_bundle, fetched) = hostile_ca(authorizations);
+        let group = EcGroup::from_curve_name(Nid::SECP384R1).expect("curve");
+        let request = Request {
+            settings: Settings {
+                directory_url,
+                ca_bundle,
+                names: Vec::new(),
+                eab_key_id: None,
+                replace_fingerprint: None,
+            },
+            names: (0..names).map(|n| format!("bmc{n}.lan")).collect(),
+            key: PKey::from_ec_key(EcKey::generate(&group).expect("key")).expect("pkey"),
+            account: None,
+            eab: None,
+        };
+        let failure = issue(request, Tokens::default(), Box::new(|_, _| Ok(())))
+            .await
+            .expect_err("a hostile CA");
+        (failure.message, fetched.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn more_authorizations_than_names_are_refused() {
+        let (message, fetched) = order_from_hostile_ca(1, 50).await;
+        assert!(message.contains("50 authorizations"), "{message}");
+        assert_eq!(fetched, 0);
+    }
+
+    #[tokio::test]
+    async fn one_attempt_reads_a_limited_amount() {
+        let (message, fetched) = order_from_hostile_ca(10, 10).await;
+        assert!(message.contains("sent too much"), "{message}");
+        assert!(fetched <= 5, "{fetched}");
+    }
 
     #[test]
     fn a_token_is_answered_only_while_it_is_published() {
