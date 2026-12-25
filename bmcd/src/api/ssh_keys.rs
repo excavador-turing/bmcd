@@ -25,7 +25,9 @@
 //! must not be able to leave a key behind that outlives the password change.
 
 use crate::api::into_legacy_response::LegacyResponse;
-use crate::app::ssh_keys::{is_fingerprint, AuthorizedKeys, KeyError, NewKey, StoreError};
+use crate::app::ssh_keys::{
+    is_fingerprint, Added, AuthorizedKeys, KeyError, NewKey, Removed, StoreError,
+};
 use crate::authentication::authentication_context::{actor_label, Actor};
 use actix_web::error::JsonPayloadError;
 use actix_web::http::StatusCode;
@@ -97,17 +99,70 @@ async fn blocking<T: Send + 'static>(
     done.map_err(|error| {
         let status = match error {
             StoreError::NotFound => StatusCode::NOT_FOUND,
-            StoreError::Io { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            StoreError::Io { .. } | StoreError::NotDurable { .. } => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+            StoreError::Full => StatusCode::INSUFFICIENT_STORAGE,
             StoreError::Symlink(_)
             | StoreError::WrongKind(_)
             | StoreError::TooLarge(_)
-            | StoreError::TooMany => StatusCode::CONFLICT,
+            | StoreError::TooMany
+            | StoreError::Restricted => StatusCode::CONFLICT,
         };
         if status != StatusCode::NOT_FOUND {
             tracing::warn!("SSH keys: {error}");
         }
         LegacyResponse::Error(status, error.to_string().into())
     })
+}
+
+/// The audit line: what goes to the system log as well (see `main.rs`).
+fn audit(action: &str, fingerprint: &str, actor: &str, peer: &str, outcome: &str) {
+    tracing::info!(
+        target: "audit",
+        action,
+        fingerprint,
+        actor,
+        peer,
+        outcome,
+        "{action} {fingerprint} by {actor} from {peer}: {outcome}"
+    );
+}
+
+/// The change and its audit line in one piece of blocking work: it runs to the
+/// end also when the client has gone and the request is dropped, so there is
+/// no change without a line.
+fn add_and_audit(
+    store: &AuthorizedKeys,
+    new: NewKey,
+    actor: &str,
+    peer: &str,
+) -> Result<Added, StoreError> {
+    let fingerprint = new.fingerprint().to_string();
+    let added = store.add(new);
+    let outcome = match &added {
+        Ok(added) if added.added => "added".to_string(),
+        Ok(_) => "already there, nothing changed".to_string(),
+        Err(error) => error.to_string(),
+    };
+    audit("ssh_key_add", &fingerprint, actor, peer, &outcome);
+    added
+}
+
+/// See [`add_and_audit`].
+fn remove_and_audit(
+    store: &AuthorizedKeys,
+    fingerprint: &str,
+    actor: &str,
+    peer: &str,
+) -> Result<Removed, StoreError> {
+    let removed = store.remove(fingerprint);
+    let outcome = match &removed {
+        Ok(removed) => format!("removed, {} left", removed.keys),
+        Err(error) => error.to_string(),
+    };
+    audit("ssh_key_remove", fingerprint, actor, peer, &outcome);
+    removed
 }
 
 async fn list(store: web::Data<AuthorizedKeys>) -> Result<HttpResponse, LegacyResponse> {
@@ -122,19 +177,10 @@ async fn add(
 ) -> Result<HttpResponse, LegacyResponse> {
     let (actor, peer) = who(&request);
     let new = NewKey::parse(&body.key).map_err(|error: KeyError| {
-        tracing::warn!("refused an SSH key from {actor} at {peer}: {error}");
+        audit("ssh_key_add", "-", &actor, &peer, &error.to_string());
         LegacyResponse::bad_request(error.to_string())
     })?;
-    let fingerprint = new.fingerprint().to_string();
-    let added = blocking(move || store.add(new)).await?;
-    tracing::info!(
-        "SSH key {}: {fingerprint} by {actor} from {peer}",
-        if added.added {
-            "added"
-        } else {
-            "already there, nothing changed"
-        }
-    );
+    let added = blocking(move || add_and_audit(&store, new, &actor, &peer)).await?;
     let status = if added.added {
         StatusCode::CREATED
     } else {
@@ -155,12 +201,7 @@ async fn remove(
         ));
     }
     let (actor, peer) = who(&request);
-    let wanted = fingerprint.clone();
-    let removed = blocking(move || store.remove(&wanted)).await?;
-    tracing::info!(
-        "SSH key removed: {fingerprint} by {actor} from {peer}, {} left",
-        removed.keys
-    );
+    let removed = blocking(move || remove_and_audit(&store, &fingerprint, &actor, &peer)).await?;
     Ok(HttpResponse::Ok().json(removed))
 }
 
@@ -171,6 +212,7 @@ mod tests {
     use actix_web::test::{call_service, init_service, read_body_json, TestRequest};
     use actix_web::App;
     use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
 
     async fn answer<S, B>(app: &S, request: TestRequest) -> (StatusCode, Value)
     where
@@ -204,11 +246,12 @@ mod tests {
 
         let (status, body) = answer(&app, TestRequest::get().uri(URI)).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({ "keys": [], "unreadable_lines": 0 }));
+        assert_eq!(body, json!({ "keys": [], "unreadable_lines": [] }));
 
         let key = json!({
             "fingerprint": ED25519_FP, "type": "ssh-ed25519",
-            "comment": "ed25519@test", "bits": 256, "options": false
+            "comment": "ed25519@test", "bits": 256, "options": false,
+            "cert_authority": false
         });
         let (status, body) = answer(&app, post(ED25519_KEY)).await;
         assert_eq!(status, StatusCode::CREATED);
@@ -283,6 +326,89 @@ mod tests {
             assert!(!body.to_string().contains(SECRET), "{body}");
         }
         assert!(!dir.path().join(".ssh").exists(), "nothing was written");
+    }
+
+    /// A page on another site can send text/plain without asking first, so
+    /// JSON under that name is not accepted.
+    #[actix_web::test]
+    async fn a_text_plain_post_is_refused() {
+        let dir = tempfile::TempDir::with_prefix("ssh-api-text").unwrap();
+        let app = app!(dir);
+        let request = TestRequest::post()
+            .uri(URI)
+            .insert_header(("content-type", "text/plain"))
+            .set_payload(json!({ "key": ED25519_KEY }).to_string());
+        let (status, body) = answer(&app, request).await;
+        assert!(status.is_client_error(), "{status} {body}");
+        assert!(!dir.path().join(".ssh").exists(), "nothing was written");
+    }
+
+    #[actix_web::test]
+    async fn a_restricted_line_is_a_conflict_that_says_so() {
+        let dir = tempfile::TempDir::with_prefix("ssh-api-restricted").unwrap();
+        std::fs::create_dir(dir.path().join(".ssh")).unwrap();
+        let file = dir.path().join(".ssh/authorized_keys");
+        std::fs::write(&file, format!("cert-authority {ED25519_KEY}\n")).unwrap();
+        let app = app!(dir);
+        let post = TestRequest::post()
+            .uri(URI)
+            .set_json(json!({ "key": ED25519_KEY }));
+        let (status, body) = answer(&app, post).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let result = body["response"][0]["result"].as_str().unwrap();
+        assert!(result.contains("Nothing was changed"), "{result}");
+        let (_, body) = answer(&app, TestRequest::get().uri(URI)).await;
+        assert_eq!(body["keys"][0]["cert_authority"], true);
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `main.rs` sends only the `audit` target to the system log. The line is
+    /// written by the same call that makes the change.
+    #[test]
+    fn every_change_writes_a_line_with_the_audit_target() {
+        let dir = tempfile::TempDir::with_prefix("ssh-api-audit").unwrap();
+        let store = AuthorizedKeys::new(dir.path().join(".ssh/authorized_keys"));
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        // A second dispatcher alive makes tracing ask all of them whether a
+        // line is wanted, not only whatever another test's thread has.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        tracing::subscriber::with_default(subscriber, || {
+            let new = NewKey::parse(ED25519_KEY).unwrap();
+            add_and_audit(&store, new, "ada", "10.0.0.1").unwrap();
+            remove_and_audit(&store, ED25519_FP, "ada", "10.0.0.1").unwrap();
+            remove_and_audit(&store, ED25519_FP, "ada", "10.0.0.1").unwrap_err();
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = log.lines().filter(|l| l.contains(" audit: ")).collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        for (line, expected) in lines.iter().zip([
+            "ssh_key_add",
+            "removed, 0 left",
+            "no key with that fingerprint",
+        ]) {
+            assert!(line.contains(expected), "{line}");
+            assert!(line.contains(ED25519_FP), "{line}");
+            assert!(line.contains("by ada from 10.0.0.1"), "{line}");
+        }
+        assert!(!log.contains("AAAAC3"), "the key is not logged: {log}");
     }
 
     #[actix_web::test]

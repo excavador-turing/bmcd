@@ -24,7 +24,7 @@
 //! it, and is identified by the SHA-256 of that blob, which is what
 //! `ssh-keygen -lf` prints.
 
-use crate::utils::write_durably_with_mode;
+use crate::utils::replace_durably;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
 use openssl::bn::BigNumContext;
@@ -79,14 +79,17 @@ pub struct Key {
     pub bits: Option<u32>,
     /// The line starts with options (`from=`, `command=`, ...).
     pub options: bool,
+    /// One of them is `cert-authority`: the key itself does not log in, and
+    /// whatever it has signed does.
+    pub cert_authority: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Listing {
     pub keys: Vec<Key>,
-    /// Lines that are neither blank, nor a comment, nor a key the daemon can
-    /// read. They are kept as they are.
-    pub unreadable_lines: usize,
+    /// Numbers (the first line is 1) of the lines that are neither blank, nor
+    /// a comment, nor a key the daemon can read. They are kept as they are.
+    pub unreadable_lines: Vec<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,6 +157,11 @@ pub enum KeyError {
     RsaTooLong,
     #[error("the comment is longer than 256 bytes")]
     CommentTooLong,
+    #[error(
+        "the comment holds characters that change how text is shown (direction marks, \
+         line or paragraph separators)"
+    )]
+    HiddenCharacters,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -168,6 +176,19 @@ pub enum StoreError {
     TooMany,
     #[error("no key with that fingerprint")]
     NotFound,
+    #[error(
+        "this key is in the file already, but only in a line with options (from=, command=, \
+         cert-authority, ...) that limits what it can do. Nothing was changed: remove it \
+         first, or edit the file by hand"
+    )]
+    Restricted,
+    #[error("the storage is full: nothing was changed")]
+    Full,
+    #[error(
+        "{path} was changed, but it could not be made sure that the change survives a \
+         power cut: {source}. Look at the list again after a restart"
+    )]
+    NotDurable { path: PathBuf, source: io::Error },
     #[error("could not {what} {path}: {source}")]
     Io {
         what: &'static str,
@@ -208,6 +229,11 @@ impl NewKey {
         }
         let (encoded, comment) = split_token(rest);
         let blob = STANDARD.decode(encoded).map_err(|_| KeyError::Malformed)?;
+        // The plain form only: the name inside is the word in front, though
+        // `sshd` would take an alias of it too.
+        if Wire(&blob).string()? != kind.as_bytes() {
+            return Err(KeyError::TypeMismatch);
+        }
         let parsed = inspect(kind, &blob)?;
         if kind == RSA {
             match parsed.bits {
@@ -218,6 +244,9 @@ impl NewKey {
         }
         if comment.len() > MAX_COMMENT_BYTES {
             return Err(KeyError::CommentTooLong);
+        }
+        if comment.chars().any(is_hidden) {
+            return Err(KeyError::HiddenCharacters);
         }
 
         let mut written = format!("{kind} {}", STANDARD.encode(&parsed.blob));
@@ -232,6 +261,7 @@ impl NewKey {
                 comment: comment.to_string(),
                 bits: parsed.bits,
                 options: false,
+                cert_authority: false,
             },
             line: written,
         })
@@ -248,6 +278,32 @@ fn looks_private(input: &str) -> bool {
     (input.contains("BEGIN") && input.contains("PRIVATE KEY"))
         || input.contains("PuTTY-User-Key-File")
         || input.contains("b3BlbnNzaC1rZXktdjE")
+}
+
+/// Characters that reorder or break shown text without being control
+/// characters: they can make one key look like another.
+fn is_hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// A comment from the file, safe to show: what cannot be seen is written out.
+fn shown(comment: &str) -> String {
+    let mut out = String::with_capacity(comment.len());
+    for c in comment.chars() {
+        if c != '\t' && (c.is_control() || is_hidden(c)) {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Say what is wrong with a line whose first word is not an accepted type.
@@ -351,27 +407,57 @@ struct Blob {
     blob: Vec<u8>,
 }
 
-/// Read a key blob to its end and check that it is a `kind` key.
+/// The type a name stands for. OpenSSH knows some keys under more than one
+/// name, both in front of a line and inside the blob, and writes them back
+/// under the first.
+fn canonical_kind(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ssh-ed25519" => ED25519,
+        "ssh-rsa" | "rsa-sha2-256" | "rsa-sha2-512" => RSA,
+        "ssh-dss" => DSA,
+        "ecdsa-sha2-nistp256" => ECDSA_256,
+        "ecdsa-sha2-nistp384" => ECDSA_384,
+        "ecdsa-sha2-nistp521" => ECDSA_521,
+        "sk-ssh-ed25519@openssh.com" => SK_ED25519,
+        "sk-ecdsa-sha2-nistp256@openssh.com" | "webauthn-sk-ecdsa-sha2-nistp256@openssh.com" => {
+            SK_ECDSA
+        }
+        _ => return None,
+    })
+}
+
+/// A name inside a blob. OpenSSH reads it as a C string that may end in a NUL.
+fn c_string(value: &[u8]) -> &[u8] {
+    value.strip_suffix(&[0]).unwrap_or(value)
+}
+
+/// Read a key blob to its end, check that it is a `kind` key, and write it
+/// again the way OpenSSH does.
 fn inspect(kind: &str, blob: &[u8]) -> Result<Blob, KeyError> {
     let mut wire = Wire(blob);
-    if wire.string()? != kind.as_bytes() {
+    let inner = std::str::from_utf8(c_string(wire.string()?))
+        .ok()
+        .and_then(canonical_kind);
+    if inner != Some(kind) {
         return Err(KeyError::TypeMismatch);
     }
-    let mut canonical = blob.to_vec();
+    let mut canonical = Vec::with_capacity(blob.len());
+    put_string(&mut canonical, kind.as_bytes());
     let bits = match kind {
         ED25519 | SK_ED25519 => {
-            if wire.string()?.len() != 32 {
+            let public = wire.string()?;
+            if public.len() != 32 {
                 return Err(KeyError::Malformed);
             }
+            put_string(&mut canonical, public);
             if kind == SK_ED25519 {
-                wire.string()?; // the FIDO application
+                // The FIDO application.
+                put_string(&mut canonical, c_string(wire.string()?));
             }
             256
         }
         RSA | DSA => {
             let count = if kind == RSA { 2 } else { 4 };
-            canonical.clear();
-            put_string(&mut canonical, kind.as_bytes());
             let mut numbers = Vec::with_capacity(count);
             for _ in 0..count {
                 let number = wire.positive()?;
@@ -381,12 +467,25 @@ fn inspect(kind: &str, blob: &[u8]) -> Result<Blob, KeyError> {
             // RSA is `e, n`: the modulus is second. DSA is `p, q, g, y`.
             bit_length(numbers[if kind == RSA { 1 } else { 0 }])
         }
-        ECDSA_256 => ecdsa(&mut wire, b"nistp256", Nid::X9_62_PRIME256V1, 256)?,
-        ECDSA_384 => ecdsa(&mut wire, b"nistp384", Nid::SECP384R1, 384)?,
-        ECDSA_521 => ecdsa(&mut wire, b"nistp521", Nid::SECP521R1, 521)?,
+        ECDSA_256 => ecdsa(
+            &mut wire,
+            &mut canonical,
+            b"nistp256",
+            Nid::X9_62_PRIME256V1,
+            256,
+        )?,
+        ECDSA_384 => ecdsa(&mut wire, &mut canonical, b"nistp384", Nid::SECP384R1, 384)?,
+        ECDSA_521 => ecdsa(&mut wire, &mut canonical, b"nistp521", Nid::SECP521R1, 521)?,
         SK_ECDSA => {
-            let bits = ecdsa(&mut wire, b"nistp256", Nid::X9_62_PRIME256V1, 256)?;
-            wire.string()?; // the FIDO application
+            let bits = ecdsa(
+                &mut wire,
+                &mut canonical,
+                b"nistp256",
+                Nid::X9_62_PRIME256V1,
+                256,
+            )?;
+            // The FIDO application.
+            put_string(&mut canonical, c_string(wire.string()?));
             bits
         }
         _ => return Err(KeyError::NotAKey),
@@ -399,8 +498,14 @@ fn inspect(kind: &str, blob: &[u8]) -> Result<Blob, KeyError> {
 }
 
 /// The curve name and an uncompressed point that lies on that curve.
-fn ecdsa(wire: &mut Wire, curve: &[u8], nid: Nid, bits: u32) -> Result<u32, KeyError> {
-    if wire.string()? != curve {
+fn ecdsa(
+    wire: &mut Wire,
+    canonical: &mut Vec<u8>,
+    curve: &[u8],
+    nid: Nid,
+    bits: u32,
+) -> Result<u32, KeyError> {
+    if c_string(wire.string()?) != curve {
         return Err(KeyError::Malformed);
     }
     let point = wire.string()?;
@@ -414,6 +519,8 @@ fn ecdsa(wire: &mut Wire, curve: &[u8], nid: Nid, bits: u32) -> Result<u32, KeyE
         Ok(())
     };
     on_curve().map_err(|_| KeyError::Malformed)?;
+    put_string(canonical, curve);
+    put_string(canonical, point);
     Ok(bits)
 }
 
@@ -424,45 +531,76 @@ enum Line {
     Unreadable,
 }
 
-/// Read one line of the file the way `sshd` does: a key, or options and then
-/// a key.
+/// Read one line of the file the way `sshd` does (`auth_check_authkeys_file`
+/// and `auth_check_authkey_line`, OpenSSH 9.9p2): a key, or options and then a
+/// key.
 fn read_line(line: &[u8]) -> Line {
-    let text = String::from_utf8_lossy(line);
-    let text = text
-        .trim_end_matches(['\n', '\r'])
-        .trim_start_matches([' ', '\t']);
-    if text.is_empty() || text.starts_with('#') {
+    // `sshd` holds the line as a C string: a NUL ends it.
+    let seen = line.split(|&byte| byte == 0).next().unwrap_or_default();
+    let cut = seen.len() < line.len();
+    let text = String::from_utf8_lossy(seen);
+    let text = text.trim_start_matches([' ', '\t']);
+    if text.starts_with('#') || (!cut && text.chars().all(is_c_space)) {
         return Line::Nothing;
     }
     if let Some(key) = read_key(text) {
         return Line::Key(key);
     }
-    match skip_options(text).and_then(read_key) {
+    let Some(rest) = skip_options(text) else {
+        return Line::Unreadable;
+    };
+    match read_key(rest) {
         Some(key) => Line::Key(Key {
             options: true,
+            cert_authority: has_cert_authority(text[..text.len() - rest.len()].trim_end()),
             ..key
         }),
         None => Line::Unreadable,
     }
 }
 
-/// `type base64 [comment]`. Looser than what can be added: a short RSA, a DSA
-/// or a larger ECDSA key put there by hand is listed, so that it can be removed.
+/// The white space of C's `isspace`, which OpenSSH's base64 decoder skips.
+fn is_c_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r')
+}
+
+/// `type base64 [comment]`, split the way OpenSSH's `sshkey_read` splits it:
+/// a space or a tab ends the type and the base64, and other white space inside
+/// the base64 is skipped. Looser than what can be added, because a key that
+/// `sshd` honours must be listed and removable.
 fn read_key(text: &str) -> Option<Key> {
-    let (kind, rest) = split_token(text);
-    if !ACCEPTED.contains(&kind) && ![DSA, ECDSA_384, ECDSA_521].contains(&kind) {
-        return None;
-    }
-    let (encoded, comment) = split_token(rest);
+    let (token, rest) = text.split_at(text.find([' ', '\t'])?);
+    let kind = canonical_kind(token)?;
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let (encoded, comment) = rest.split_at(rest.find([' ', '\t']).unwrap_or(rest.len()));
+    let encoded: String = encoded.chars().filter(|&c| !is_c_space(c)).collect();
     let blob = STANDARD.decode(encoded).ok()?;
     let parsed = inspect(kind, &blob).ok()?;
     Some(Key {
         fingerprint: fingerprint(&parsed.blob),
         kind: kind.to_string(),
-        comment: comment.trim().to_string(),
+        comment: shown(comment.trim_matches(is_c_space)),
         bits: parsed.bits,
         options: false,
+        cert_authority: false,
     })
+}
+
+/// Whether `cert-authority` is one of the comma-separated options. `sshd`
+/// compares option names without regard to case.
+fn has_cert_authority(options: &str) -> bool {
+    let mut quoted = false;
+    let mut escaped = false;
+    options
+        .split(|c| {
+            let separator = c == ',' && !quoted;
+            if c == '"' && !escaped {
+                quoted = !quoted;
+            }
+            escaped = c == '\\';
+            separator
+        })
+        .any(|option| option.trim().eq_ignore_ascii_case("cert-authority"))
 }
 
 /// What follows the options: they end at the first space outside quotes.
@@ -491,12 +629,12 @@ fn lines(content: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn parse(content: &[u8]) -> Listing {
     let mut listing = Listing {
         keys: Vec::new(),
-        unreadable_lines: 0,
+        unreadable_lines: Vec::new(),
     };
-    for line in lines(content) {
+    for (number, line) in (1..).zip(lines(content)) {
         match read_line(line) {
             Line::Key(key) => listing.keys.push(key),
-            Line::Unreadable => listing.unreadable_lines += 1,
+            Line::Unreadable => listing.unreadable_lines.push(number),
             Line::Nothing => {}
         }
     }
@@ -512,15 +650,27 @@ fn changing() -> MutexGuard<'static, ()> {
     CHANGING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Replaces a file: see [`replace_durably`] for the two errors.
+type Replace = fn(&Path, &[u8]) -> io::Result<io::Result<()>>;
+
+fn replace_private(path: &Path, content: &[u8]) -> io::Result<io::Result<()>> {
+    replace_durably(path, content, Some(0o600))
+}
+
 /// One `authorized_keys` file. Every method blocks.
 #[derive(Clone, Debug)]
 pub struct AuthorizedKeys {
     path: PathBuf,
+    /// [`replace_private`]; a test puts a full or failing disk here.
+    replace: Replace,
 }
 
 impl AuthorizedKeys {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        AuthorizedKeys { path: path.into() }
+        AuthorizedKeys {
+            path: path.into(),
+            replace: replace_private,
+        }
     }
 
     pub fn list(&self) -> Result<Listing, StoreError> {
@@ -531,15 +681,23 @@ impl AuthorizedKeys {
         let _guard = changing();
         let mut content = self.read()?;
         let present = parse(&content).keys;
-        if let Some(there) = present
-            .iter()
-            .find(|key| key.fingerprint == new.key.fingerprint)
-        {
+        let same = || {
+            present
+                .iter()
+                .filter(|key| key.fingerprint == new.key.fingerprint)
+        };
+        // A line without options is the key as it was asked for. With only
+        // restricted lines, "already there" would promise a login that may
+        // not work.
+        if let Some(there) = same().find(|key| !key.options) {
             return Ok(Added {
                 added: false,
                 key: there.clone(),
                 keys: present.len(),
             });
+        }
+        if same().next().is_some() {
+            return Err(StoreError::Restricted);
         }
         if present.len() >= MAX_KEYS {
             return Err(StoreError::TooMany);
@@ -591,7 +749,10 @@ impl AuthorizedKeys {
 
     fn io(&self, what: &'static str, path: &Path) -> impl FnOnce(io::Error) -> StoreError {
         let path = path.to_path_buf();
-        move |source| StoreError::Io { what, path, source }
+        move |source| match source.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => StoreError::Full,
+            _ => StoreError::Io { what, path, source },
+        }
     }
 
     /// Whether the directory is there. A link in its place is refused: a
@@ -674,8 +835,12 @@ impl AuthorizedKeys {
     /// Replace the file. The new one belongs to the daemon's user, root.
     fn write(&self, content: &[u8]) -> Result<(), StoreError> {
         self.prepare_directory()?;
-        write_durably_with_mode(&self.path, content, Some(0o600))
-            .map_err(self.io("write", &self.path))
+        (self.replace)(&self.path, content)
+            .map_err(self.io("write", &self.path))?
+            .map_err(|source| StoreError::NotDurable {
+                path: self.path.clone(),
+                source,
+            })
     }
 }
 
@@ -787,7 +952,7 @@ pub mod tests {
             format!("{ECDSA384_KEY}\n{ECDSA521_KEY}\n").as_bytes(),
         );
         let listing = store.list().unwrap();
-        assert_eq!(listing.unreadable_lines, 0);
+        assert!(listing.unreadable_lines.is_empty());
         let shown: Vec<_> = listing
             .keys
             .iter()
@@ -938,12 +1103,16 @@ pub mod tests {
         content
     }
 
+    /// Every line of the file is a key in the list, a numbered unreadable
+    /// line, blank, or a comment.
     #[test]
     fn a_hand_edited_file_is_listed_with_nothing_hidden() {
         let (_dir, store) = store();
         put(&store, &by_hand());
         let listing = store.list().unwrap();
-        assert_eq!(listing.unreadable_lines, 2);
+        // Lines 1 and 5 are comments, 2 is blank, 3 and 7 are keys.
+        assert_eq!(listing.unreadable_lines, [4, 6]);
+        assert_eq!(lines(&by_hand()).count(), 7);
         let shown: Vec<_> = listing
             .keys
             .iter()
@@ -994,7 +1163,7 @@ pub mod tests {
     #[test]
     fn a_key_that_is_there_is_not_added_again() {
         let (_dir, store) = store();
-        let content = format!("no-pty {ED25519_KEY}\n");
+        let content = format!("no-pty {OTHER_KEY}\n{ED25519_KEY}\n");
         put(&store, content.as_bytes());
         std::fs::set_permissions(&store.path, Permissions::from_mode(0o644)).unwrap();
 
@@ -1002,11 +1171,170 @@ pub mod tests {
         let same = ED25519_KEY.replace("ed25519@test", "another name");
         let added = store.add(new(&same)).unwrap();
         assert!(!added.added);
-        assert_eq!(added.keys, 1);
-        assert!(added.key.options, "the answer describes the line there is");
-        assert_eq!(added.key.comment, "ed25519@test");
+        assert_eq!(added.keys, 2);
+        assert_eq!(added.key.comment, "ed25519@test", "the line that is there");
         assert_eq!(std::fs::read_to_string(&store.path).unwrap(), content);
         assert_eq!(mode_of(&store.path), 0o644, "nothing changed");
+    }
+
+    #[test]
+    fn a_key_that_is_there_only_with_options_is_refused_and_flagged() {
+        let (_dir, store) = store();
+        for (options, is_ca) in [
+            ("no-pty", false),
+            ("from=\"10.0.0.1,cert-authority\"", false),
+            ("command=\"a \\\",cert-authority,\"", false),
+            ("cert-authority", true),
+            ("no-pty,CERT-AUTHORITY,principals=\"a,b\"", true),
+        ] {
+            let content = format!("{options} {ED25519_KEY}\n");
+            put(&store, content.as_bytes());
+            let listed = &store.list().unwrap().keys[0];
+            assert!(listed.options, "{options}");
+            assert_eq!(listed.cert_authority, is_ca, "{options}");
+            assert!(
+                matches!(store.add(new(ED25519_KEY)), Err(StoreError::Restricted)),
+                "{options}"
+            );
+            assert_eq!(std::fs::read_to_string(&store.path).unwrap(), content);
+        }
+    }
+
+    /// The lines that OpenSSH reads although they are not the plain form.
+    /// Each must be listed under the key's one fingerprint, so that removing
+    /// it leaves no line that lets the key in.
+    #[test]
+    fn every_spelling_sshd_honours_is_listed_and_removed() {
+        let (_dir, store) = store();
+        let rsa = RSA2048_KEY.split(' ').nth(1).unwrap();
+        let ed = ED25519_KEY.split(' ').nth(1).unwrap();
+        let sk = SK_ECDSA_KEY.split(' ').nth(1).unwrap();
+        // The same RSA key with an alias as the name inside.
+        let renamed = |line: &str, from: &str, to: &[u8]| {
+            let mut blob = Vec::new();
+            put_string(&mut blob, to);
+            blob.extend_from_slice(&blob_of(line)[4 + from.len()..]);
+            STANDARD.encode(blob)
+        };
+        let inner_alias = renamed(RSA2048_KEY, RSA, b"rsa-sha2-256");
+        let inner_nul = renamed(ED25519_KEY, ED25519, b"ssh-ed25519\0");
+        let webauthn = "webauthn-sk-ecdsa-sha2-nistp256@openssh.com";
+        let split = |b64: &str, with: &str| format!("{}{with}{}", &b64[..10], &b64[10..]);
+        let sk_fp = new(SK_ECDSA_KEY).key.fingerprint;
+        for (fingerprint, spellings) in [
+            (
+                RSA2048_FP,
+                vec![
+                    format!("rsa-sha2-256 {rsa} c"),
+                    format!("no-pty rsa-sha2-512 {rsa} c"),
+                    format!("ssh-rsa {inner_alias} c"),
+                    format!("rsa-sha2-512 {inner_alias}"),
+                ],
+            ),
+            (
+                ED25519_FP,
+                vec![
+                    format!("ssh-ed25519 {} c", split(ed, "\u{c}")),
+                    format!("ssh-ed25519 {}\r\u{b} c", split(ed, "\r")),
+                    format!("ssh-ed25519 {ed}\u{b} c"),
+                    format!("ssh-ed25519\t{ed}\0junk"),
+                    format!("ssh-ed25519 {ed} c\0 more"),
+                    format!("ssh-ed25519 {inner_nul} c"),
+                    format!("  from=\"a b\"\t ssh-ed25519 {ed}\u{c}"),
+                ],
+            ),
+            (
+                sk_fp.as_str(),
+                vec![
+                    format!("{webauthn} {sk} c"),
+                    format!("sk-ecdsa-sha2-nistp256@openssh.com {sk}"),
+                ],
+            ),
+        ] {
+            let mut content = b"# keep\n".to_vec();
+            for line in &spellings {
+                content.extend_from_slice(line.as_bytes());
+                content.push(b'\n');
+            }
+            put(&store, &content);
+            let listing = store.list().unwrap();
+            assert!(listing.unreadable_lines.is_empty(), "{spellings:?}");
+            assert_eq!(listing.keys.len(), spellings.len());
+            for (key, line) in listing.keys.iter().zip(&spellings) {
+                assert_eq!(key.fingerprint, fingerprint, "{line:?}");
+            }
+            assert_eq!(store.remove(fingerprint).unwrap().keys, 0);
+            assert_eq!(std::fs::read(&store.path).unwrap(), b"# keep\n");
+        }
+    }
+
+    #[test]
+    fn what_sshd_would_not_read_is_reported_by_line_number() {
+        let (_dir, store) = store();
+        let ed = ED25519_KEY.split(' ').nth(1).unwrap();
+        put(
+            &store,
+            format!(
+                "ssh-ed25519\0 {ed}\n\0ssh-ed25519 {ed}\ncommand=\"open ssh-ed25519 {ed}\n\
+                 SSH-ED25519 {ed}\nssh-ed25519\u{c}{ed} c\n\u{c}\n"
+            )
+            .as_bytes(),
+        );
+        let listing = store.list().unwrap();
+        assert!(listing.keys.is_empty(), "{:?}", listing.keys);
+        assert_eq!(listing.unreadable_lines, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn hidden_characters_are_refused_when_new_and_written_out_when_listed() {
+        for hidden in [
+            '\u{61c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}',
+            '\u{2066}', '\u{2069}',
+        ] {
+            let line = format!("{ED25519_KEY}{hidden}x");
+            assert_eq!(
+                NewKey::parse(&line).unwrap_err(),
+                KeyError::HiddenCharacters,
+                "{hidden:?}"
+            );
+        }
+        // Ordinary non-Latin text stays.
+        new(&format!("{ED25519_KEY} \u{43c}\u{43e}\u{439} \u{5d0}"));
+
+        let (_dir, store) = store();
+        put(
+            &store,
+            format!("{ED25519_KEY} a\u{202e}b\u{2028}c\u{1b}d\n").as_bytes(),
+        );
+        assert_eq!(
+            store.list().unwrap().keys[0].comment,
+            "ed25519@test a\\u202eb\\u2028c\\u001bd"
+        );
+    }
+
+    #[test]
+    fn a_full_or_failing_disk_is_never_reported_as_done() {
+        let (_dir, mut store) = store();
+        let content = format!("{ED25519_KEY}\n{OTHER_KEY}\n");
+        put(&store, content.as_bytes());
+
+        store.replace = |_, _| Err(io::Error::from_raw_os_error(nix::libc::ENOSPC));
+        assert!(matches!(store.remove(ED25519_FP), Err(StoreError::Full)));
+        assert!(matches!(store.add(new(RSA2048_KEY)), Err(StoreError::Full)));
+
+        store.replace = |_, _| Err(io::Error::from_raw_os_error(nix::libc::EIO));
+        assert!(matches!(
+            store.remove(ED25519_FP),
+            Err(StoreError::Io { .. })
+        ));
+
+        // Replaced, but the directory did not reach the media.
+        store.replace = |_, _| Ok(Err(io::Error::from_raw_os_error(nix::libc::EIO)));
+        assert!(matches!(
+            store.remove(ED25519_FP),
+            Err(StoreError::NotDurable { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), content);
     }
 
     #[test]

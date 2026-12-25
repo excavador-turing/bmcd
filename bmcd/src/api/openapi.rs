@@ -558,7 +558,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "getSshKeys",
                     "description": "What is in `/root/.ssh/authorized_keys`, one entry per key \
                                     line. Lines that are neither blank, a comment nor a readable \
-                                    key are counted, and are never changed. Refused while the \
+                                    key are given by number, and are never changed. Refused while the \
                                     board is on its factory password, as are the two writes. 409 \
                                     when the file or its directory is a symbolic link.",
                     "responses": {
@@ -568,7 +568,9 @@ fn access_paths() -> Vec<(String, Value)> {
                                      "required": ["keys", "unreadable_lines"],
                                      "properties": {
                                          "keys": { "type": "array", "items": component_ref("SshKey") },
-                                         "unreadable_lines": { "type": "integer" }
+                                         "unreadable_lines": { "type": "array",
+                                             "items": { "type": "integer" },
+                                             "description": "Line numbers; the first line is 1." }
                                      }
                                  })}}},
                         "default": legacy
@@ -584,7 +586,9 @@ fn access_paths() -> Vec<(String, Value)> {
                                     certificate, DSA and a second line are refused with 400. The \
                                     comment is at most 256 bytes, the request at most 16 KiB, the \
                                     file at most 64 keys (409). Adding a key that is there already \
-                                    changes nothing and answers 200.",
+                                    changes nothing and answers 200. If it is there only in a line \
+                                    with options (`cert-authority` included), the answer is 409 and \
+                                    nothing changes. 507 when the storage is full.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
                         "type": "object",
                         "required": ["key"],
@@ -602,7 +606,9 @@ fn access_paths() -> Vec<(String, Value)> {
                     "summary": "Remove an SSH key by its fingerprint",
                     "operationId": "removeSshKey",
                     "description": "Takes away every line holding that key and nothing else. The \
-                                    last key may be removed. 404 when no line has the fingerprint.",
+                                    last key may be removed. 404 when no line has the fingerprint. \
+                                    507 when the storage is full and nothing changed; 500 when it \
+                                    could not be made sure that the removal survives a power cut.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
                         "type": "object",
                         "required": ["fingerprint"],
@@ -1340,14 +1346,16 @@ pub fn document() -> Value {
         "SshKey".to_string(),
         json!({
             "type": "object",
-            "required": ["fingerprint", "type", "comment", "bits", "options"],
+            "required": ["fingerprint", "type", "comment", "bits", "options", "cert_authority"],
             "properties": {
                 "fingerprint": { "type": "string", "description": "As `ssh-keygen -lf` prints it." },
                 "type": { "type": "string" },
                 "comment": { "type": "string" },
                 "bits": { "type": ["integer", "null"] },
                 "options": { "type": "boolean",
-                             "description": "The line starts with options such as `from=`." }
+                             "description": "The line starts with options such as `from=`." },
+                "cert_authority": { "type": "boolean",
+                    "description": "One option is `cert-authority`: what this key signed logs in." }
             }
         }),
     );
@@ -1835,6 +1843,7 @@ mod tests {
                 comment: String::new(),
                 bits,
                 options: false,
+                cert_authority: false,
             };
             assert_valid("SshKey", &serde_json::to_value(&key).unwrap());
             let answer = Added {

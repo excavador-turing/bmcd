@@ -59,15 +59,18 @@ const MIN_PASSWORD_LEN: usize = 12;
 use crate::authentication::factory_password::{FactoryPassword, SHADOW_FILE};
 
 pub fn config(cfg: &mut web::ServiceConfig) {
+    mount(cfg, AuthorizedKeys::new(AUTHORIZED_KEYS));
+}
+
+/// The routes, on the given key file: a test must not use root's.
+pub(crate) fn mount(cfg: &mut web::ServiceConfig, keys: AuthorizedKeys) {
     cfg.service(
         web::scope("/access")
             .route("", web::get().to(get_access))
             .route("/password", web::post().to(set_password))
             .route("/client-ca", web::put().to(put_client_ca))
             .route("/client-ca", web::delete().to(delete_client_ca))
-            .service(crate::api::ssh_keys::resource(AuthorizedKeys::new(
-                AUTHORIZED_KEYS,
-            ))),
+            .service(crate::api::ssh_keys::resource(keys)),
     );
 }
 
