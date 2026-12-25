@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.55.1] — 2026-12-25
+
 ### Fixed
 
 - **A firmware upload no longer fills the memory until the daemon is killed.**
