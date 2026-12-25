@@ -1028,15 +1028,96 @@ fn access_paths() -> Vec<(String, Value)> {
             }),
         ),
         (
+            "/api/bmc/tls/acme".to_string(),
+            json!({
+                "get": {
+                    "summary": "Automatic renewal from a private CA (ACME)",
+                    "operationId": "getTlsAcme",
+                    "description": "The settings, without the secrets, and what happened: the last \
+                                    success and attempt, the last error and the next attempt.",
+                    "responses": {
+                        "200": { "description": "Settings and state.",
+                                 "content": { "application/json": { "schema": component_ref("TlsAcme") } } },
+                        "default": legacy
+                    }
+                },
+                "put": {
+                    "summary": "Switch ACME on, or change its settings",
+                    "operationId": "putTlsAcme",
+                    "description": "The board asks the CA for a certificate for its own key, proves it \
+                                    holds the names over http-01 on port 80, and renews at two thirds \
+                                    of the lifetime. The settings are stored and the first attempt \
+                                    starts in the background: read the state for its result. 409 when \
+                                    `redirect_http` is false (port 80 is closed), or when an installed \
+                                    certificate is being served and `replace_installed` is not true.",
+                    "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
+                        "type": "object",
+                        "required": ["directory_url", "ca_bundle"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "directory_url": { "type": "string",
+                                "description": "The https URL of the CA's ACME directory." },
+                            "ca_bundle": { "type": "string",
+                                "description": "PEM. The only roots the CA's own HTTPS certificate is checked against." },
+                            "names": { "type": "array", "items": { "type": "string" }, "maxItems": 10,
+                                "description": "DNS names or IP addresses. Empty or absent: the board's host name." },
+                            "eab": { "type": ["object", "null"],
+                                "description": "External Account Binding, when the CA asks for it. Absent keeps the stored key for the same directory, null removes it.",
+                                "required": ["key_id", "hmac_key"],
+                                "properties": {
+                                    "key_id": { "type": "string" },
+                                    "hmac_key": { "type": "string",
+                                        "description": "Base64url, as the CA prints it. Never returned or logged." }
+                                } },
+                            "replace_installed": { "type": "boolean",
+                                "description": "Let ACME replace a certificate that you installed." }
+                        }
+                    })}}},
+                    "responses": {
+                        "202": { "description": "Stored; the first attempt has been asked for.",
+                                 "content": { "application/json": { "schema": component_ref("TlsAcme") } } },
+                        "default": legacy
+                    }
+                },
+                "delete": {
+                    "summary": "Switch ACME off",
+                    "operationId": "deleteTlsAcme",
+                    "description": "Forgets the account and the secrets. The current certificate stays; \
+                                    remove it with `DELETE /api/bmc/tls/certificate`.",
+                    "responses": {
+                        "200": { "description": "Off.",
+                                 "content": { "application/json": { "schema": component_ref("TlsAcme") } } },
+                        "default": legacy
+                    }
+                }
+            }),
+        ),
+        (
+            "/api/bmc/tls/acme/renew".to_string(),
+            json!({
+                "post": {
+                    "summary": "Ask the CA for a certificate now",
+                    "operationId": "renewTlsAcme",
+                    "description": "Does not wait for the result. 409 while ACME is off.",
+                    "responses": {
+                        "202": { "description": "Asked for.",
+                                 "content": { "application/json": { "schema": component_ref("TlsAcme") } } },
+                        "default": legacy
+                    }
+                }
+            }),
+        ),
+        (
             "/api/bmc/tls/certificate".to_string(),
             json!({
                 "get": {
                     "summary": "The certificate this board serves",
                     "operationId": "getTlsCertificate",
                     "description": "Subject, issuer, validity, fingerprint, key type, the names it \
-                                    asserts, and whether the board issued it (`self-signed`) or \
-                                    somebody installed it (`installed`). Nothing here is secret: all \
-                                    of it is sent to every client during the handshake.",
+                                    asserts, and whether the board issued it (`self-signed`), \
+                                    somebody installed it (`installed`) or ACME did (`acme`). Nothing \
+                                    here is secret: all of it is sent to every client during the \
+                                    handshake.",
                     "responses": {
                         "200": { "description": "What is on the wire now.",
                                  "content": { "application/json": { "schema": component_ref("TlsCertificate") } } },
@@ -1052,7 +1133,8 @@ fn access_paths() -> Vec<(String, Value)> {
                                     authentication, and it must name this board -- a certificate naming \
                                     none of the board's names is one no browser would accept, so it is \
                                     refused with the reason rather than installed. Takes effect on the \
-                                    next connection; no restart, and the session sending this survives.",
+                                    next connection; no restart, and the session sending this survives. \
+                                    409 while ACME is on: switch it off first.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
                         "type": "object",
                         "required": ["certificate", "private_key"],
@@ -1074,7 +1156,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "deleteTlsCertificate",
                     "description": "Removes the installed pair and has the board issue its own, so it is \
                                     never left without a certificate. Refused when the board is already \
-                                    serving its own. Takes effect on the next connection.",
+                                    serving its own, and with 409 while ACME is on. Takes effect on \
+                                    the next connection.",
                     "responses": {
                         "200": { "description": "Removed; the board issued its own.",
                                  "content": { "application/json": { "schema": component_ref("TlsCertificate") } } },
@@ -1269,13 +1352,37 @@ pub fn document() -> Value {
                 "fingerprint": { "type": "string", "description": "SHA-256 over the DER, colon-separated." },
                 "key": { "type": ["string", "null"],
                          "description": "ecdsa-p384, rsa-2048, ed25519. Null when it cannot be described." },
-                "source": { "type": "string", "enum": ["self-signed", "installed"],
-                            "description": "Whether the board issued it. The board renews only its own." },
+                "source": { "type": "string", "enum": ["self-signed", "installed", "acme"],
+                            "description": "Who issued it for the board. The board renews its own and ACME's." },
                 "names": { "type": "array", "items": { "type": "string" },
                            "description": "Every name and address the certificate asserts." },
                 "chain_length": { "type": "integer", "description": "Intermediates sent with the leaf." }
             },
             "required": ["subject", "issuer", "not_before", "not_after", "fingerprint", "key", "source", "names", "chain_length"]
+        }),
+    );
+    let time = json!({ "type": ["string", "null"], "format": "date-time" });
+    schema_components.insert(
+        "TlsAcme".to_string(),
+        json!({
+            "type": "object",
+            "description": "ACME settings without secrets, and state. See GET /api/bmc/tls/acme.",
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "directory_url": { "type": ["string", "null"] },
+                "ca_bundle": { "type": ["string", "null"] },
+                "names": { "type": "array", "items": { "type": "string" },
+                           "description": "As set. Empty: the board's host name." },
+                "eab_key_id": { "type": ["string", "null"], "description": "Which EAB key is stored." },
+                "last_success": time,
+                "last_attempt": time,
+                "last_error": { "type": ["string", "null"] },
+                "next_attempt": time,
+                "waiting_for_clock": { "type": "boolean",
+                    "description": "Nothing is asked of the CA until the clock is synchronised." }
+            },
+            "required": ["enabled", "directory_url", "ca_bundle", "names", "eab_key_id", "last_success",
+                         "last_attempt", "last_error", "next_attempt", "waiting_for_clock"]
         }),
     );
     schema_components.insert(
@@ -1490,6 +1597,10 @@ mod tests {
         ("/api/bmc/access/ssh-keys", "delete"),
         ("/api/bmc/access/client-ca", "put"),
         ("/api/bmc/access/client-ca", "delete"),
+        ("/api/bmc/tls/acme", "get"),
+        ("/api/bmc/tls/acme", "put"),
+        ("/api/bmc/tls/acme", "delete"),
+        ("/api/bmc/tls/acme/renew", "post"),
         ("/api/bmc/tls/certificate", "get"),
         ("/api/bmc/tls/certificate", "put"),
         ("/api/bmc/tls/certificate", "delete"),
@@ -1568,7 +1679,7 @@ mod tests {
             let legacy = path.starts_with("/api/bmc/access")
                 || path.starts_with("/api/bmc/network/switch")
                 || path.starts_with("/api/bmc/network/address")
-                || path == "/api/bmc/tls/certificate";
+                || path.starts_with("/api/bmc/tls/");
             for (_, op) in methods.as_object().unwrap() {
                 let content = &op["responses"]["default"]["content"];
                 if legacy {
@@ -1852,6 +1963,27 @@ mod tests {
                 keys: 1,
             };
             assert_valid("SshKeyAdded", &serde_json::to_value(&answer).unwrap());
+        }
+    }
+
+    /// Off, and on with every field filled.
+    #[test]
+    fn what_the_acme_endpoints_serialise_matches_the_schema() {
+        use crate::app::acme::service::View;
+        for text in [None, Some("x".to_string())] {
+            let view = View {
+                enabled: text.is_some(),
+                directory_url: text.clone(),
+                ca_bundle: text.clone(),
+                names: text.clone().into_iter().collect(),
+                eab_key_id: text.clone(),
+                last_success: text.clone(),
+                last_attempt: text.clone(),
+                last_error: text.clone(),
+                next_attempt: text,
+                waiting_for_clock: false,
+            };
+            assert_valid("TlsAcme", &serde_json::to_value(&view).unwrap());
         }
     }
 

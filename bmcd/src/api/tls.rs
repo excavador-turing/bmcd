@@ -45,6 +45,7 @@
 //! generator run".
 
 use crate::api::into_legacy_response::LegacyResponse;
+use crate::app::acme::service::AcmeService;
 use crate::authentication::authentication_context::{actor_label, Actor};
 use crate::config;
 use crate::tls_store::{Served, ServedCertificate, Source};
@@ -63,8 +64,17 @@ pub fn config(cfg: &mut web::ServiceConfig) {
         web::scope("/tls")
             .route("/certificate", web::get().to(get_certificate))
             .route("/certificate", web::put().to(put_certificate))
-            .route("/certificate", web::delete().to(delete_certificate)),
+            .route("/certificate", web::delete().to(delete_certificate))
+            .configure(crate::api::acme::config),
     );
+}
+
+/// While ACME is on, the certificate is its own to write.
+fn owned_by_acme() -> LegacyResponse {
+    LegacyResponse::Error(
+        actix_web::http::StatusCode::CONFLICT,
+        "ACME manages the certificate: switch it off first (DELETE /api/bmc/tls/acme)".into(),
+    )
 }
 
 /// What is on the wire, in the terms somebody deciding whether to replace it
@@ -80,7 +90,7 @@ struct CertificateView {
     fingerprint: String,
     /// `ecdsa-p384`, `rsa-2048`, `ed25519`.
     key: Option<String>,
-    /// `self-signed` or `installed`. Decides whether the board renews it.
+    /// `self-signed`, `installed` or `acme`. Decides who renews it.
     source: &'static str,
     /// Every name and address this certificate asserts. The reason a browser
     /// accepts or refuses it, so it is shown rather than summarised.
@@ -108,7 +118,7 @@ fn name_to_string(name: &openssl::x509::X509NameRef) -> String {
 
 /// Every name and address a certificate asserts, in the form a person would
 /// write them.
-fn names_in(cert: &X509) -> Vec<String> {
+pub(crate) fn names_in(cert: &X509) -> Vec<String> {
     let Some(alt) = cert.subject_alt_names() else {
         return Vec::new();
     };
@@ -341,16 +351,33 @@ async fn validate(upload: &CertificateUpload) -> Result<(PKey<Private>, X509, Ve
     let key = PKey::private_key_from_pem(upload.private_key.as_bytes())
         .map_err(|e| format!("not a PEM private key: {e}"))?;
 
+    check_certificate(&leaf, &key, 0).await?;
+
+    Ok((key, leaf, chain))
+}
+
+/// Whether the board may serve `leaf` with `key`, now. `leeway_secs` is how
+/// far ahead of the board's clock its start may be.
+pub(crate) async fn check_certificate(
+    leaf: &X509,
+    key: &PKey<Private>,
+    leeway_secs: i64,
+) -> Result<(), String> {
     let cert_key = leaf
         .public_key()
         .map_err(|e| format!("the certificate has no usable public key: {e}"))?;
-    if !cert_key.public_eq(&key) {
+    if !cert_key.public_eq(key) {
         return Err("the key does not belong to this certificate".to_string());
     }
 
     let now = openssl::asn1::Asn1Time::days_from_now(0)
         .map_err(|e| format!("could not read the clock: {e}"))?;
-    if leaf.not_before() > now.as_ref() {
+    let starts_in = leaf
+        .not_before()
+        .diff(&now)
+        .map(|d| -(i64::from(d.days) * 86_400 + i64::from(d.secs)))
+        .map_err(|e| format!("could not read the certificate's start: {e}"))?;
+    if starts_in > leeway_secs {
         return Err(format!(
             "the certificate is not valid until {}",
             leaf.not_before()
@@ -360,7 +387,7 @@ async fn validate(upload: &CertificateUpload) -> Result<(PKey<Private>, X509, Ve
         return Err(format!("the certificate expired on {}", leaf.not_after()));
     }
 
-    if !may_serve(&leaf) {
+    if !may_serve(leaf) {
         return Err(
             "the certificate's extended key usage does not include server authentication"
                 .to_string(),
@@ -368,8 +395,8 @@ async fn validate(upload: &CertificateUpload) -> Result<(PKey<Private>, X509, Ve
     }
 
     let board = board_names().await;
-    let asserted = names_in(&leaf);
-    if !names_this_board(&leaf, &board) && !names_resolving_here(&asserted).await {
+    let asserted = names_in(leaf);
+    if !names_this_board(leaf, &board) && !names_resolving_here(&asserted).await {
         return Err(format!(
             "the certificate names {:?}. This board answers to {:?}, and none of \
              the certificate's names resolves to one of its addresses {:?} -- no \
@@ -380,39 +407,50 @@ async fn validate(upload: &CertificateUpload) -> Result<(PKey<Private>, X509, Ve
         ));
     }
 
-    Ok((key, leaf, chain))
+    Ok(())
 }
 
 async fn put_certificate(
     request: HttpRequest,
     tls: web::Data<config::Tls>,
     store: web::Data<ServedCertificate>,
+    acme: web::Data<AcmeService>,
     body: web::Json<CertificateUpload>,
 ) -> Result<HttpResponse, LegacyResponse> {
     let body = body.into_inner();
+    if acme.unless_enabled(|| ()).is_none() {
+        return Err(owned_by_acme());
+    }
     let (key, leaf, chain) = validate(&body).await.map_err(LegacyResponse::bad_request)?;
-
-    // The key first, and only then the certificate. Either order leaves a
-    // window where the two files disagree; this one leaves the OLD
-    // certificate beside a new key, which nothing reads until the certificate
-    // lands. The reverse would leave a new certificate beside the old key,
-    // which is the pair a reboot would try to serve.
-    write_durably_with_mode(&tls.private_key, body.private_key.as_bytes(), Some(0o600))
-        .map_err(|e| LegacyResponse::from(anyhow::anyhow!("could not store the key: {e}")))?;
-    write_durably_with_mode(&tls.certificate, body.certificate.as_bytes(), Some(0o644)).map_err(
-        |e| LegacyResponse::from(anyhow::anyhow!("could not store the certificate: {e}")),
-    )?;
 
     let source = Source::of(&leaf);
     let subject = name_to_string(leaf.subject_name());
     let not_after = leaf.not_after().to_string();
 
-    store.replace(Served {
-        key,
-        leaf,
-        chain,
-        source,
-    });
+    // Asked again here: ACME may have been switched on while the pair was
+    // checked, and it must not be while the files are written.
+    acme.unless_enabled(|| -> Result<(), LegacyResponse> {
+        // The key first, and only then the certificate. Either order leaves a
+        // window where the two files disagree; this one leaves the OLD
+        // certificate beside a new key, which nothing reads until the
+        // certificate lands. The reverse would leave a new certificate beside
+        // the old key, which is the pair a reboot would try to serve.
+        write_durably_with_mode(&tls.private_key, body.private_key.as_bytes(), Some(0o600))
+            .map_err(|e| LegacyResponse::from(anyhow::anyhow!("could not store the key: {e}")))?;
+        write_durably_with_mode(&tls.certificate, body.certificate.as_bytes(), Some(0o644))
+            .map_err(|e| {
+                LegacyResponse::from(anyhow::anyhow!("could not store the certificate: {e}"))
+            })?;
+
+        store.replace(Served {
+            key,
+            leaf,
+            chain,
+            source,
+        });
+        Ok(())
+    })
+    .ok_or_else(owned_by_acme)??;
 
     // The subject and the expiry, because those are what an operator checks
     // afterwards. Never the key, and never the certificate body.
@@ -428,7 +466,21 @@ async fn delete_certificate(
     request: HttpRequest,
     tls: web::Data<config::Tls>,
     store: web::Data<ServedCertificate>,
+    acme: web::Data<AcmeService>,
 ) -> Result<HttpResponse, LegacyResponse> {
+    // ACME would only ask for another one, so it is switched off first.
+    acme.unless_enabled(|| remove_installed(&tls, &store))
+        .ok_or_else(owned_by_acme)??;
+
+    tracing::info!(
+        "installed certificate removed by {}; the board issued its own",
+        actor_name(&request)
+    );
+
+    Ok(HttpResponse::Ok().json(describe(&store.current())))
+}
+
+fn remove_installed(tls: &config::Tls, store: &ServedCertificate) -> Result<(), LegacyResponse> {
     if store.current().source == Source::SelfSigned {
         return Err(LegacyResponse::bad_request(
             "the board is already serving its own certificate; there is nothing to remove",
@@ -468,13 +520,7 @@ async fn delete_certificate(
         chain,
         source,
     });
-
-    tracing::info!(
-        "installed certificate removed by {}; the board issued its own",
-        actor_name(&request)
-    );
-
-    Ok(HttpResponse::Ok().json(describe(&store.current())))
+    Ok(())
 }
 
 #[cfg(test)]

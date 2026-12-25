@@ -44,6 +44,8 @@ use actix_web::{
     App, HttpRequest, HttpResponse, HttpServer,
 };
 use anyhow::Context;
+use app::acme::service::{AcmeService, Environment};
+use app::acme::Paths;
 use app::{bmc_application::BmcApplication, event_application::run_event_listener};
 use authentication::connection::Connection;
 use authentication::verified_proxy::VerifiedProxy;
@@ -105,6 +107,17 @@ async fn main() -> anyhow::Result<()> {
     // certificate being served now, and after an install that is no longer
     // the one read at startup.
     let certificate = Data::new(served_certificate.clone());
+    // Renews that certificate from a private CA, when one is configured. It
+    // runs beside the listeners: nothing here waits for the CA.
+    let acme = Arc::new(AcmeService::new(
+        Paths::default(),
+        &config.tls,
+        config.redirect_http,
+        served_certificate.clone(),
+        Environment::default(),
+    ));
+    tokio::spawn(acme.clone().run());
+    let acme = Data::from(acme);
     // The switch configuration, read from the overlay and put on the switch
     // before anything is served -- so a board comes up on the network its
     // operator confirmed rather than on the one it boots with. Safe mode skips
@@ -232,6 +245,8 @@ async fn main() -> anyhow::Result<()> {
     });
     let metrics_bmc = bmc.clone();
     let metrics_certificate = certificate.clone();
+    let metrics_acme = acme.clone();
+    let port_80_acme = acme.clone();
     let metrics_host = config.host.clone();
     let metrics_port = config.metrics_port;
 
@@ -247,6 +262,7 @@ async fn main() -> anyhow::Result<()> {
                         .app_data(serial_service.clone())
                         .app_data(tls_facts.clone())
                         .app_data(certificate.clone())
+                        .app_data(acme.clone())
                         .app_data(switch.clone())
                         .app_data(address.clone())
                         .app_data(storage.clone())
@@ -334,6 +350,7 @@ async fn main() -> anyhow::Result<()> {
         App::new()
             .app_data(metrics_bmc.clone())
             .app_data(metrics_certificate.clone())
+            .app_data(metrics_acme.clone())
             .service(web::scope("/metrics").configure(metrics::config))
     })
     .workers(1)
@@ -354,6 +371,7 @@ async fn main() -> anyhow::Result<()> {
                 // is a removal rather than a move.
                 App::new()
                     .app_data(Data::new(config.port))
+                    .app_data(port_80_acme.clone())
                     .default_service(web::route().to(redirect))
             })
             .bind((config.host, HTTP_PORT))?
@@ -367,7 +385,29 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn redirect(request: HttpRequest, port: web::Data<u16>) -> HttpResponse {
+/// Where an ACME CA asks for the http-01 answer.
+const ACME_CHALLENGE: &str = "/.well-known/acme-challenge/";
+
+/// Everything on port 80 is sent to HTTPS, but for a `GET` of a challenge that
+/// is being answered now. The path is compared as sent, not decoded, and
+/// nothing is read from a file.
+async fn redirect(
+    request: HttpRequest,
+    port: web::Data<u16>,
+    acme: web::Data<AcmeService>,
+) -> HttpResponse {
+    if request.method() == http::Method::GET {
+        let answer = request
+            .uri()
+            .path()
+            .strip_prefix(ACME_CHALLENGE)
+            .and_then(|token| acme.answer(token));
+        if let Some(answer) = answer {
+            return HttpResponse::Ok()
+                .content_type("application/octet-stream")
+                .body(answer);
+        }
+    }
     let host = request.connection_info().host().to_string();
     let path = request.uri().to_string();
     let redirect_url = format!("https://{}:{}{}", host, port.get_ref(), path);
@@ -772,6 +812,65 @@ mod tests {
     use openssl::x509::X509Builder;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
+
+    /// Port 80 answers the one token that is being asked for, exactly, and
+    /// redirects everything else as it always did.
+    #[actix_web::test]
+    async fn port_80_answers_only_an_active_challenge() {
+        use actix_web::test::{call_service, init_service, read_body, TestRequest};
+
+        let board = app::acme::service::tests::Board::new("x");
+        let service = board.service(true);
+        let tokens = service.tokens();
+        let published = tokens
+            .publish("tok_en-1", "tok_en-1.thumb")
+            .expect("publish");
+        let app = init_service(
+            App::new()
+                .app_data(Data::new(443u16))
+                .app_data(Data::from(service.clone()))
+                .default_service(web::route().to(redirect)),
+        )
+        .await;
+        let url = |path: &str| format!("http://bmc.lan{path}");
+
+        let request = TestRequest::get().uri(&url("/.well-known/acme-challenge/tok_en-1"));
+        let response = call_service(&app, request.to_request()).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(read_body(response).await, "tok_en-1.thumb");
+
+        for path in [
+            "/.well-known/acme-challenge/",
+            "/.well-known/acme-challenge/tok_en-",
+            "/.well-known/acme-challenge/tok_en-1x",
+            "/.well-known/acme-challenge/TOK_EN-1",
+            "/.well-known/acme-challenge/tok_en-1/",
+            "/.well-known/acme-challenge/x/../tok_en-1",
+            "/.well-known/acme-challenge/../acme-challenge/tok_en-1",
+            "/.well-known/acme-challenge/%74ok_en-1",
+            "/.well-known//acme-challenge/tok_en-1",
+            "/.well-known/acme-challenge/..%2f..%2fetc%2fpasswd",
+            "/info",
+        ] {
+            let request = TestRequest::get().uri(&url(path));
+            let response = call_service(&app, request.to_request()).await;
+            assert_eq!(response.status(), 308, "{path}");
+        }
+        for request in [
+            TestRequest::post(),
+            TestRequest::put(),
+            TestRequest::delete(),
+        ] {
+            let request = request.uri(&url("/.well-known/acme-challenge/tok_en-1"));
+            let response = call_service(&app, request.to_request()).await;
+            assert_eq!(response.status(), 308);
+        }
+
+        drop(published);
+        let request = TestRequest::get().uri(&url("/.well-known/acme-challenge/tok_en-1"));
+        let response = call_service(&app, request.to_request()).await;
+        assert_eq!(response.status(), 308, "no longer active");
+    }
 
     /// `select_alpn` is the whole ALPN policy: `http/1.1` when the client will
     /// take it, and no agreement otherwise. It must never answer `h2`.

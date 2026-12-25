@@ -60,6 +60,9 @@ pub enum Source {
     SelfSigned,
     /// Somebody put it there: through this API, or by hand over SSH.
     Installed,
+    /// Asked for by this daemon from a private CA. `of` cannot tell: the
+    /// record of what was issued does (`app::acme`).
+    Acme,
 }
 
 impl Source {
@@ -68,6 +71,7 @@ impl Source {
         match self {
             Source::SelfSigned => "self-signed",
             Source::Installed => "installed",
+            Source::Acme => "acme",
         }
     }
 
