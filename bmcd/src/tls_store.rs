@@ -40,9 +40,39 @@
 //! is the test that keeps this true.
 
 use crate::api::metrics;
+use openssl::error::ErrorStack;
 use openssl::pkey::{PKey, Private};
+use openssl::ssl::{Ssl, SslAcceptor, SslAcceptorBuilder, SslMethod};
 use openssl::x509::X509;
 use std::sync::{Arc, RwLock};
+
+/// The listener's context with its pair in it, before any other setting.
+///
+/// TLS 1.3 only; why is said where the listener is built. The check before a
+/// certificate is stored starts here too, so that both judge it alike.
+pub fn acceptor_builder(
+    key: &PKey<Private>,
+    leaf: &X509,
+) -> Result<SslAcceptorBuilder, ErrorStack> {
+    let mut tls = SslAcceptor::mozilla_modern_v5(SslMethod::tls())?;
+    tls.set_private_key(key)?;
+    tls.set_certificate(leaf)?;
+    Ok(tls)
+}
+
+/// Fails when a handshake could not serve this: a signature or a key that
+/// OpenSSL finds too weak, in the certificate or in its chain.
+pub fn check_loadable(key: &PKey<Private>, leaf: &X509, chain: &[X509]) -> Result<(), ErrorStack> {
+    let context = acceptor_builder(key, leaf)?.build();
+    // As for a connection: what the handshake callback does.
+    let mut ssl = Ssl::new(context.context())?;
+    ssl.set_certificate(leaf)?;
+    ssl.set_private_key(key)?;
+    for issuer in chain {
+        ssl.add_chain_cert(issuer.clone())?;
+    }
+    Ok(())
+}
 
 /// The marker the board's own generator signs with.
 ///
@@ -60,6 +90,9 @@ pub enum Source {
     SelfSigned,
     /// Somebody put it there: through this API, or by hand over SSH.
     Installed,
+    /// Asked for by this daemon from a private CA. `of` cannot tell: the
+    /// record of what was issued does (`app::acme`).
+    Acme,
 }
 
 impl Source {
@@ -68,6 +101,7 @@ impl Source {
         match self {
             Source::SelfSigned => "self-signed",
             Source::Installed => "installed",
+            Source::Acme => "acme",
         }
     }
 

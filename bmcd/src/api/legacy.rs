@@ -162,7 +162,7 @@ const OVERLAY_UPPER: &str = "/mnt/overlay/upper";
 /// A restore only writes what the archive holds, so the board it is restored
 /// onto keeps the keys it has; a backup is not a way to clone a board's
 /// identity onto another.
-fn is_backup_secret(rel: &Path) -> bool {
+pub(crate) fn is_backup_secret(rel: &Path) -> bool {
     let parts: Vec<String> = rel
         .components()
         .filter_map(|component| match component {

@@ -358,6 +358,11 @@ async fn read_rtcs(rtc_class: &Path) -> Vec<Rtc> {
     clocks
 }
 
+/// Only chrony saying so counts: with no answer the clock is not trusted.
+pub(crate) async fn clock_synchronised() -> bool {
+    read_chrony().await.and_then(|t| t.synchronised) == Some(true)
+}
+
 /// Asks chrony what it is doing.
 ///
 /// Unlike everything else in this module this is a fork and an exec. The

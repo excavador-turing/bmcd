@@ -85,6 +85,13 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked
 
+      # OpenSSL is the only cryptography this daemon ships. A dependency that
+      # brings in a second stack (often through a default feature) fails here.
+      - name: one cryptography library
+        run: |
+          graph=$(cargo tree --workspace --locked -e normal --target all --prefix none)
+          ! printf '%s\n' "$graph" | grep -E '^(ring|rustls|aws-lc-rs|aws-lc-sys) v'
+
       # The `stubbed` feature swaps the GPIO/sysfs HAL for an in-memory
       # simulation, and is the only way to run this daemon without a Turing Pi
       # board under it. It had not compiled since before v2.3.7, because

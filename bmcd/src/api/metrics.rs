@@ -34,6 +34,7 @@
 //! plain HTTP; a second unauthenticated surface -- one that reports the
 //! board's serial-adjacent details, its firmware versions and its traffic
 //! counters -- would be the same mistake twice.
+use crate::app::acme::service::{self as acme, AcmeService};
 use crate::app::bmc_application::{BmcApplication, UsbConfig};
 use crate::app::bmc_info::firmware_version;
 use crate::app::cooling_device::CoolingDevice;
@@ -173,6 +174,8 @@ pub struct Snapshot {
     pub health: Health,
     pub firmware: FirmwareSlots,
     pub certificate: Certificate,
+    /// `None` when the listener was assembled without the ACME service.
+    pub acme: Option<acme::Metrics>,
 }
 
 pub fn config(cfg: &mut web::ServiceConfig) {
@@ -192,11 +195,13 @@ async fn handle_metrics(
     // no series at all -- it would be a confident wrong answer about which
     // certificate is on the wire.
     certificate: Option<web::Data<crate::tls_store::ServedCertificate>>,
+    service: Option<web::Data<AcmeService>>,
 ) -> impl Responder {
     let certificate = certificate
         .map(|store| store.current().facts())
         .unwrap_or_default();
-    let snapshot = collect(bmc.as_ref(), certificate).await;
+    let mut snapshot = collect(bmc.as_ref(), certificate).await;
+    snapshot.acme = service.map(|service| service.metrics());
     HttpResponse::Ok()
         .content_type(CONTENT_TYPE)
         .body(render(&snapshot))
@@ -250,6 +255,7 @@ async fn collect(bmc: &BmcApplication, certificate: Certificate) -> Snapshot {
         )
         .await,
         certificate,
+        acme: None,
     }
 }
 
@@ -371,6 +377,7 @@ fn render(snapshot: &Snapshot) -> String {
     );
 
     render_certificate(&mut out, &snapshot.certificate);
+    render_acme(&mut out, snapshot.acme.as_ref());
     render_thermal(&mut out, snapshot);
     render_switch(&mut out, snapshot);
     render_nodes(&mut out, snapshot);
@@ -420,6 +427,35 @@ fn render_certificate(out: &mut String, certificate: &Certificate) {
                 1.0,
             )],
         },
+    );
+}
+
+/// Whether ACME is on, when it last worked and how often it failed. The
+/// expiry is the certificate's, above.
+fn render_acme(out: &mut String, acme: Option<&acme::Metrics>) {
+    let Some(acme) = acme else {
+        return;
+    };
+    family(
+        out,
+        "bmcd_acme_enabled",
+        "gauge",
+        "Whether the board renews its certificate by ACME.",
+        &[Sample::bare(f64::from(u8::from(acme.enabled)))],
+    );
+    family(
+        out,
+        "bmcd_acme_last_success_timestamp_seconds",
+        "gauge",
+        "When ACME last installed a certificate. Absent when it never has.",
+        &optional(acme.last_success_unix.map(|at| at as f64)),
+    );
+    family(
+        out,
+        "bmcd_acme_failures_total",
+        "counter",
+        "Failed ACME attempts since the daemon started.",
+        &[Sample::bare(acme.failures as f64)],
     );
 }
 
@@ -1021,11 +1057,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_acme_families_render_or_stay_away() {
+        let mut snapshot = a_healthy_board();
+        assert!(!render(&snapshot).contains("bmcd_acme"));
+        snapshot.acme = Some(acme::Metrics {
+            enabled: true,
+            last_success_unix: None,
+            failures: 3,
+        });
+        let rendered = render(&snapshot);
+        assert!(rendered.contains("bmcd_acme_enabled 1\n"), "{rendered}");
+        assert!(
+            rendered.contains("bmcd_acme_failures_total 3\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("last_success"), "{rendered}");
+    }
+
     fn a_healthy_board() -> Snapshot {
         Snapshot {
             // The listener is not part of these fixtures; the
             // certificate families are pinned in their own test.
             certificate: Certificate::default(),
+            acme: None,
             daemon_version: "2.3.7".to_string(),
             sensors: vec![Sensor {
                 name: "bmc-thermal".to_string(),
@@ -1146,6 +1201,7 @@ mod tests {
             // The listener is not part of these fixtures; the
             // certificate families are pinned in their own test.
             certificate: Certificate::default(),
+            acme: None,
             daemon_version: "2.3.7".to_string(),
             sensors: Vec::new(),
             cooling: Vec::new(),

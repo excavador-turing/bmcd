@@ -10,6 +10,43 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **The BMC can get its HTTPS certificate from your own certificate authority
+  and renew it by itself**, using ACME (step-ca and OpenBao speak it, for
+  example). It is off until you turn it on:
+  `PUT /api/bmc/tls/acme` with the CA's directory address (`directory_url`),
+  its root certificate in PEM (`ca_bundle`), the names to ask for (`names`,
+  DNS names or IP addresses; leave it empty for the board's host name) and,
+  if your CA wants it, `eab` (`key_id` and `hmac_key`). `GET` shows the
+  settings and how the last attempt went, `DELETE` turns it off and keeps the
+  certificate that is in use, and `POST /api/bmc/tls/acme/renew` asks for a
+  new one now.
+  - The CA checks the names over port 80, so it must be able to reach the BMC
+    there and `redirect_http` must be on.
+  - The private key stays the same across renewals, so a tool that pinned the
+    public key keeps working. A renewal does not restart the daemon or close
+    open connections.
+  - A certificate you installed yourself is not replaced unless you send
+    `replace_installed: true`. While ACME is on, `PUT` and `DELETE` on
+    `/api/bmc/tls/certificate` answer 409: turn ACME off first.
+  - Only the CA certificates you give are trusted when talking to the CA. The
+    BMC waits until its clock is set before it asks.
+  - The EAB key and the account key are not shown by the API and are not part
+    of a backup.
+  - Change the factory password first. The metrics `bmcd_acme_enabled`,
+    `bmcd_acme_last_success_timestamp_seconds` and `bmcd_acme_failures_total`
+    show how it is going. There is no web page and no `tpi` command for this
+    yet.
+
+### Fixed
+
+- **A certificate that the daemon cannot serve is now refused.** One with a
+  signature or a key that OpenSSL finds too weak (SHA-1, for example), in the
+  certificate or in its chain, was stored by
+  `PUT /api/bmc/tls/certificate`. After that every HTTPS connection failed and
+  the daemon did not start again.
+
 ## [2.56.0] — 2026-12-25
 
 ### Added
