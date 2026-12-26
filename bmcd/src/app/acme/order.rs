@@ -204,7 +204,17 @@ async fn account(
     let (account, credentials) = builder
         .create(&new, url.clone(), eab.as_ref())
         .await
-        .map_err(|e| acme_failure("cannot create the account", e))?;
+        .map_err(|e| {
+            // Some CAs answer a wrong key with an internal error, so the kind
+            // of the error does not tell.
+            let what = match (&e, &eab) {
+                (Error::Api(_), Some(_)) => {
+                    "the CA did not accept the account, check the EAB key ID and the EAB key"
+                }
+                _ => "cannot create the account",
+            };
+            acme_failure(what, e)
+        })?;
     save(url, credentials)?;
     Ok(account)
 }
