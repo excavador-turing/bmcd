@@ -528,16 +528,23 @@ where
 async fn buffer_payload(request: &mut ServiceRequest) -> Option<Vec<u8>> {
     let mut payload = request.take_payload();
     let mut buf = Vec::new();
+    let mut overflow = false;
     while let Some(chunk) = payload.next().await {
-        let chunk = chunk.ok()?;
-        if buf.len().saturating_add(chunk.len()) > BODY_CAP {
+        let Ok(chunk) = chunk else {
+            request.set_payload(bytes::Bytes::from(buf).into());
             return None;
+        };
+        if !overflow && buf.len().saturating_add(chunk.len()) > BODY_CAP {
+            overflow = true;
         }
         buf.extend_from_slice(&chunk);
     }
-    let bytes = bytes::Bytes::from(buf.clone());
-    request.set_payload(bytes.into());
-    Some(buf)
+    request.set_payload(bytes::Bytes::from(buf.clone()).into());
+    if overflow {
+        None
+    } else {
+        Some(buf)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -850,6 +857,7 @@ mod tests {
                         "/power",
                         web::get().to(|| async { HttpResponse::Ok().finish() }),
                     )
+                    .route("", web::get().to(|| async { HttpResponse::Ok().finish() }))
                     .route(
                         "",
                         web::post().to(|| async { HttpResponse::NoContent().finish() }),
@@ -857,6 +865,33 @@ mod tests {
             ),
         )
         .await
+    }
+
+    async fn login_token(
+        app: &impl actix_web::dev::Service<
+            actix_http::Request,
+            Response = actix_web::dev::ServiceResponse<impl MessageBody>,
+            Error = Error,
+        >,
+        password: &str,
+    ) -> String {
+        let login = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .set_json(serde_json::json!({
+                "username": "root",
+                "password": password
+            }))
+            .to_request();
+        let response = call_service(app, login).await;
+        assert!(response.status().is_success(), "{}", response.status());
+        response
+            .headers()
+            .get("X-Auth-Token")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
     }
 
     #[test]
@@ -1096,5 +1131,243 @@ mod tests {
             .filter(|l| l.contains("error=factory_password"))
             .collect();
         assert_eq!(gate.len(), 1, "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_password_sent_as_a_number_is_not_logged() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+        let token = login_token(&app, "a-long-enough-password").await;
+
+        let change = TestRequest::post()
+            .uri("/api/bmc/access/password")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(
+                r#"{"username":"root","current_password":12345678,"new_password":87654321}"#,
+            )
+            .to_request();
+        let response = call_service(&app, change).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let log = log_of(&captured);
+        assert!(
+            !log.contains("12345678") && !log.contains("87654321"),
+            "{log}"
+        );
+        assert!(log.contains("action=password"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_bad_login_body_is_one_audit_line() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        let login = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload("{not-json")
+            .to_request();
+        let response = call_service(&app, login).await;
+        assert!(response.status().is_client_error(), "{}", response.status());
+
+        let log = log_of(&captured);
+        let lines: Vec<_> = log.lines().filter(|l| l.contains("action=login")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(!log.contains("not-json"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn changing_login_names_from_one_peer_collapse_to_one_line() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        for name in ["root", "ada", "grace"] {
+            let login = TestRequest::post()
+                .uri("/api/bmc/authenticate")
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .set_json(serde_json::json!({
+                    "username": name,
+                    "password": "wrong-password-value"
+                }))
+                .to_request();
+            let response = call_service(&app, login).await;
+            let status = response.status();
+            assert!(
+                status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED,
+                "{status}"
+            );
+        }
+
+        let log = log_of(&captured);
+        let lines: Vec<_> = log.lines().filter(|l| l.contains("action=login")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(!log.contains("wrong-password-value"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn two_users_behind_one_peer_stay_apart() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [
+                ("root".into(), hash_of("a-long-enough-password")),
+                ("ada".into(), hash_of("another-long-password")),
+            ],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        for (user, password) in [
+            ("root", "a-long-enough-password"),
+            ("ada", "another-long-password"),
+        ] {
+            let login = TestRequest::post()
+                .uri("/api/bmc/authenticate")
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .set_json(serde_json::json!({
+                    "username": user,
+                    "password": password
+                }))
+                .to_request();
+            let response = call_service(&app, login).await;
+            let token = response
+                .headers()
+                .get("X-Auth-Token")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let power = TestRequest::post()
+                .uri("/api/bmc/power")
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .insert_header(("Content-Type", "application/json"))
+                .set_payload(r#"{"node1":0}"#)
+                .to_request();
+            assert_eq!(
+                call_service(&app, power).await.status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+
+        let log = log_of(&captured);
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("action=power") && l.contains("result=ok"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines.iter().any(|l| l.contains("user=root")), "{log}");
+        assert!(lines.iter().any(|l| l.contains("user=ada")), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_failed_login_on_a_factory_board_is_logged() {
+        let dir = tempfile::TempDir::with_prefix("audit-factory-login").unwrap();
+        let shadow = shadow(dir.path(), FACTORY_PASSWORD);
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of(FACTORY_PASSWORD))],
+            &shadow,
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        let login = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .set_json(serde_json::json!({
+                "username": "root",
+                "password": "wrong-password-value"
+            }))
+            .to_request();
+        let response = call_service(&app, login).await;
+        let status = response.status();
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED,
+            "{status}"
+        );
+
+        let log = log_of(&captured);
+        assert!(log.contains("action=login"), "{log}");
+        assert!(!log.contains("wrong-password-value"), "{log}");
+        assert!(!log.contains(FACTORY_PASSWORD), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_get_state_change_is_audited_as_405() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+        let token = login_token(&app, "a-long-enough-password").await;
+
+        let request = TestRequest::get()
+            .uri("/api/bmc?opt=set&type=power&node1=0")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_request();
+        let response = call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let log = log_of(&captured);
+        assert!(log.contains("action=power"), "{log}");
+        assert!(log.contains("result=405"), "{log}");
+        assert!(log.contains("value=node1=0"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn power_names_the_node_in_the_legacy_and_path_forms() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+        let token = login_token(&app, "a-long-enough-password").await;
+
+        let legacy = TestRequest::post()
+            .uri("/api/bmc?opt=set&type=power&node1=0")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_request();
+        assert_eq!(
+            call_service(&app, legacy).await.status(),
+            StatusCode::NO_CONTENT
+        );
+
+        let path = TestRequest::post()
+            .uri("/api/bmc/power")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(r#"{"node1":0}"#)
+            .to_request();
+        assert_eq!(
+            call_service(&app, path).await.status(),
+            StatusCode::NO_CONTENT
+        );
+
+        let log = log_of(&captured);
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("action=power") && l.contains("result=ok"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines.iter().all(|l| l.contains("value=node1=0")), "{log}");
     }
 }

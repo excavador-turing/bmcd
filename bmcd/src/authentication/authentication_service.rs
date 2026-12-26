@@ -161,6 +161,10 @@ where
             // A factory board cannot be driven from the fleet either. The
             // gateway vouching for a person says nothing about whether this
             // board has been set up.
+            request.extensions_mut().insert(Actor::User {
+                name: name.clone(),
+                scheme: "mtls",
+            });
             if !self
                 .factory
                 .permits(request.request().method(), routed_path(&request))
@@ -174,10 +178,6 @@ where
                     request.request(),
                 ))));
             }
-            request.extensions_mut().insert(Actor::User {
-                name,
-                scheme: "mtls",
-            });
             return Box::pin(async move {
                 service
                     .call(request)
@@ -266,6 +266,9 @@ where
                     // now, so that a wrong password is still a wrong password
                     // rather than this message -- which would otherwise tell
                     // a stranger the account name is right.
+                    // The actor is placed before the gate so the audit line
+                    // can name who was refused.
+                    request.extensions_mut().insert(actor);
                     if !factory.permits(request.request().method(), routed_path(&request)) {
                         tracing::warn!(
                             "refused {}: this board is still on its factory password",
@@ -273,7 +276,6 @@ where
                         );
                         return Ok(factory_password_response(request.request()));
                     }
-                    request.extensions_mut().insert(actor);
                     service
                         .call(request)
                         .await
