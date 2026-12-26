@@ -1098,7 +1098,8 @@ fn access_paths() -> Vec<(String, Value)> {
                 "post": {
                     "summary": "Ask the CA for a certificate now",
                     "operationId": "renewTlsAcme",
-                    "description": "Does not wait for the result. 409 while ACME is off.",
+                    "description": "Does not wait for the result: the answer's `requested` is the \
+                                    number to wait for, as after PUT. 409 while ACME is off.",
                     "responses": {
                         "202": { "description": "Asked for.",
                                  "content": { "application/json": { "schema": component_ref("TlsAcme") } } },
@@ -1134,7 +1135,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     none of the board's names is one no browser would accept, so it is \
                                     refused with the reason rather than installed. Takes effect on the \
                                     next connection; no restart, and the session sending this survives. \
-                                    409 while ACME is on: switch it off first.",
+                                    409 while ACME is on: turn ACME off first.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
                         "type": "object",
                         "required": ["certificate", "private_key"],
@@ -1366,7 +1367,12 @@ pub fn document() -> Value {
         "TlsAcme".to_string(),
         json!({
             "type": "object",
-            "description": "ACME settings without secrets, and state. See GET /api/bmc/tls/acme.",
+            "description": "ACME settings without secrets, and state. See GET /api/bmc/tls/acme. \
+                            To know how a PUT or a renew ended: keep `requested` of its answer, then \
+                            read until `finished` is at least that number; `last_error` is then null \
+                            for success. If `requested` is lower than your number, the daemon was \
+                            restarted. While the clock is not synchronised the request stays \
+                            unfinished, with `waiting_for_clock` true.",
             "properties": {
                 "enabled": { "type": "boolean" },
                 "directory_url": { "type": ["string", "null"] },
@@ -1379,10 +1385,16 @@ pub fn document() -> Value {
                 "last_error": { "type": ["string", "null"] },
                 "next_attempt": time,
                 "waiting_for_clock": { "type": "boolean",
-                    "description": "Nothing is asked of the CA until the clock is synchronised." }
+                    "description": "Nothing is asked of the CA until the clock is synchronised." },
+                "requested": { "type": "integer", "minimum": 0,
+                    "description": "Goes up by one with every PUT and every accepted renew since the daemon started." },
+                "finished": { "type": "integer", "minimum": 0,
+                    "description": "The highest `requested` whose attempt has ended, with success or failure." },
+                "running": { "type": "boolean", "description": "An attempt is under way." }
             },
             "required": ["enabled", "directory_url", "ca_bundle", "names", "eab_key_id", "last_success",
-                         "last_attempt", "last_error", "next_attempt", "waiting_for_clock"]
+                         "last_attempt", "last_error", "next_attempt", "waiting_for_clock", "requested",
+                         "finished", "running"]
         }),
     );
     schema_components.insert(
@@ -1982,6 +1994,9 @@ mod tests {
                 last_error: text.clone(),
                 next_attempt: text,
                 waiting_for_clock: false,
+                requested: 2,
+                finished: 1,
+                running: true,
             };
             assert_valid("TlsAcme", &serde_json::to_value(&view).unwrap());
         }

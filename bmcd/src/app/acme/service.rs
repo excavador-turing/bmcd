@@ -130,6 +130,12 @@ pub struct View {
     pub last_error: Option<String>,
     pub next_attempt: Option<String>,
     pub waiting_for_clock: bool,
+    /// The number of the last PUT or renew since the daemon started.
+    pub requested: u64,
+    /// The highest of those whose attempt has ended.
+    pub finished: u64,
+    /// An attempt is under way.
+    pub running: bool,
 }
 
 /// For `/metrics`.
@@ -157,6 +163,18 @@ struct State {
     succeeded_at: Option<Instant>,
     /// Somebody asked for an attempt now.
     forced: bool,
+    /// Requests, counted so that a client knows when its own is over.
+    requested: u64,
+    finished: u64,
+    running: bool,
+}
+
+impl State {
+    /// Ends the requests up to `request`, with what became of them.
+    fn end(&mut self, request: u64, error: Option<String>) {
+        self.finished = self.finished.max(request);
+        self.last_error = error;
+    }
 }
 
 pub struct AcmeService {
@@ -319,6 +337,9 @@ impl AcmeService {
             last_error: state.last_error.clone(),
             next_attempt: state.next_attempt.and_then(rfc3339),
             waiting_for_clock: state.waiting_for_clock,
+            requested: state.requested,
+            finished: state.finished,
+            running: state.running,
         }
     }
 
@@ -335,8 +356,8 @@ impl AcmeService {
     pub fn configure(&self, change: Change) -> Result<(), Refusal> {
         if !self.port_80 {
             return Err(Refusal::Conflict(
-                "the CA checks the board on port 80, which is closed: set `redirect_http: true` \
-                 in config.yaml first"
+                "the CA checks the board on port 80, which is closed; turn the redirect from HTTP \
+                 on first (`redirect_http: true` in config.yaml)"
                     .to_string(),
             ));
         }
@@ -355,8 +376,8 @@ impl AcmeService {
         let installed = served.source == Source::Installed;
         if installed && !change.replace_installed {
             return Err(Refusal::Conflict(
-                "a certificate that you installed is being served; send \
-                 `\"replace_installed\": true` to let ACME replace it"
+                "a certificate that you installed is being served; say that ACME may replace it \
+                 (`\"replace_installed\": true`)"
                     .to_string(),
             ));
         }
@@ -390,10 +411,19 @@ impl AcmeService {
             }
             None => {}
         }
+        // What was done for other settings says nothing about these.
+        let changed = state.settings.as_ref().is_none_or(|old| {
+            old.directory_url != settings.directory_url || !same_names(&old.names, &settings.names)
+        });
         // Last: this is what switches it on.
         write_json(&self.paths.settings, &settings, 0o644).map_err(Refusal::Failed)?;
 
+        if changed {
+            state.last_success = None;
+            state.next_attempt = None;
+        }
         state.settings = Some(settings);
+        state.requested += 1;
         state.forced = true;
         state.failures = 0;
         state.retry_at = None;
@@ -413,7 +443,13 @@ impl AcmeService {
         state.forced = false;
         state.failures = 0;
         state.retry_at = None;
-        state.last_error = None;
+        // Whoever waits for an attempt is told that none will come.
+        let waited_for = state.requested > state.finished;
+        let requested = state.requested;
+        state.end(
+            requested,
+            waited_for.then(|| "ACME was turned off before the attempt ended".to_string()),
+        );
         state.last_attempt = None;
         state.next_attempt = None;
         state.waiting_for_clock = false;
@@ -430,6 +466,7 @@ impl AcmeService {
         if state.settings.is_none() {
             return Err(Refusal::Conflict("ACME is off".to_string()));
         }
+        state.requested += 1;
         state.forced = true;
         state.retry_at = None;
         drop(state);
@@ -445,9 +482,9 @@ impl AcmeService {
         let name = (self.environment.hostname)()
             .await
             .ok_or_else(|| "the board's host name cannot be read".to_string())?;
-        parse_name(&name)
-            .map(|name| vec![name])
-            .map_err(|e| format!("the host name cannot be used, set `names`: {e}"))
+        parse_name(&name).map(|name| vec![name]).map_err(|e| {
+            format!("the host name cannot be used, give the names yourself (`names`): {e}")
+        })
     }
 
     fn plan(&self, settings: &Settings, names: &[String]) -> Plan {
@@ -457,11 +494,13 @@ impl AcmeService {
         {
             return Plan::Blocked(
                 "a certificate that somebody installed is being served; send the settings again \
-                 with `replace_installed`",
+                 and say that ACME may replace it (`replace_installed`)",
             );
         }
         if !self.port_80 {
-            return Plan::Blocked("port 80 is closed (`redirect_http: false`)");
+            return Plan::Blocked(
+                "port 80 is closed, so the CA cannot check the board (`redirect_http: false`)",
+            );
         }
         let state = self.state();
         if state.forced {
@@ -494,9 +533,15 @@ impl AcmeService {
     /// One look at what is due, and the attempt when something is. Returns how
     /// long to sleep.
     pub async fn step(self: &Arc<Self>) -> Duration {
-        let (settings, generation) = {
+        // `asked`: what a look that cannot lead to an attempt ends. A later
+        // request is for the next look.
+        let (settings, generation, asked) = {
             let state = self.state();
-            (state.settings.clone(), *self.generation.borrow())
+            (
+                state.settings.clone(),
+                *self.generation.borrow(),
+                state.requested,
+            )
         };
         let Some(settings) = settings else {
             return TICK;
@@ -504,7 +549,7 @@ impl AcmeService {
         let names = match self.wanted_names(&settings).await {
             Ok(names) => names,
             Err(e) => {
-                self.state().last_error = Some(order::clean(&e));
+                self.blocked(generation, asked, order::clean(&e));
                 return TICK;
             }
         };
@@ -519,9 +564,7 @@ impl AcmeService {
                 return wait.min(TICK);
             }
             Plan::Blocked(why) => {
-                let mut state = self.state();
-                state.last_error = Some(why.to_string());
-                state.next_attempt = None;
+                self.blocked(generation, asked, why.to_string());
                 return TICK;
             }
         }
@@ -532,13 +575,20 @@ impl AcmeService {
             state.next_attempt = None;
             return TICK;
         }
-        {
+        // Every request made by now is served by this attempt, which starts
+        // after it. Not if the settings changed while this was looked at.
+        let serving = {
             let mut state = self.state();
+            if *self.generation.borrow() != generation {
+                return Duration::ZERO;
+            }
             state.forced = false;
+            state.running = true;
             state.waiting_for_clock = false;
             state.next_attempt = None;
             state.last_attempt = Some((self.environment.now)());
-        }
+            state.requested
+        };
 
         // In a task of its own: a panic in it ends the attempt, not the loop.
         let service = self.clone();
@@ -553,11 +603,24 @@ impl AcmeService {
                 let result = result.unwrap_or_else(|e| {
                     Err(Failure::from(format!("the attempt did not complete: {e}")))
                 });
-                self.finish(generation, result);
+                self.finish(generation, serving, result);
             }
             () = overtaken => attempt.abort(),
         }
+        self.state().running = false;
         Duration::ZERO
+    }
+
+    /// Nothing can be attempted: whoever asked is told why.
+    fn blocked(&self, generation: u64, asked: u64, why: String) {
+        let mut state = self.state();
+        if *self.generation.borrow() != generation {
+            return;
+        }
+        state.end(asked, Some(why));
+        state.forced = state.requested > asked;
+        state.waiting_for_clock = false;
+        state.next_attempt = None;
     }
 
     async fn attempt(
@@ -732,7 +795,7 @@ impl AcmeService {
         Ok(())
     }
 
-    fn finish(&self, generation: u64, result: Result<(), Failure>) {
+    fn finish(&self, generation: u64, serving: u64, result: Result<(), Failure>) {
         let served = self.served.current();
         let mut state = self.state();
         if *self.generation.borrow() != generation {
@@ -742,7 +805,7 @@ impl AcmeService {
             Ok(()) => {
                 state.failures = 0;
                 state.retry_at = None;
-                state.last_error = None;
+                state.end(serving, None);
                 state.last_success = Some(state.issued.issued_at);
                 state.succeeded_at = Some(Instant::now());
             }
@@ -759,7 +822,7 @@ impl AcmeService {
                     failure.message,
                     wait.as_secs()
                 );
-                state.last_error = Some(failure.message);
+                state.end(serving, Some(failure.message));
                 if failure.forget_account {
                     if let Err(e) = remove_secret(&self.paths.account) {
                         tracing::warn!("ACME: {e}");
@@ -1393,7 +1456,7 @@ pub(crate) mod tests {
             .expect("activate");
         let generation = *service.generation.borrow();
         service.state().forced = false;
-        service.finish(generation, Ok(()));
+        service.finish(generation, 1, Ok(()));
 
         service.step().await;
         let settings = service.state().settings.clone().expect("on");
@@ -1416,7 +1479,7 @@ pub(crate) mod tests {
 
         // A tenth of the lifetime caps the back-off.
         for failures in 1..=5 {
-            service.finish(generation, Err(Failure::from("no".to_string())));
+            service.finish(generation, 1, Err(Failure::from("no".to_string())));
             let Plan::Wait(wait) = service.plan(&settings, &renamed) else {
                 panic!("backing off");
             };
@@ -1458,6 +1521,193 @@ pub(crate) mod tests {
         assert_eq!(service.step().await, TICK);
         board.skew.store(2200, Ordering::SeqCst);
         assert_eq!(wait(), 0);
+    }
+
+    /// A CA that takes a connection and says nothing until it is dropped, so
+    /// that an attempt stays under way for as long as a test wants.
+    async fn silent_ca() -> (tokio::net::TcpListener, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        (listener, format!("https://127.0.0.1:{port}/d"))
+    }
+
+    /// Starts the next step and waits for it to call the CA.
+    async fn under_way(
+        service: &Arc<AcmeService>,
+        ca: &tokio::net::TcpListener,
+    ) -> (tokio::task::JoinHandle<Duration>, tokio::net::TcpStream) {
+        let service = service.clone();
+        let step = tokio::spawn(async move { service.step().await });
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(10), ca.accept())
+            .await
+            .expect("no attempt")
+            .expect("accept");
+        (step, stream)
+    }
+
+    fn counts(service: &AcmeService) -> (u64, u64, bool) {
+        let view = service.view();
+        (view.requested, view.finished, view.running)
+    }
+
+    #[tokio::test]
+    async fn a_renew_during_an_attempt_is_not_finished_by_that_attempt() {
+        let (ca, url) = silent_ca().await;
+        let board = own();
+        let service = board.service(true);
+        assert_eq!(counts(&service), (0, 0, false));
+        service.configure(change(&url)).expect("configure");
+        assert_eq!(counts(&service), (1, 0, false));
+
+        let (step, connection) = under_way(&service, &ca).await;
+        assert_eq!(counts(&service), (1, 0, true));
+        service.renew_now().expect("renew");
+        assert_eq!(counts(&service), (2, 0, true));
+
+        drop(connection);
+        step.await.expect("step");
+        assert_eq!(counts(&service), (2, 1, false));
+        assert!(service.view().last_error.is_some());
+
+        // The back-off of that failure does not hold the request back.
+        let (step, connection) = under_way(&service, &ca).await;
+        drop(connection);
+        step.await.expect("step");
+        assert_eq!(counts(&service), (2, 2, false));
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_a_put_overtook_never_counts() {
+        let (ca, url) = silent_ca().await;
+        let board = own();
+        let service = board.service(true);
+        service.configure(change(&url)).expect("configure");
+        let (step, old) = under_way(&service, &ca).await;
+
+        let mut other = change(&url);
+        other.names = vec!["localhost".into()];
+        service.configure(other).expect("again");
+        step.await.expect("step");
+        assert_eq!(counts(&service), (2, 0, false));
+        assert_eq!(service.view().last_error, None);
+
+        let (step, new) = under_way(&service, &ca).await;
+        drop(old);
+        assert_eq!(counts(&service), (2, 0, true));
+        drop(new);
+        step.await.expect("step");
+        assert_eq!(counts(&service), (2, 2, false));
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_attempt_finishes_the_current_number_and_success_has_no_error() {
+        let (ca, url) = silent_ca().await;
+        let board = own();
+        let service = board.service(true);
+        service.configure(change(&url)).expect("configure");
+        // As when the schedule, not the request, starts it.
+        service.state().forced = false;
+        let (step, connection) = under_way(&service, &ca).await;
+        drop(connection);
+        step.await.expect("step");
+        assert_eq!(counts(&service), (1, 1, false));
+        assert!(service.view().last_error.is_some());
+
+        service.renew_now().expect("renew");
+        let generation = *service.generation.borrow();
+        service.finish(generation, 2, Ok(()));
+        assert_eq!(counts(&service), (2, 2, false));
+        assert_eq!(service.view().last_error, None);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_request_is_finished_with_the_reason() {
+        // A certificate installed by hand, after ACME was switched on.
+        let board = own();
+        let service = board.service(true);
+        service.configure(change(URL)).expect("configure");
+        let current = board.served.current();
+        board.served.replace(Served {
+            key: current.key.clone(),
+            leaf: certificate(&board.key, "somebody else", &["localhost"], -60, 3600),
+            chain: Vec::new(),
+            source: Source::Installed,
+        });
+        service.step().await;
+        assert_eq!(counts(&service), (1, 1, false));
+        let why = service.view().last_error.expect("why");
+        assert!(why.contains("installed"), "{why}");
+
+        // The same settings on a board that no longer listens on port 80.
+        let board = own();
+        board
+            .service(true)
+            .configure(change(URL))
+            .expect("configure");
+        let closed = board.service(false);
+        closed.renew_now().expect("renew");
+        closed.step().await;
+        assert_eq!(counts(&closed), (1, 1, false));
+        let why = closed.view().last_error.expect("why");
+        assert!(why.contains("port 80"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_for_the_clock_stays_open_and_off_ends_it() {
+        let board = own();
+        board.clock.store(false, Ordering::SeqCst);
+        let service = board.service(true);
+        service.configure(change(URL)).expect("configure");
+        service.step().await;
+        assert_eq!(counts(&service), (1, 0, false));
+        assert!(service.view().waiting_for_clock);
+
+        service.disable().expect("disable");
+        assert_eq!(counts(&service), (1, 1, false));
+        let why = service.view().last_error.expect("why");
+        assert!(why.contains("turned off"), "{why}");
+
+        // With nothing waiting, switching off leaves no error.
+        service.configure(change(URL)).expect("configure");
+        let generation = *service.generation.borrow();
+        service.finish(generation, 2, Ok(()));
+        service.disable().expect("disable");
+        assert_eq!(service.view().last_error, None);
+    }
+
+    #[tokio::test]
+    async fn new_settings_forget_the_success_of_the_old() {
+        let board = own();
+        let service = board.service(true);
+        service.configure(change(URL)).expect("configure");
+        activate(&service, &board, &board.issued(&["localhost"], 0, 3000))
+            .await
+            .expect("activate");
+        let generation = *service.generation.borrow();
+        service.finish(generation, 1, Ok(()));
+        service.state().forced = false;
+        service.step().await;
+        assert!(service.view().next_attempt.is_some());
+
+        service.configure(change(URL)).expect("the same");
+        assert!(service.view().last_success.is_some());
+        assert!(service.view().next_attempt.is_some());
+
+        let mut renamed = change(URL);
+        renamed.names = vec!["bmc.lan".into()];
+        service.configure(renamed).expect("other names");
+        assert_eq!(service.view().last_success, None);
+        assert_eq!(service.view().next_attempt, None);
+        assert_eq!(service.metrics().last_success_unix, None);
+
+        let generation = *service.generation.borrow();
+        service.finish(generation, 3, Ok(()));
+        service
+            .configure(change("https://other.example/directory"))
+            .expect("other CA");
+        assert_eq!(service.view().last_success, None);
     }
 
     #[test]

@@ -73,7 +73,7 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 fn owned_by_acme() -> LegacyResponse {
     LegacyResponse::Error(
         actix_web::http::StatusCode::CONFLICT,
-        "ACME manages the certificate: switch it off first (DELETE /api/bmc/tls/acme)".into(),
+        "ACME is on; turn it off first (DELETE /api/bmc/tls/acme)".into(),
     )
 }
 
