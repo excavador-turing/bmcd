@@ -410,6 +410,7 @@ mod tests {
                             r#"{{"newNonce":"{url}/nonce","newAccount":"{url}/account","newOrder":"{url}/order"}}"#
                         ),
                     ),
+                    "/moved" => ("307 Temporary Redirect", "/dir", String::new()),
                     "/nonce" => ("200 OK", "", String::new()),
                     "/account" => ("201 Created", "/account/1", r#"{"status":"valid"}"#.into()),
                     "/order" => {
@@ -478,8 +479,13 @@ mod tests {
 
     /// The failure of an order for `names` names from that CA, and how many
     /// authorizations were fetched.
-    async fn order_from_hostile_ca(names: usize, authorizations: usize) -> (String, usize) {
+    async fn order_from_hostile_ca(
+        directory: &str,
+        names: usize,
+        authorizations: usize,
+    ) -> (String, usize) {
         let (directory_url, ca_bundle, fetched) = hostile_ca(authorizations);
+        let directory_url = directory_url.replace("/dir", directory);
         let group = EcGroup::from_curve_name(Nid::SECP384R1).expect("curve");
         let request = Request {
             settings: Settings {
@@ -502,14 +508,21 @@ mod tests {
 
     #[tokio::test]
     async fn more_authorizations_than_names_are_refused() {
-        let (message, fetched) = order_from_hostile_ca(1, 50).await;
+        let (message, fetched) = order_from_hostile_ca("/dir", 1, 50).await;
         assert!(message.contains("50 authorizations"), "{message}");
         assert_eq!(fetched, 0);
     }
 
     #[tokio::test]
+    async fn a_redirect_is_named_and_not_followed() {
+        let (message, fetched) = order_from_hostile_ca("/moved", 1, 1).await;
+        assert!(message.contains("to another address"), "{message}");
+        assert_eq!(fetched, 0);
+    }
+
+    #[tokio::test]
     async fn one_attempt_reads_a_limited_amount() {
-        let (message, fetched) = order_from_hostile_ca(10, 10).await;
+        let (message, fetched) = order_from_hostile_ca("/dir", 10, 10).await;
         assert!(message.contains("sent too much"), "{message}");
         assert!(fetched <= 5, "{fetched}");
     }

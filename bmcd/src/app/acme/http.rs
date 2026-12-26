@@ -225,6 +225,11 @@ impl HttpClient for Https {
             };
 
             let status = response.status();
+            // Not followed: the address and its root are what was agreed. A CA
+            // of several servers does this while they choose a new leader.
+            if status.is_redirection() {
+                return Err(other("the CA sent the board to another address"));
+            }
             if status.is_client_error() || status.is_server_error() {
                 if let Some(wait) = response
                     .headers()
