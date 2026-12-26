@@ -10,6 +10,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A compressed image you save to the SD card now shows up in the card's
+  list.** Saving `X.tpu.xz` wrote the unpacked image but kept the `.xz` name,
+  so the list did not show it. It is now saved as `X.tpu`, and replaces a file
+  of that name. `.XZ` in capitals is now unpacked too, also when a compute
+  module is flashed.
+- **The room for a compressed firmware image is no longer underestimated.**
+  The check used the size of the `.xz` file, not of what is unpacked from it,
+  so the disk or the memory could run out halfway. An `.xz` image is now
+  assumed to need twice its size. If it is refused for lack of room, use the
+  unpacked `.tpu`.
+
 ## [2.56.0] — 2026-12-25
 
 ### Added

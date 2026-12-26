@@ -1666,7 +1666,7 @@ async fn handle_transfer_request(
     if let UpgradeCommand::OsUpgrade(lock) = &upgrade_command {
         // Refused here, before the image is sent, and before `force` cancels
         // a staged update that could then not be replaced.
-        check_staging_room(data_transfer.size()?).map_err(staging_refusal)?;
+        check_staging_room(data_transfer.staged_size()?).map_err(staging_refusal)?;
         unstage_for_force(lock, flag(&query, "force")?).await?;
     }
     let do_crc = !flag(&query, "skip_crc")?;

@@ -282,7 +282,7 @@ impl UpgradeWorker {
     pub async fn os_park(self) -> anyhow::Result<()> {
         let file_name = self.data_transfer.file_name()?.to_owned();
         require_image_name(&file_name)?;
-        let image_size = self.data_transfer.size()?;
+        let image_size = self.data_transfer.staged_size()?;
         tracing::info!("parking firmware image {}", file_name.to_string_lossy());
 
         let dir = std::path::Path::new(PARK_DIR);
@@ -305,7 +305,7 @@ impl UpgradeWorker {
                 let free = widen(stat.blocks_available()) * widen(stat.fragment_size());
                 if free < image_size {
                     bail!(
-                        "the card has {} free and the image is {}",
+                        "the card has {} free and the image needs {}",
                         format_size(free, DECIMAL),
                         format_size(image_size, DECIMAL)
                     );
@@ -326,6 +326,10 @@ impl UpgradeWorker {
     pub(crate) async fn park_in(mut self, dir: &Path) -> anyhow::Result<()> {
         let file_name = self.data_transfer.file_name()?.to_owned();
         require_image_name(&file_name)?;
+        // The image is written expanded, so it is named for what it then is.
+        // An image of that name is replaced, as for an uncompressed upload.
+        let parked_name = parked_name(&file_name.to_string_lossy());
+        require_image_name(parked_name.as_ref())?;
         let image_size = self.data_transfer.size()?;
         let source = self.data_transfer.reader().await?;
 
@@ -334,8 +338,8 @@ impl UpgradeWorker {
         // Write beside the target and rename, so a transfer that is cancelled
         // or fails halfway cannot leave a truncated image in the directory the
         // catalogue lists. A partial file there would be offered for install.
-        let final_path = dir.join(&file_name);
-        let partial_path = dir.join(format!("{}.partial", file_name.to_string_lossy()));
+        let final_path = dir.join(&parked_name);
+        let partial_path = dir.join(format!("{parked_name}.partial"));
 
         let mut file = OpenOptions::new()
             .write(true)
@@ -382,12 +386,13 @@ impl UpgradeWorker {
         // Read the size before the reader is taken: on a URL transfer it is the
         // content-length of a response that `reader()` consumes.
         let image_size = self.data_transfer.size()?;
+        let staged_size = self.data_transfer.staged_size()?;
         let source = self.data_transfer.reader().await?;
         tracing::info!("start firmware upgrade {}", file_name.to_string_lossy());
 
         // Asked again here: the request checked before any byte was sent, and
         // memory and space can have changed since.
-        let staging_dir = select_staging_dir(image_size)?;
+        let staging_dir = select_staging_dir(staged_size)?;
         let mut os_update_img = staging_dir.clone();
         os_update_img.push(&file_name);
 
@@ -485,6 +490,24 @@ pub(crate) fn firmware_image_name(name: &str) -> Result<&str, &'static str> {
         return Err("firmware file name must be one component matching [A-Za-z0-9._-]");
     }
     Ok(name)
+}
+
+/// The name a parked image is stored under: `.xz` is taken off, and the `.tpu`
+/// under it is written the way the card's list looks for it.
+fn parked_name(name: &str) -> String {
+    fn without<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+        let at = name.len().checked_sub(suffix.len())?;
+        let (stem, end) = (name.get(..at)?, name.get(at..)?);
+        end.eq_ignore_ascii_case(suffix).then_some(stem)
+    }
+
+    let Some(stem) = without(name, ".xz") else {
+        return name.to_string();
+    };
+    match without(stem, OTA_SUFFIX) {
+        Some(base) => format!("{base}{OTA_SUFFIX}"),
+        None => stem.to_string(),
+    }
 }
 
 fn require_image_name(name: &std::ffi::OsStr) -> anyhow::Result<()> {
@@ -981,23 +1004,113 @@ mod test {
         assert!(!dir.path().join("img.tpu.partial").exists());
     }
 
+    async fn xz(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = async_compression::tokio::write::XzEncoder::new(Vec::new());
+        encoder.write_all(bytes).await.unwrap();
+        encoder.shutdown().await.unwrap();
+        encoder.into_inner()
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What is parked from an `.xz` upload is the image inside, and the card's
+    /// list shows `.tpu` files only.
+    #[tokio::test]
+    async fn a_parked_xz_image_is_named_tpu() {
+        for (name, parked) in [
+            ("img.tpu.xz", "img.tpu"),
+            ("img.TPU.XZ", "img.tpu"),
+            ("img.tpu.Xz", "img.tpu"),
+        ] {
+            let dir = TempDir::with_prefix("park-xz").unwrap();
+            let packed = xz(b"full").await;
+            park_as(dir.path(), name, packed.len() as u64, packed.into(), false)
+                .await
+                .unwrap();
+            assert_eq!(file_names(dir.path()), [parked], "{name}");
+            assert_eq!(std::fs::read(dir.path().join(parked)).unwrap(), b"full");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parked_xz_image_replaces_the_one_of_that_name_only_when_complete() {
+        let dir = TempDir::with_prefix("park-xz-again").unwrap();
+        std::fs::write(dir.path().join("img.tpu"), b"old").unwrap();
+        let packed = xz(b"new").await;
+        let declared = packed.len() as u64;
+        park_as(
+            dir.path(),
+            "img.tpu.xz",
+            declared + 1,
+            packed.clone().into(),
+            false,
+        )
+        .await
+        .expect_err("short of the declared length");
+        assert_eq!(std::fs::read(dir.path().join("img.tpu")).unwrap(), b"old");
+        park_as(dir.path(), "img.tpu.xz", declared, packed.into(), false)
+            .await
+            .unwrap();
+        assert_eq!(file_names(dir.path()), ["img.tpu"]);
+        assert_eq!(std::fs::read(dir.path().join("img.tpu")).unwrap(), b"new");
+    }
+
+    /// Nothing is left of these names once `.xz` is taken off, or what is left
+    /// is not a file name.
+    #[tokio::test]
+    async fn a_name_that_is_only_xz_is_refused() {
+        for name in [".xz", ".XZ", "..xz", "...xz"] {
+            let dir = TempDir::with_prefix("park-only-xz").unwrap();
+            let err = park_as(dir.path(), name, 4, ::bytes::Bytes::from("full"), false)
+                .await
+                .expect_err(name);
+            assert!(format!("{err:#}").contains("file name"), "{err:#}");
+            assert!(file_names(dir.path()).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn room_is_asked_for_the_expanded_size_of_an_xz_image() {
+        let size = |name: &str| {
+            DataTransfer::remote(PathBuf::from(name), 30 * MIB, 1, None)
+                .staged_size()
+                .unwrap()
+        };
+        assert_eq!(size("img.tpu"), 30 * MIB);
+        assert_eq!(size("img.tpu.xz"), 60 * MIB);
+        assert_eq!(size("img.tpu.XZ"), 60 * MIB);
+        // 30 MiB of `.xz` must not be let into 40 MiB of free space.
+        let all = candidates(0, 40, 0);
+        assert!(choose_staging_dir(&all, size("img.tpu.xz"), Some(200 * MIB)).is_err());
+    }
+
     async fn park_bytes(
         dir: &Path,
         declared: u64,
         bytes: &'static [u8],
         cancel_first: bool,
     ) -> anyhow::Result<()> {
-        let mut transfer = crate::streaming_data_service::data_transfer::DataTransfer::remote(
-            PathBuf::from("img.tpu"),
-            declared,
-            4,
-            None,
-        );
+        let bytes = ::bytes::Bytes::from_static(bytes);
+        park_as(dir, "img.tpu", declared, bytes, cancel_first).await
+    }
+
+    async fn park_as(
+        dir: &Path,
+        name: &str,
+        declared: u64,
+        bytes: ::bytes::Bytes,
+        cancel_first: bool,
+    ) -> anyhow::Result<()> {
+        let mut transfer = DataTransfer::remote(PathBuf::from(name), declared, 4, None);
         let sender = transfer.sender_half().expect("remote sender");
-        sender
-            .send(::bytes::Bytes::from_static(bytes))
-            .await
-            .unwrap();
+        sender.send(bytes).await.unwrap();
         let cancel = CancellationToken::new();
         if cancel_first {
             cancel.cancel();

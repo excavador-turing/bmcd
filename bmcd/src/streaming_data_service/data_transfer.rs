@@ -157,6 +157,20 @@ impl DataTransfer {
         }
     }
 
+    /// The room to ask for before the image is written.
+    ///
+    /// For an `.xz` image [`size`](Self::size) counts the compressed bytes,
+    /// and what is written is larger. By how much is not known until the
+    /// whole image has arrived, so [`XZ_EXPANSION`] is assumed.
+    pub fn staged_size(&self) -> anyhow::Result<u64> {
+        let size = self.size()?;
+        Ok(if is_xz(Path::new(self.file_name()?)) {
+            size.saturating_mul(XZ_EXPANSION)
+        } else {
+            size
+        })
+    }
+
     pub async fn reader(&mut self) -> anyhow::Result<impl AsyncRead + Sync + Send + Unpin> {
         match self {
             DataTransfer::Local {
@@ -282,11 +296,23 @@ fn build_reader_object(
     }
 }
 
+/// How many times larger than its `.xz` an image is taken to be. A firmware
+/// image is compressed already: v2.68.0-rc.2 is 1.6 times its `.xz`. On the high
+/// side: a refusal costs a retry with the uncompressed image, while a wrong
+/// yes can fill the disk, or the memory until the daemon is killed.
+const XZ_EXPANSION: u64 = 2;
+
+/// Whether an image of this name is expanded as it is read.
+fn is_xz(file: &Path) -> bool {
+    file.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("xz"))
+}
+
 fn with_decompression_support(
     file: &Path,
     reader: impl AsyncBufRead + 'static + Send + Sync + Unpin,
 ) -> Box<dyn AsyncRead + Send + Sync + Unpin> {
-    if file.extension().unwrap_or_default() == "xz" {
+    if is_xz(file) {
         let mem_limit = available_memory().unwrap_or(50 * 1024 * 1024);
         tracing::info!(
             "enabled xz decoder with mem-limit of {}",
