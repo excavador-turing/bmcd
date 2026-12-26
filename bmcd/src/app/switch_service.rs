@@ -33,7 +33,8 @@
 //!
 //! ## Where it is written, and when
 //!
-//! `/etc/bmcd/switch.json`, on the overlay, and **only on confirm**. A reboot
+//! Write `/etc/bmcd/switch.json` on confirmation and when dropping failed
+//! speed overrides at boot. A reboot
 //! in the middle of an unconfirmed change finds the previous document there,
 //! because the pending one was never written.
 
@@ -43,12 +44,13 @@ use crate::app::address_service::{keep_a_copy_for_switch, INTERFACES_FILE};
 use crate::app::storage_status::{parse_mounts, state_from_mounts, State};
 use crate::app::switch_applier::{
     creates_bond, document_from_kernel, expected_vlans, interface_name, is_best_effort,
-    parse_bridge_vlans, plan, undo_plan, Command, KernelVlans, BOND, BRIDGE, SHOW_VLANS,
+    layout_plan, link_speed_commands, parse_bridge_vlans, plan, undo_plan, Command, KernelVlans,
+    BOND, BRIDGE, SHOW_VLANS,
 };
 use crate::app::switch_change::{
     ChangeError, Effect, Pending, RevertRecord, SwitchState, DEFAULT_WINDOW,
 };
-use crate::app::switch_document::{PortId, Preset, SecondUplink, SwitchDocument};
+use crate::app::switch_document::{PortId, Preset, SecondUplink, SwitchDocument, SwitchProposal};
 use crate::app::switch_interfaces::{
     address_for_rewrite, bond_executor_in, bond_executor_paths, boot_baseline, render_with,
     switch_from_header, with_interfaces_lock, write_interfaces_with, HandWrittenInterfaces,
@@ -85,11 +87,14 @@ pub struct SwitchView {
     /// was not confirmed* rather than *something happened*.
     pub last_revert: Option<RevertRecord>,
     pub default_window_s: u64,
+    pub link_speed_settings: bool,
 }
 
 /// Something went wrong between the state machine and the hardware.
 #[derive(Debug)]
 pub enum SwitchError {
+    Invalid(String),
+    QosPending,
     /// The state machine refused. Not a fault: the caller asked for something
     /// the board will not do.
     Change(ChangeError),
@@ -106,7 +111,7 @@ pub enum SwitchError {
     /// `/etc/network/interfaces` was written by hand and the request did not
     /// say to replace it. Nothing was persisted.
     HandWritten(String),
-    /// LACP needs ifupdown-ng's bond executor so a reboot can bring `bond0` up.
+    /// Bonding needs ifupdown-ng's bond executor so a reboot can bring `bond0` up.
     MissingBondExecutor(String),
     /// `bond0` is already there and this daemon did not make it. Nothing was
     /// changed.
@@ -116,6 +121,8 @@ pub enum SwitchError {
 impl std::fmt::Display for SwitchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SwitchError::QosPending => f.write_str("A QoS trial is already pending"),
+            SwitchError::Invalid(reason) => f.write_str(reason),
             SwitchError::Change(e) => write!(f, "{e}"),
             SwitchError::Command { command, detail } => {
                 write!(f, "`{command}` failed: {detail}")
@@ -146,6 +153,7 @@ pub struct SwitchService {
     net_class: PathBuf,
     /// Where ifupdown-ng's bond executor may be installed on this image.
     bond_executors: Vec<PathBuf>,
+    backup_capability: PathBuf,
     /// Runs `ip` and `bridge`. The real thing, unless a test says otherwise.
     exec: Arc<dyn Exec>,
     /// One switch change at a time. The turn is held by the blocking thread
@@ -194,6 +202,7 @@ impl SwitchService {
             interfaces_path: PathBuf::from(INTERFACES_FILE),
             net_class: NET_CLASS.into(),
             bond_executors: bond_executor_paths(),
+            backup_capability: super::switch_info::switch_attribute("tp2_active_backup"),
             exec: Arc::new(SystemExec),
             busy: Arc::new(AtomicBool::new(false)),
             busy_notify: Arc::new(Notify::new()),
@@ -274,6 +283,23 @@ impl SwitchService {
         self
     }
 
+    pub(crate) fn supports_active_backup(&self) -> bool {
+        self.bond_native()
+            && std::fs::read_to_string(&self.backup_capability).is_ok_and(|s| s.trim() == "1")
+    }
+
+    pub(crate) fn refusal(
+        &self,
+        document: &SwitchDocument,
+    ) -> Option<super::switch_document::Refusal> {
+        document.refusal().or_else(|| {
+            (document.second_uplink == SecondUplink::ActiveBackup && !self.supports_active_backup())
+                .then(|| super::switch_document::Refusal::new(
+                    "Active-backup requires the RTL8370MB hardware failover driver and the bond executor.",
+                ))
+        })
+    }
+
     fn bond_native(&self) -> bool {
         bond_executor_in(&self.bond_executors)
     }
@@ -302,7 +328,7 @@ impl SwitchService {
     /// (DHCP failing on an untagged, unfiltered bridge is enough), the VLANs
     /// are not there and the file is no evidence otherwise.
     fn kernel_drift(&self, document: &SwitchDocument) -> Option<String> {
-        if document.second_uplink == SecondUplink::Lag && !self.bond_present() {
+        if document.second_uplink.bonded() && !self.bond_present() {
             return Some(format!("{BOND} does not exist"));
         }
         match self.kernel_filtering() {
@@ -396,6 +422,10 @@ impl SwitchService {
             return Ok(());
         };
 
+        if document.second_uplink == SecondUplink::ActiveBackup && !self.supports_active_backup() {
+            return Err(SwitchError::Invalid("Cannot restore active-backup without hardware failover support and the bond executor.".into()));
+        }
+
         let (baseline, skip_rewrite) = with_interfaces_lock(|| -> Result<_, SwitchError> {
             let disk = std::fs::read_to_string(&self.interfaces_path).unwrap_or_default();
             match address_for_rewrite(&disk) {
@@ -432,12 +462,11 @@ impl SwitchService {
                     );
                     // A bond0 that is already up (a hand-written bond) is not
                     // ours to create again: plan from a baseline that has it.
-                    let baseline =
-                        if document.second_uplink == SecondUplink::Lag && self.bond_present() {
-                            boot_baseline(&document)
-                        } else {
-                            Preset::flat().expand()
-                        };
+                    let baseline = if document.second_uplink.bonded() && self.bond_present() {
+                        boot_baseline(&document)
+                    } else {
+                        Preset::flat().expand()
+                    };
                     Ok((Some(baseline), true))
                 }
             }
@@ -447,6 +476,10 @@ impl SwitchService {
             // The file matches, which says `ifup` was given the right lines,
             // not that it ran them. Look at the kernel before believing it.
             let Some(why) = self.kernel_drift(&document) else {
+                if !document.link_speeds.is_empty() {
+                    drop(inner);
+                    return self.run_boot_plan(turn, Vec::new(), document).await;
+                }
                 inner.running = document;
                 tracing::info!(
                     "switch configuration matches {} and the kernel; heal skipped",
@@ -461,21 +494,21 @@ impl SwitchService {
             );
             // With no bond the plan has to make it; otherwise only the
             // `post-up` part is missing, which is what the file's lines are.
-            let baseline = if document.second_uplink == SecondUplink::Lag && !self.bond_present() {
+            let baseline = if document.second_uplink.bonded() && !self.bond_present() {
                 Preset::flat().expand()
             } else {
                 boot_baseline(&document)
             };
-            let commands = plan(&baseline, &document);
+            let commands = layout_plan(&baseline, &document);
             drop(inner);
-            self.run_all_owning_turn(turn, commands, document).await?;
+            self.run_boot_plan(turn, commands, document).await?;
             return Ok(());
         }
 
         let baseline = baseline.unwrap_or_else(|| Preset::flat().expand());
-        let commands = plan(&baseline, &document);
+        let commands = layout_plan(&baseline, &document);
         drop(inner);
-        self.run_all_owning_turn(turn, commands, document).await?;
+        self.run_boot_plan(turn, commands, document).await?;
         tracing::info!("switch configuration applied from {}", self.path.display());
         Ok(())
     }
@@ -488,29 +521,65 @@ impl SwitchService {
             pending: inner.state.pending(),
             last_revert: inner.state.last_revert().cloned(),
             default_window_s: DEFAULT_WINDOW.as_secs(),
+            link_speed_settings: true,
         }
+    }
+
+    pub(crate) async fn change_qos(
+        &self,
+        address: &crate::app::address_service::AddressService,
+        request: super::switch_qos::QosRequest,
+    ) -> Result<Result<super::switch_qos::QosState, actix_web::http::StatusCode>, SwitchError> {
+        let turn = self.switch_turn().await;
+        // Keep recovery available even if a trial became visible again
+        // after a transient sysfs read error.
+        let guard = if request.action == "revert" {
+            None
+        } else {
+            if self.inner.lock().await.state.pending().is_some() {
+                return Ok(Err(actix_web::http::StatusCode::CONFLICT));
+            }
+            let Some(guard) = address.reserve_for_qos().await else {
+                return Ok(Err(actix_web::http::StatusCode::CONFLICT));
+            };
+            Some(guard)
+        };
+        Self::run_owning_turn(turn, move || {
+            let _guard = guard;
+            super::switch_qos::apply(request)
+        })
+        .await
     }
 
     /// Apply a document and start waiting to be proved right.
     ///
-    /// A hand-written `interfaces` file is only ever in the way of LACP.
+    /// A hand-written `interfaces` file is only ever in the way of bonding.
     /// Every other document is applied live and persisted in `switch.json`, and
     /// at boot the file is left alone and the document applied from it, as it
-    /// always was. LACP needs `bond0` declared in the file, so that a reboot
+    /// always was. Bonding needs `bond0` declared in the file, so that a reboot
     /// can bring the bond up before this daemon starts; replacing the file is
     /// then a decision, and `replace_hand_written` is how the request makes it.
     pub async fn apply(
         &self,
-        document: SwitchDocument,
+        proposal: impl Into<SwitchProposal>,
         window: Duration,
         replace_hand_written: bool,
     ) -> Result<Pending, SwitchError> {
         let turn = self.switch_turn().await;
+        // Resolve omissions after acquiring the turn. A preceding apply or
+        // revert may have changed the speeds while this request was waiting.
+        let document = proposal.into().resolve(&self.inner.lock().await.running);
+        if let Some(refusal) = self.refusal(&document) {
+            return Err(SwitchError::Invalid(refusal.reason));
+        }
+        if super::switch_qos::busy() {
+            return Err(SwitchError::QosPending);
+        }
         self.bridge_check()?;
-        let lag = document.second_uplink == SecondUplink::Lag;
+        let lag = document.second_uplink.bonded();
         if lag && !self.bond_native() {
             return Err(SwitchError::MissingBondExecutor(
-                "LACP needs ifupdown-ng's bond executor on this image so a reboot can bring \
+                "Bonding needs ifupdown-ng's bond executor on this image so a reboot can bring \
                  bond0 up; install it, or use independent uplinks."
                     .into(),
             ));
@@ -535,7 +604,7 @@ impl SwitchService {
         let mut inner = self.inner.lock().await;
         // A bond this daemon did not make is not one it may create again, and
         // not one a failed attempt may take down.
-        if lag && inner.running.second_uplink != SecondUplink::Lag && self.bond_present() {
+        if lag && !inner.running.second_uplink.bonded() && self.bond_present() {
             return Err(SwitchError::BondExists(
                 "bond0 already exists on this board and this daemon did not create it (a \
                  hand-written interfaces file, or an earlier run). Creating it again would fail, \
@@ -592,8 +661,8 @@ impl SwitchService {
     fn hand_written_message(&self) -> String {
         let path = self.interfaces_path.display();
         format!(
-            "{path} was written by hand, and LACP needs bond0 declared in it so that a reboot can \
-             bring the bond up. A confirmed LACP change replaces the whole file (a copy of the \
+            "{path} was written by hand, and bonding needs bond0 declared in it so that a reboot can \
+             bring the bond up. A confirmed bond change replaces the whole file (a copy of the \
              current one is kept as {path}.hand-written.<time>). To go ahead, tick the option to \
              replace the hand-written file in the interface, pass `--replace-hand-written` to \
              `tpi`, or send `replace_hand_written: true` in the request. Or keep the file and use \
@@ -642,7 +711,7 @@ impl SwitchService {
             return;
         };
 
-        let forwarding = if document.second_uplink == SecondUplink::Lag {
+        let forwarding = if document.second_uplink.bonded() {
             is_forwarding(&self.net_class, BOND)
         } else {
             document
@@ -699,7 +768,7 @@ impl SwitchService {
     }
 
     /// Rewrite `interfaces` for `document`, keeping the address stanza. A
-    /// hand-written file is replaced only for LACP, only with the opt-in from
+    /// hand-written file is replaced only for bonding, only with the opt-in from
     /// apply, and only after a copy is kept; a write that fails removes that
     /// copy again. For any other document a hand-written file is left alone.
     fn write_interfaces_twin(
@@ -713,7 +782,7 @@ impl SwitchService {
             // Nothing in this document needs the file: it is applied live and
             // at boot from `switch.json`, exactly as before the file was ever
             // written by this daemon. Not ours to replace.
-            Err(HandWrittenInterfaces) if document.second_uplink != SecondUplink::Lag => {
+            Err(HandWrittenInterfaces) if !document.second_uplink.bonded() => {
                 return Ok(());
             }
             // Opt-in already happened at apply. Keep the address from the hand
@@ -830,21 +899,72 @@ impl SwitchService {
         .await?
     }
 
-    /// Run a plan to the end, stopping at the first failure, and record
-    /// `document` as running if it all went through. For the boot, which has
-    /// nothing to undo.
-    async fn run_all_owning_turn(
+    /// Once the layout is in place it is the baseline for any future revert.
+    /// A PHY rejecting its speed must not hide that layout or skip other ports.
+    async fn run_boot_plan(
         &self,
         turn: SwitchTurn,
-        commands: Vec<Command>,
+        layout: Vec<Command>,
         document: SwitchDocument,
     ) -> Result<(), SwitchError> {
         let exec = Arc::clone(&self.exec);
         let shared = Arc::clone(&self.inner);
+        let path = self.path.clone();
+        let interfaces = self.interfaces_path.clone();
+        let native = self.bond_native();
         Self::run_owning_turn(turn, move || -> Result<(), SwitchError> {
-            run_plan(exec.as_ref(), &commands).1?;
-            shared.blocking_lock().running = document;
-            Ok(())
+            run_plan(exec.as_ref(), &layout).1?;
+            let mut first = None;
+            let mut running = document.clone();
+            for (port, command) in link_speed_commands(&Preset::flat().expand(), &document) {
+                if let Err(e) = run_command(exec.as_ref(), &command) {
+                    tracing::warn!("could not restore link speed at boot: {e}");
+                    running.link_speeds.remove(&port);
+                    first.get_or_insert(e);
+                }
+            }
+            let mut live_peer = None;
+            // A single failed member must not leave an invalid LACP document.
+            // Reset its peer only if that override actually succeeded.
+            if running.second_uplink == SecondUplink::Lag
+                && running.link_speeds.get(&PortId::Ge0) != running.link_speeds.get(&PortId::Ge1)
+            {
+                let before = running.clone();
+                running.link_speeds.remove(&PortId::Ge0);
+                running.link_speeds.remove(&PortId::Ge1);
+                for (_, command) in link_speed_commands(&before, &running) {
+                    if let Err(e) = run_command(exec.as_ref(), &command) {
+                        tracing::warn!("could not reset LACP peer to auto: {e}");
+                        // Remember what is live, but do not persist a mismatched pair.
+                        live_peer = Some(before.clone());
+                    }
+                }
+            }
+            shared.blocking_lock().running = live_peer.unwrap_or_else(|| running.clone());
+            if running.link_speeds != document.link_speeds {
+                // switch.json is authoritative. A failed twin update is healed
+                // next boot. Never replace a hand-written interfaces file.
+                let bytes = serde_json::to_vec_pretty(&running)
+                    .map_err(|e| SwitchError::Io(std::io::Error::other(e)))?;
+                write_durably(&path, &bytes).map_err(SwitchError::Io)?;
+                shared
+                    .blocking_lock()
+                    .state
+                    .adopt_persisted(running.clone());
+                with_interfaces_lock(|| -> std::io::Result<()> {
+                    let disk = std::fs::read_to_string(&interfaces)?;
+                    if let Ok(address) = address_for_rewrite(&disk) {
+                        write_interfaces_with(&interfaces, &address, &running, native)?;
+                    }
+                    Ok(())
+                })
+                .map_err(SwitchError::Io)?;
+                tracing::warn!(
+                    "removed failed link speed overrides from {}",
+                    path.display()
+                );
+            }
+            first.map_or(Ok(()), Err)
         })
         .await?
     }
@@ -901,7 +1021,20 @@ fn running_from_kernel(
         return fallback.clone();
     };
     let stp = kernel_stp_in(net_class).unwrap_or(fallback.stp);
-    document_from_kernel(&vlans, filtering, stp, bond_present_in(net_class), fallback)
+    let mut document =
+        document_from_kernel(&vlans, filtering, stp, bond_present_in(net_class), fallback);
+    // VLANs show bond membership but cannot distinguish failover from LACP
+    // after a failed change between the two modes.
+    if document.second_uplink.bonded() {
+        if let Ok(mode) = std::fs::read_to_string(net_class.join(BOND).join("bonding/mode")) {
+            match mode.split_whitespace().next() {
+                Some("active-backup") => document.second_uplink = SecondUplink::ActiveBackup,
+                Some("802.3ad") => document.second_uplink = SecondUplink::Lag,
+                _ => {}
+            }
+        }
+    }
+    document
 }
 
 /// The bridge port state that means "this port passes frames".
@@ -1355,6 +1488,156 @@ mod tests {
 
     // ---- boot heal --------------------------------------------------------
 
+    #[tokio::test]
+    async fn legacy_saves_preserve_speeds_and_validate_the_resulting_lacp_pair() {
+        let mut saved = Preset::flat().expand();
+        saved.link_speeds.insert(PortId::Ge0, 100);
+        let rig = booted("legacy-speeds", &saved, false, false);
+        rig.exec.set_vlans(&show_vlans_json(&saved));
+        rig.service.boot_apply().await.unwrap();
+        rig.exec.forget();
+        let lag: SwitchProposal =
+            serde_json::from_str(r#"{"preset":"flat","second_uplink":"lag"}"#).unwrap();
+        let Err(SwitchError::Invalid(reason)) = rig.service.apply(lag, DEFAULT_WINDOW, false).await
+        else {
+            panic!("mismatched inherited LACP speeds must be refused");
+        };
+        for word in ["ge0", "ge1", "link_speeds", "auto"] {
+            assert!(reason.contains(word), "{reason}");
+        }
+        let mut legacy = Preset::flat().expand();
+        legacy.names.insert(1, "LAN".into());
+        let proposal: SwitchProposal =
+            serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
+        let pending = rig
+            .service
+            .apply(proposal, DEFAULT_WINDOW, false)
+            .await
+            .unwrap();
+        rig.service.confirm(&pending.token).await.unwrap();
+        let stored = SwitchDocument::from_json_slice(&std::fs::read(&rig.switch).unwrap()).unwrap();
+        assert_eq!(stored.link_speeds, saved.link_speeds);
+        assert_eq!(stored.names, legacy.names);
+        assert!(rig.exec.ran().is_empty());
+        let clear: SwitchProposal =
+            serde_json::from_str(r#"{"preset":"flat","link_speeds":{}}"#).unwrap();
+        rig.service
+            .apply(clear, DEFAULT_WINDOW, false)
+            .await
+            .unwrap();
+        assert_eq!(rig.exec.ran(), ["switch-link-speed ge0 auto"]);
+    }
+
+    #[tokio::test]
+    async fn failed_boot_speed_keeps_the_vlan_layout_for_the_next_revert() {
+        let mut saved = trunk();
+        saved.link_speeds.insert(PortId::Node1, 100);
+        saved.link_speeds.insert(PortId::Node2, 10);
+        for filtering in [true, false] {
+            let rig = booted("switch-speed-failure", &saved, filtering, false);
+            rig.exec.set_vlans(&show_vlans_json(&saved));
+            rig.exec.fail("switch-link-speed node1 100");
+            rig.service.boot_apply().await.expect_err("PHY refused");
+
+            let mut running = saved.clone();
+            running.link_speeds.remove(&PortId::Node1);
+            let view = rig.service.view().await;
+            assert_eq!(view.running, running);
+            assert_eq!(view.confirmed.as_ref(), Some(&running));
+            assert_eq!(
+                SwitchService::load(&rig.switch).view().await.confirmed,
+                Some(running.clone())
+            );
+            assert_eq!(
+                switch_from_header(&std::fs::read_to_string(&rig.interfaces).unwrap()),
+                Some(running.clone())
+            );
+            assert!(rig.exec.ran_any("switch-link-speed node2 10"));
+
+            let mut trial = running.clone();
+            trial.link_speeds.insert(PortId::Node2, 1000);
+            rig.exec.forget();
+            rig.service
+                .apply(trial, DEFAULT_WINDOW, false)
+                .await
+                .unwrap();
+            rig.service.revert().await.unwrap();
+            assert_eq!(rig.service.view().await.running, running);
+            assert_eq!(
+                rig.exec.ran(),
+                ["switch-link-speed node2 1000", "switch-link-speed node2 10"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_lacp_speed_resets_the_pair_and_keeps_node_settings() {
+        let mut saved = lag_flat();
+        saved
+            .link_speeds
+            .extend([(PortId::Ge0, 100), (PortId::Ge1, 100), (PortId::Node1, 10)]);
+        let rig = booted("lacp-speed-failure", &saved, false, true);
+        rig.exec.fail("switch-link-speed ge1 100");
+        rig.service.boot_apply().await.expect_err("PHY refused");
+        assert!(rig.exec.ran_any("switch-link-speed ge0 auto"));
+        let mut expected = lag_flat();
+        expected.link_speeds.insert(PortId::Node1, 10);
+        assert_eq!(rig.service.view().await.running, expected);
+        assert_eq!(
+            SwitchService::load(&rig.switch).view().await.confirmed,
+            Some(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_requires_offload_and_persists_the_same_bond_after_confirmation() {
+        let mut rig = rig("backup", false, false, None);
+        rig.service.backup_capability = rig.dir.path().join("tp2_active_backup");
+        let mut backup = Preset::Flat {
+            second_uplink: SecondUplink::ActiveBackup,
+        }
+        .expand();
+        backup.link_speeds.insert(PortId::Ge1, 100);
+        assert!(matches!(
+            rig.service
+                .apply(backup.clone(), DEFAULT_WINDOW, false)
+                .await,
+            Err(SwitchError::Invalid(_))
+        ));
+        assert!(rig.exec.ran().is_empty());
+        std::fs::write(&rig.service.backup_capability, "1\n").unwrap();
+        let pending = rig
+            .service
+            .apply(backup.clone(), DEFAULT_WINDOW, false)
+            .await
+            .unwrap();
+        rig.service.confirm(&pending.token).await.unwrap();
+        let text = std::fs::read_to_string(&rig.interfaces).unwrap();
+        assert_eq!(switch_from_header(&text), Some(backup.clone()));
+        assert!(text.contains("bond-mode active-backup"));
+        assert!(text.contains("primary ge0 primary_reselect failure"));
+        assert!(!text.contains("bond-lacp-rate"));
+        assert!(!text.contains("bond-xmit-hash-policy"));
+        assert_eq!(
+            SwitchService::load(&rig.switch).view().await.confirmed,
+            Some(backup)
+        );
+    }
+
+    #[test]
+    fn readback_after_a_failed_bond_change_uses_the_live_mode() {
+        let rig = rig("backup-readback", false, true, None);
+        let dir = rig.service.net_class.join(BOND).join("bonding");
+        std::fs::create_dir_all(&dir).unwrap();
+        rig.exec.set_vlans(&show_vlans_json(&lag_flat()));
+        std::fs::write(dir.join("mode"), "active-backup 1").unwrap();
+        let live = running_from_kernel(rig.exec.as_ref(), &rig.service.net_class, &lag_flat());
+        assert_eq!(live.second_uplink, SecondUplink::ActiveBackup);
+        std::fs::write(dir.join("mode"), "802.3ad 4").unwrap();
+        let live = running_from_kernel(rig.exec.as_ref(), &rig.service.net_class, &live);
+        assert_eq!(live.second_uplink, SecondUplink::Lag);
+    }
+
     /// The file and the kernel both match: nothing is run but the read.
     #[tokio::test]
     async fn boot_heal_skips_when_interfaces_and_the_kernel_both_match() {
@@ -1502,7 +1785,7 @@ mod tests {
 
     // ---- hand-written interfaces ------------------------------------------
 
-    /// Only LACP needs the file, so only LACP is held up by a hand-written
+    /// Only Bonding needs the file, so only LACP is held up by a hand-written
     /// one: any other change is applied and confirmed, and the file is left as
     /// the person wrote it, which is what happened before this daemon wrote it
     /// at all.

@@ -204,7 +204,7 @@ fn switch_proposal_schema(with_options: bool) -> Value {
                     "replace_hand_written": {
                         "type": "boolean",
                         "description": "Say yes to replacing a hand-written \
-                                        /etc/network/interfaces. Needed for LACP only."
+                                        /etc/network/interfaces. Needed for bonded uplinks only."
                     }
                 }
             }
@@ -650,10 +650,14 @@ fn access_paths() -> Vec<(String, Value)> {
                     "description": "Takes a preset (`flat`, `split` or `trunk`; `flat` and \
                                     `trunk` take an optional `second_uplink`, and \
                                     `second_uplink: lag` is LACP on `bond0`) or a whole document \
-                                    (`SwitchDocument`, with `second_uplink` of `redundant`, `off` \
-                                    or `lag`, and `bond0` in its ports when LACP is on; a \
+                                    (`SwitchDocument`, with `second_uplink` of `redundant`, `off`, \
+                                    `lag` or `active-backup`, and `bond0` in its ports for either bond mode; a \
                                     document without `second_uplink` has it inferred from its \
-                                    ports and STP), plus an optional `window_s` and \
+                                    ports and STP). The optional `link_speeds` map selects 10, 100, or 1000 Mbit/s \
+                                    for a physical port. Omitting the map preserves running speeds, including \
+                                    for presets. A supplied map replaces all overrides. Use `{}` to reset \
+                                    every physical port to automatic negotiation. LACP requires matching ge0 and ge1 settings. Active-backup requires hardware support and allows different speeds. \
+                                    Also accepts `window_s` and \
                                     `replace_hand_written`. Answers **202**, not 200: the change \
                                     is on the switch but it is not yours to keep yet. Confirm \
                                     within the window or the board puts the previous \
@@ -665,7 +669,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     forwarded by `window_s` plus 60 seconds after the apply, the \
                                     change is put back anyway: an uplink that never comes up \
                                     must not leave the board stranded. \
-                                    `replace_hand_written` matters for LACP only: LACP needs \
+                                    `replace_hand_written` matters for bonding only: bonding needs \
                                     `bond0` declared in `/etc/network/interfaces`, so a hand-written \
                                     file is refused with a **409** unless it is sent as true, and \
                                     a copy of the file is kept when the change is confirmed. \
@@ -673,7 +677,9 @@ fn access_paths() -> Vec<(String, Value)> {
                     "requestBody": { "required": true, "content": { "application/json": { "schema": switch_proposal_schema(true) }}},
                     "responses": {
                         "202": { "description": "Applied, and waiting: token, applied_at, window_s." },
-                        "409": { "description": "No br0; or LACP was asked for while \
+                        "400": { "description": "Invalid switch settings. If ge0 and ge1 differ, LACP requires a link_speeds map with matching uplink settings or both uplinks set to auto by omitting them from that map.",
+                                 "content": { "application/json": { "schema": legacy_error.clone() } } },
+                        "409": { "description": "No br0; or bonding was requested while \
                                                  /etc/network/interfaces is hand-written and \
                                                  replace_hand_written was not set (the message \
                                                  names the options clients have for it); or \
@@ -737,7 +743,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "getSwitchPresets",
                     "description": "Each preset's full port table, so every client previews the \
                                     same thing. Names are unique labels: `flat`, `flat-lag`, \
-                                    `split`, `trunk`, `trunk-lag`; each preset's `preset` field \
+                                    `split`, `trunk`, `trunk-lag` and, with hardware failover, `flat-active-backup`; each preset's `preset` field \
                                     is what to send back to choose it. A client that expanded a preset itself \
                                     would eventually disagree with the board about what it means, \
                                     and that disagreement shows up as a board nobody can reach. \
@@ -759,7 +765,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "validateSwitchConfiguration",
                     "description": "Takes a preset or a whole document and returns the document \
                                     as the board reads it, a refusal if it has one, and any \
-                                    warnings. Changes nothing. A refusal comes back inside a 200: \
+                                    warnings. As for PUT, omitted `link_speeds` inherit the running settings \
+                                    and an empty map resets all ports to automatic. Changes nothing. A refusal comes back inside a 200: \
                                     the caller asked a question and got an answer, and did not \
                                     make a bad request.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": switch_proposal_schema(false) }}},
@@ -767,6 +774,76 @@ fn access_paths() -> Vec<(String, Value)> {
                         "200": { "description": "The verdict: document, refusal, warnings." },
                         "409": { "description": "The board has no br0, the bridge over the switch ports, so there is nothing to validate against.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
+                        "default": legacy
+                    }
+                }
+            }),
+        ),
+        (
+            "/api/bmc/network/switch/metrics".to_string(),
+            json!({"get": {
+                "summary": "Switch port counters, rate history, and bond state",
+                "operationId": "getSwitchMetrics",
+                "responses": {
+                    "200": { "description": "Counters and per-port RX/TX history in Mbit/s, keyed by port. A [null, null] pair marks an unavailable interval, including a link change or counter reset. Earlier rates remain in the one-minute window." },
+                    "503": { "description": "No fresh sample is available." },
+                    "default": legacy
+                }
+            }}),
+        ),
+        (
+            "/api/bmc/network/switch/macs".to_string(),
+            json!({"get": {
+                "summary": "Learned unicast MAC addresses on the switch",
+                "operationId": "getSwitchMacs",
+                "responses": {
+                    "200": { "description": "Entries with port, MAC address and optional VLAN ID." },
+                    "503": { "description": "The bridge forwarding database could not be read." },
+                    "default": legacy
+                }
+            }}),
+        ),
+        (
+            "/api/bmc/network/switch/qos".to_string(),
+            json!({
+                "get": {
+                    "summary": "QoS capability, port policy, and pending trial",
+                    "operationId": "getSwitchQos",
+                    "responses": {
+                        "200": { "description": "Current QoS state, including whether the driver supports QoS." },
+                        "503": { "description": "QoS is temporarily unreadable." },
+                        "default": legacy
+                    }
+                },
+                "post": {
+                    "summary": "Test, confirm, or revert a switch QoS policy",
+                    "operationId": "changeSwitchQos",
+                    "description": "A test supplies all six ports in node1–node4, ge0, ge1 order. Rates are \
+                                    integer kbit/s (zero means unlimited), and priority is 0–7. The driver \
+                                    rolls back the trial after 120 seconds. Confirm or revert must send \
+                                    the pending ID. Confirm from another machine to persist the policy.",
+                    "requestBody": { "required": true, "content": { "application/json": {
+                        "schema": { "type": "object", "required": ["action"], "properties": {
+                            "action": { "type": "string", "enum": ["test", "confirm", "revert"] },
+                            "id": { "type": "string" },
+                            "ports": { "type": "array", "minItems": 6, "maxItems": 6, "items": {
+                                "type": "object", "required": ["name", "ingress", "egress", "priority"],
+                                "properties": {
+                                    "name": { "enum": ["node1", "node2", "node3", "node4", "ge0", "ge1"] },
+                                    "ingress": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+                                    "egress": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+                                    "priority": { "type": "integer", "minimum": 0, "maximum": 7 }
+                                }
+                            }}
+                        }}
+                    }}},
+                    "responses": {
+                        "200": { "description": "QoS state after the change." },
+                        "400": { "description": "Invalid policy or trial ID." },
+                        "403": { "description": "Confirmation came from the board itself." },
+                        "409": { "description": "An address, switch or QoS trial is already pending, or the driver rejected the write. Reverting QoS remains available during other trials." },
+                        "501": { "description": "The driver has no QoS control." },
+                        "503": { "description": "QoS is temporarily unreadable." },
                         "default": legacy
                     }
                 }
@@ -850,7 +927,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     })}}},
                     "responses": {
                         "202": { "description": "Applied, and waiting: token, applied_at, window_s." },
-                        "409": { "description": "There is no br0 to change, or the interfaces file was written by hand and replace_hand_written was not sent. Nothing was changed.",
+                        "409": { "description": "A QoS trial is pending, there is no br0 to change, or the interfaces file was written by hand and replace_hand_written was not sent. Nothing was changed.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
                         "default": legacy
                     }
@@ -1499,6 +1576,10 @@ mod tests {
         ("/api/bmc/network/switch", "put"),
         ("/api/bmc/network/switch/confirm", "post"),
         ("/api/bmc/network/switch/revert", "post"),
+        ("/api/bmc/network/switch/metrics", "get"),
+        ("/api/bmc/network/switch/macs", "get"),
+        ("/api/bmc/network/switch/qos", "get"),
+        ("/api/bmc/network/switch/qos", "post"),
         ("/api/bmc/network/address", "get"),
         ("/api/bmc/network/address", "put"),
         ("/api/bmc/network/address/confirm", "post"),

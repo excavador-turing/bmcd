@@ -10,6 +10,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Switch diagnostics and port controls.** The API reports a minute of
+  traffic per port and learned MAC addresses by VLAN. Earlier traffic stays
+  visible across link changes and counter resets. Link speeds use
+  the existing switch confirmation window. Failed boot speed overrides are
+  removed from saved settings. LACP errors explain how to supply matching
+  uplink speeds. On supported boards, `second_uplink: active-backup` selects
+  hardware failover with ge0 preferred at startup.
+  Supported boards can also try and confirm rate limits and priorities.
+
 ## [2.56.0] — 2026-12-25
 
 ### Added

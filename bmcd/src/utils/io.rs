@@ -119,8 +119,17 @@ pub fn replace_durably(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Resu
     write_new_synced(&tmp, bytes, mode).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
+    install_synced(&tmp, path)
+}
+
+/// Publish a synced file from the same directory and clean it up on failure.
+pub(crate) fn install_synced(tmp: &Path, path: &Path) -> io::Result<io::Result<()>> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::rename(tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(tmp);
     })?;
     // The directory entry is what names the file; sync it too.
     Ok(std::fs::File::open(dir).and_then(|d| d.sync_all()))
