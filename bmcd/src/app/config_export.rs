@@ -73,6 +73,8 @@ pub struct ConfigExport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firmware_sources: Option<crate::app::firmware_sources::Sources>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub syslog: Option<crate::app::syslog::Settings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<Vec<NodeSettings>>,
 }
 
@@ -106,6 +108,7 @@ pub async fn export(bmc: &BmcApplication) -> ConfigExport {
         .map(|raw| crate::app::hostname::trimmed(&raw));
     let ntp = crate::app::ntp::load().await;
     let sources = crate::app::firmware_sources::load().await;
+    let syslog = crate::app::syslog::Collector::board().load().ok();
 
     let nodes = match bmc.get_node_infos().await {
         Ok(infos) => Some(
@@ -143,6 +146,7 @@ pub async fn export(bmc: &BmcApplication) -> ConfigExport {
         // own default alone rather than clear it.
         ntp_servers: (!ntp.servers.is_empty()).then_some(ntp.servers),
         firmware_sources: Some(sources),
+        syslog,
         nodes,
     }
 }
@@ -202,6 +206,26 @@ pub async fn import(bmc: &BmcApplication, document: &ConfigExport) -> Result<Imp
         report
             .skipped
             .push("firmware sources: not in the export".into());
+    }
+
+    if let Some(syslog) = &document.syslog {
+        let collector = crate::app::syslog::Collector::board();
+        match collector.store(crate::app::syslog::Proposal {
+            enable: syslog.enable,
+            host: Some(syslog.host.clone()),
+            port: Some(syslog.port),
+            protocol: Some(syslog.protocol),
+        }) {
+            Ok(_) => {
+                collector.restart();
+                report.applied.push("collector".into());
+            }
+            Err(e) => report.failed.push(format!("collector: {e}")),
+        }
+    } else {
+        report
+            .skipped
+            .push("collector: not in the export, so the board keeps its own".into());
     }
 
     if let Some(nodes) = &document.nodes {
@@ -268,6 +292,7 @@ mod tests {
             hostname: Some("hive-a-bmc".into()),
             ntp_servers: Some(vec!["192.0.2.1".into()]),
             firmware_sources: None,
+            syslog: None,
             nodes: Some(vec![NodeSettings {
                 id: 1,
                 name: Some("worker-1".into()),

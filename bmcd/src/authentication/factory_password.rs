@@ -348,6 +348,7 @@ mod tests {
             "/api/bmc/reboot",
             "/api/bmc/firmware/install",
             "/api/bmc/hostname",
+            "/api/bmc/syslog",
             "/api/bmc/network/reset",
             "/api/bmc/usb",
             "/api/bmc/power",

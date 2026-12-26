@@ -10,6 +10,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **You can point the board at a collector** through `GET` and `PUT /api/bmc/syslog`:
+  `enable`, `host`, `port` and `protocol` (`udp` or `tcp`). The defaults are
+  port 514 and UDP. The host is a hostname, an IPv4 address or `[IPv6]`;
+  anything else is refused, because it is written into a config file.
+  `enable` true needs a host. Turning it off keeps the last host, port and
+  protocol. Settings live in `/etc/bmcd/syslog.json`; rsyslog reads
+  `/etc/rsyslog.d/50-collector.conf`. The forwarding action queues in memory,
+  capped, and retries without limit. Nothing is written to NAND. The file is
+  checked with `rsyslogd -N1` before it is used; a file rsyslog refuses is
+  put back. The answer is sent first, and rsyslog is restarted about one
+  second later. A `-R` set by hand in `/etc/default/syslogd` is imported as
+  UDP the first time the settings are read, if `syslog.json` is absent, and
+  that file is left untouched. There is no legacy form. Change the factory
+  password first.
+
 ## [2.57.0] — 2026-12-26
 
 ### Added

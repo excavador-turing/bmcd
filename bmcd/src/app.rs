@@ -43,6 +43,7 @@ pub mod switch_info;
 pub mod switch_interfaces;
 pub mod switch_service;
 pub mod sysfs;
+pub mod syslog;
 pub mod thermal_info;
 pub mod transfer_action;
 pub mod update_check;
