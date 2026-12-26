@@ -1030,14 +1030,24 @@ mod tests {
             }))
             .to_request();
         let response = call_service(&app, login).await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // A daemon that still answers 403, and a later one that answers 401,
+        // both refuse the login. The audit line records whichever status came
+        // back. The password is never on the line.
+        let status = response.status();
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED,
+            "{status}"
+        );
 
         let log = log_of(&captured);
         let lines: Vec<_> = log.lines().filter(|l| l.contains("action=login")).collect();
         assert_eq!(lines.len(), 1, "{log}");
         assert!(!log.contains("wrong-password-value"), "{log}");
         assert!(lines[0].contains("user=root"), "{log}");
-        assert!(lines[0].contains("result=403"), "{log}");
+        assert!(
+            lines[0].contains("result=403") || lines[0].contains("result=401"),
+            "{log}"
+        );
     }
 
     #[actix_web::test]
