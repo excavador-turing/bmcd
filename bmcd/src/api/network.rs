@@ -120,8 +120,8 @@ struct PresetsView {
 const EXAMPLE_MANAGEMENT_VID: u16 = 10;
 const EXAMPLE_NODE_VID: u16 = 20;
 
-async fn get_presets() -> HttpResponse {
-    let presets = [
+async fn get_presets(switch: web::Data<SwitchService>) -> HttpResponse {
+    let mut presets = vec![
         (
             "flat",
             "One network. Every module, the BMC and both uplinks share it, and the switch does \
@@ -164,6 +164,15 @@ async fn get_presets() -> HttpResponse {
         ),
     ];
 
+    if switch.supports_active_backup() {
+        presets.push((
+            "flat-active-backup",
+            "One network with ge0 preferred at startup and hardware failover to ge1.",
+            Preset::Flat {
+                second_uplink: SecondUplink::ActiveBackup,
+            },
+        ));
+    }
     let view = PresetsView {
         limits: Limits {
             vid_min: VID_MIN,
@@ -204,7 +213,7 @@ async fn post_validate(
     switch.bridge_check().map_err(refuse)?;
     let document = body.into_inner().resolve(&switch.view().await.running);
 
-    let refusal = document.refusal();
+    let refusal = switch.refusal(&document);
     let warnings = document.warnings();
 
     Ok(HttpResponse::Ok().json(Verdict {
@@ -222,7 +231,7 @@ pub(crate) struct ApplyRequest {
     #[serde(default)]
     window_s: Option<u64>,
     /// Say yes to replacing an `interfaces` file somebody wrote by hand. Asked
-    /// for only when the change is LACP, which needs `bond0` declared in that
+    /// for only when the change uses bonding, which needs `bond0` declared in that
     /// file; every other change leaves a hand-written file alone and never
     /// needs this. The confirmed change keeps a copy of the file first.
     #[serde(default)]
@@ -466,6 +475,29 @@ mod tests {
             }
             body["link_speeds"] = serde_json::Value::Null;
             assert!(serde_json::from_value::<ApplyRequest>(body).is_err());
+        }
+    }
+
+    #[test]
+    fn mismatched_legacy_uplinks_can_be_corrected_in_the_lacp_request() {
+        use crate::app::switch_document::PortId;
+        let mut running = Preset::flat().expand();
+        running
+            .link_speeds
+            .extend([(PortId::Ge0, 100), (PortId::Ge1, 1000), (PortId::Node1, 10)]);
+        let mut body = serde_json::json!({"preset": "flat", "second_uplink": "lag"});
+        let proposal: Proposal = serde_json::from_value(body.clone()).unwrap();
+        let reason = proposal.resolve(&running).refusal().unwrap().reason;
+        assert!(reason.contains("link_speeds"));
+        for speeds in [
+            serde_json::json!({"ge0": 100, "ge1": 100, "node1": 10}),
+            serde_json::json!({"node1": 10}),
+        ] {
+            body["link_speeds"] = speeds;
+            let put: ApplyRequest = serde_json::from_value(body.clone()).unwrap();
+            let document = put.proposal.resolve(&running);
+            assert!(document.refusal().is_none());
+            assert_eq!(document.link_speeds[&PortId::Node1], 10);
         }
     }
 

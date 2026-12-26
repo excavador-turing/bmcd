@@ -204,7 +204,7 @@ fn switch_proposal_schema(with_options: bool) -> Value {
                     "replace_hand_written": {
                         "type": "boolean",
                         "description": "Say yes to replacing a hand-written \
-                                        /etc/network/interfaces. Needed for LACP only."
+                                        /etc/network/interfaces. Needed for bonded uplinks only."
                     }
                 }
             }
@@ -650,13 +650,13 @@ fn access_paths() -> Vec<(String, Value)> {
                     "description": "Takes a preset (`flat`, `split` or `trunk`; `flat` and \
                                     `trunk` take an optional `second_uplink`, and \
                                     `second_uplink: lag` is LACP on `bond0`) or a whole document \
-                                    (`SwitchDocument`, with `second_uplink` of `redundant`, `off` \
-                                    or `lag`, and `bond0` in its ports when LACP is on; a \
+                                    (`SwitchDocument`, with `second_uplink` of `redundant`, `off`, \
+                                    `lag` or `active-backup`, and `bond0` in its ports for either bond mode; a \
                                     document without `second_uplink` has it inferred from its \
                                     ports and STP). The optional `link_speeds` map selects 10, 100, or 1000 Mbit/s \
                                     for a physical port. Omitting the map preserves running speeds, including \
                                     for presets. A supplied map replaces all overrides. Use `{}` to reset \
-                                    every physical port to automatic negotiation. \
+                                    every physical port to automatic negotiation. LACP requires matching ge0 and ge1 settings. Active-backup requires hardware support and allows different speeds. \
                                     Also accepts `window_s` and \
                                     `replace_hand_written`. Answers **202**, not 200: the change \
                                     is on the switch but it is not yours to keep yet. Confirm \
@@ -669,7 +669,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     forwarded by `window_s` plus 60 seconds after the apply, the \
                                     change is put back anyway: an uplink that never comes up \
                                     must not leave the board stranded. \
-                                    `replace_hand_written` matters for LACP only: LACP needs \
+                                    `replace_hand_written` matters for bonding only: bonding needs \
                                     `bond0` declared in `/etc/network/interfaces`, so a hand-written \
                                     file is refused with a **409** unless it is sent as true, and \
                                     a copy of the file is kept when the change is confirmed. \
@@ -677,7 +677,9 @@ fn access_paths() -> Vec<(String, Value)> {
                     "requestBody": { "required": true, "content": { "application/json": { "schema": switch_proposal_schema(true) }}},
                     "responses": {
                         "202": { "description": "Applied, and waiting: token, applied_at, window_s." },
-                        "409": { "description": "No br0; or LACP was asked for while \
+                        "400": { "description": "Invalid switch settings. If ge0 and ge1 differ, LACP requires a link_speeds map with matching uplink settings or both uplinks set to auto by omitting them from that map.",
+                                 "content": { "application/json": { "schema": legacy_error.clone() } } },
+                        "409": { "description": "No br0; or bonding was requested while \
                                                  /etc/network/interfaces is hand-written and \
                                                  replace_hand_written was not set (the message \
                                                  names the options clients have for it); or \
@@ -741,7 +743,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "getSwitchPresets",
                     "description": "Each preset's full port table, so every client previews the \
                                     same thing. Names are unique labels: `flat`, `flat-lag`, \
-                                    `split`, `trunk`, `trunk-lag`; each preset's `preset` field \
+                                    `split`, `trunk`, `trunk-lag` and, with hardware failover, `flat-active-backup`; each preset's `preset` field \
                                     is what to send back to choose it. A client that expanded a preset itself \
                                     would eventually disagree with the board about what it means, \
                                     and that disagreement shows up as a board nobody can reach. \

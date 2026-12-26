@@ -194,7 +194,7 @@ pub struct SwitchDocument {
     /// things to the hardware, and only one of them is what a board ships as.
     pub vlan_filtering: bool,
     pub stp: bool,
-    /// How ge0/ge1 relate: STP redundancy, second cable off, or LACP bond0.
+    /// How ge0/ge1 relate: STP redundancy, second cable off, or a bond0 using LACP or active-backup.
     ///
     /// Older files and older clients omit the field. Reading a document
     /// without it infers it from the ports and STP rather than defaulting
@@ -305,6 +305,23 @@ pub enum SecondUplink {
     /// ge0 and ge1 enslaved to `bond0` (802.3ad); the bond is the uplink face.
     /// Mutually exclusive with STP redundancy on two independent uplinks.
     Lag,
+    /// ge0 is primary and ge1 takes over when ge0 loses carrier.
+    #[serde(rename = "active-backup")]
+    ActiveBackup,
+}
+
+impl SecondUplink {
+    pub fn bond_mode(self) -> Option<&'static str> {
+        match self {
+            Self::Lag => Some("802.3ad"),
+            Self::ActiveBackup => Some("active-backup"),
+            _ => None,
+        }
+    }
+
+    pub fn bonded(self) -> bool {
+        self.bond_mode().is_some()
+    }
 }
 
 /// A request may come from a client that predates PHY controls. Keep the
@@ -359,7 +376,7 @@ impl From<SwitchDocument> for SwitchProposal {
 #[serde(tag = "preset", rename_all = "lowercase")]
 pub enum Preset {
     /// One bridge, no filtering. What a board ships as, and the reset target.
-    /// `second_uplink: lag` is flat+LACP (`bond0`); other values keep ge0+ge1
+    /// `second_uplink: lag` means LACP and `active-backup` means failover. Other values keep ge0+ge1
     /// on the bridge as today. `{"preset":"flat"}` still deserializes.
     Flat {
         #[serde(default)]
@@ -394,7 +411,7 @@ impl Preset {
         let mut ports = BTreeMap::new();
         match self {
             Preset::Flat { second_uplink } => {
-                let lag = matches!(second_uplink, SecondUplink::Lag);
+                let lag = second_uplink.bonded();
                 for port in PortId::ALL {
                     let config = match (lag, port) {
                         (true, PortId::Ge0 | PortId::Ge1) => PortConfig::none(),
@@ -447,7 +464,7 @@ impl Preset {
                 node_vid,
                 second_uplink,
             } => {
-                let lag = matches!(second_uplink, SecondUplink::Lag);
+                let lag = second_uplink.bonded();
                 let uplink = PortConfig::tagged(&[management_vid, node_vid]);
                 for port in PortId::ALL {
                     let config = match port {
@@ -456,7 +473,9 @@ impl Preset {
                         PortId::Ge0 => uplink.clone(),
                         PortId::Ge1 => match second_uplink {
                             SecondUplink::Redundant => uplink.clone(),
-                            SecondUplink::Off | SecondUplink::Lag => PortConfig::none(),
+                            SecondUplink::Off | SecondUplink::Lag | SecondUplink::ActiveBackup => {
+                                PortConfig::none()
+                            }
                         },
                         _ => PortConfig::untagged(node_vid),
                     };
@@ -560,7 +579,9 @@ impl SwitchDocument {
             && self.link_speeds.get(&PortId::Ge0) != self.link_speeds.get(&PortId::Ge1)
         {
             return Some(Refusal::new(
-                "GE0 and GE1 must advertise the same speed for LACP.",
+                "LACP requires matching speeds on ge0 and ge1. Omitting link_speeds preserves \
+                 the current settings. Send a link_speeds map with equal values for both uplinks \
+                 or leave both out of the map for auto. Include any node settings you want to keep.",
             ));
         }
         for (port, config) in &self.ports {
@@ -614,10 +635,10 @@ impl SwitchDocument {
             }
         }
 
-        if self.second_uplink == SecondUplink::Lag {
+        if self.second_uplink.bonded() {
             if self.stp {
                 return Some(Refusal::new(
-                    "LACP and spanning-tree redundancy are different ways to use two uplinks; \
+                    "Bonding and spanning-tree redundancy are different ways to use two uplinks; \
                      turn spanning tree off when bond0 carries them.",
                 ));
             }
@@ -625,14 +646,14 @@ impl SwitchDocument {
             let ge1 = self.ports.get(&PortId::Ge1).cloned().unwrap_or_default();
             if !ge0.vlans().is_empty() || !ge1.vlans().is_empty() {
                 return Some(Refusal::new(
-                    "with LACP, ge0 and ge1 are bond slaves and must carry no VLANs of their \
+                    "with bonding, ge0 and ge1 are bond slaves and must carry no VLANs of their \
                      own; put the uplink VLANs on bond0.",
                 ));
             }
             match self.ports.get(&PortId::Bond0) {
                 None => {
                     return Some(Refusal::new(
-                        "LACP is on but bond0 is missing from the port table.",
+                        "Bonding is on but bond0 is missing from the port table.",
                     ));
                 }
                 Some(bond) if bond.vlans().is_empty() && self.vlan_filtering => {
@@ -645,8 +666,8 @@ impl SwitchDocument {
             }
         } else if self.ports.contains_key(&PortId::Bond0) {
             return Some(Refusal::new(
-                "bond0 is in the port table but LACP is off. Remove bond0, or set the second \
-                 uplink to lag.",
+                "bond0 is in the port table but bonding is off. Remove bond0, or set the second \
+                 uplink to lag or active-backup.",
             ));
         }
 
@@ -713,8 +734,8 @@ impl SwitchDocument {
             return warnings;
         }
 
-        let lag = self.second_uplink == SecondUplink::Lag;
-        // With LACP, ge0 and ge1 are bond slaves: empty on purpose, and not
+        let lag = self.second_uplink.bonded();
+        // With bonding, ge0 and ge1 are bond slaves: empty on purpose, and not
         // bridge ports at all. The bond is the uplink, so it is the one asked
         // about instead.
         let ports = PortId::ALL

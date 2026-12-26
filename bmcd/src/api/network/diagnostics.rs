@@ -67,7 +67,8 @@ fn sample(active: bool) -> Option<(Value, Option<Vec<Octets>>)> {
     let octets = if active { octet_sample() } else { None };
     Some((
         json!({"uptime":uptime, "ports":ports, "bond":{
-            "mode":mode, "slaves":slaves
+            "mode":mode, "slaves":slaves,
+            "active": if mode == "active-backup" { read(dir.join("active_slave")) } else { String::new() }
         }}),
         octets,
     ))

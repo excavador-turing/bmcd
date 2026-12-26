@@ -28,7 +28,7 @@ use crate::app::address_document::{
 };
 use crate::app::switch_applier::{
     interface_name, is_best_effort, layout_plan, Command, BOND, BOND_LACP_RATE, BOND_MIIMON,
-    BOND_MODE, BOND_XMIT_HASH_POLICY,
+    BOND_XMIT_HASH_POLICY,
 };
 use crate::app::switch_document::{PortId, Preset, SecondUplink, SwitchDocument};
 use crate::utils::write_durably;
@@ -80,7 +80,7 @@ pub fn bridge_ports(switch: &SwitchDocument) -> String {
         .into_iter()
         .filter_map(interface_name)
         .collect();
-    if switch.second_uplink == SecondUplink::Lag {
+    if switch.second_uplink.bonded() {
         names.push(BOND);
     } else {
         names.extend(["ge0", "ge1"]);
@@ -125,20 +125,28 @@ pub fn render_with(
          \n"
     );
 
-    let lag = switch.second_uplink == SecondUplink::Lag;
-    if lag && bond_executor {
+    let lag = switch.second_uplink.bonded();
+    if let Some(mode) = switch.second_uplink.bond_mode().filter(|_| bond_executor) {
         // The bond executor passes every bond-* line to `ip link add`, so
         // this matches switch_applier's live bond.
         out.push_str(&format!(
             "auto {BOND}\n\
              iface {BOND} inet manual\n\
              \x20 bond-slaves ge0 ge1\n\
-             \x20 bond-mode {BOND_MODE}\n\
-             \x20 bond-miimon {BOND_MIIMON}\n\
-             \x20 bond-xmit-hash-policy {BOND_XMIT_HASH_POLICY}\n\
-             \x20 bond-lacp-rate {BOND_LACP_RATE}\n\
-             \n"
+             \x20 bond-mode {mode}\n\
+             \x20 bond-miimon {BOND_MIIMON}\n"
         ));
+        if switch.second_uplink == SecondUplink::Lag {
+            out.push_str(&format!(
+                "  bond-xmit-hash-policy {BOND_XMIT_HASH_POLICY}\n  bond-lacp-rate {BOND_LACP_RATE}\n"
+            ));
+        } else {
+            // The primary must already be a member when the option is set.
+            out.push_str(
+                "  post-up ip link set dev bond0 type bond primary ge0 primary_reselect failure\n",
+            );
+        }
+        out.push('\n');
     }
 
     out.push_str(&format!("auto {INTERFACE}\n"));
