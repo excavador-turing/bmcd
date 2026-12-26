@@ -785,7 +785,7 @@ fn access_paths() -> Vec<(String, Value)> {
                 "summary": "Switch port counters, rate history, and bond state",
                 "operationId": "getSwitchMetrics",
                 "responses": {
-                    "200": { "description": "Counters and per-port RX/TX history in Mbit/s, keyed by port." },
+                    "200": { "description": "Counters and per-port RX/TX history in Mbit/s, keyed by port. A [null, null] pair marks an unavailable interval, including a link change or counter reset. Earlier rates remain in the one-minute window." },
                     "503": { "description": "No fresh sample is available." },
                     "default": legacy
                 }

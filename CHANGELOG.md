@@ -13,7 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - **Switch diagnostics and port controls.** The API reports a minute of
-  traffic per port and learned MAC addresses by VLAN. Link speeds use
+  traffic per port and learned MAC addresses by VLAN. Earlier traffic stays
+  visible across link changes and counter resets. Link speeds use
   the existing switch confirmation window. Failed boot speed overrides are
   removed from saved settings. LACP errors explain how to supply matching
   uplink speeds. On supported boards, `second_uplink: active-backup` selects
