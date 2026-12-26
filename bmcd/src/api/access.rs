@@ -432,7 +432,7 @@ async fn set_password(
         }
         Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            tracing::error!("chpasswd refused the change: {stderr}");
+            tracing::error!("chpasswd refused the change");
             Err(LegacyResponse::from(anyhow::anyhow!(
                 "the system refused the change: {stderr}"
             )))

@@ -10,6 +10,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **bmcd writes every log line to the system log**, not only audit lines.
+  The hourly files in `/tmp` are gone. Audit lines keep authpriv; other
+  lines use local0. Debug and trace stay on stdout.
+
 ## [2.57.0] — 2026-12-26
 
 ### Added
