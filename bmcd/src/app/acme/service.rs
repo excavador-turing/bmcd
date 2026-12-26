@@ -443,13 +443,9 @@ impl AcmeService {
         state.forced = false;
         state.failures = 0;
         state.retry_at = None;
-        // Whoever waits for an attempt is told that none will come.
-        let waited_for = state.requested > state.finished;
+        // Whoever waits is let go. Off is what was asked for, not an error.
         let requested = state.requested;
-        state.end(
-            requested,
-            waited_for.then(|| "ACME was turned off before the attempt ended".to_string()),
-        );
+        state.end(requested, None);
         state.last_attempt = None;
         state.next_attempt = None;
         state.waiting_for_clock = false;
@@ -1375,7 +1371,10 @@ pub(crate) mod tests {
 
                 let view = serde_json::to_string(&service.view()).expect("json");
                 assert!(view.contains("\"eab_key_id\":\"key-1\""), "{view}");
-                assert!(view.contains("cannot create the account"), "{view}");
+                assert!(
+                    view.contains("the CA's address cannot be reached ("),
+                    "{view}"
+                );
                 assert!(!view.contains(HMAC), "{view}");
                 let stored = std::fs::read_to_string(board.paths().settings).expect("settings");
                 assert!(!stored.contains(HMAC), "{stored}");
@@ -1666,13 +1665,12 @@ pub(crate) mod tests {
 
         service.disable().expect("disable");
         assert_eq!(counts(&service), (1, 1, false));
-        let why = service.view().last_error.expect("why");
-        assert!(why.contains("turned off"), "{why}");
+        assert_eq!(service.view().last_error, None);
 
-        // With nothing waiting, switching off leaves no error.
+        // Nor is the error of the last attempt kept.
         service.configure(change(URL)).expect("configure");
         let generation = *service.generation.borrow();
-        service.finish(generation, 2, Ok(()));
+        service.finish(generation, 2, Err(Failure::from("no".to_string())));
         service.disable().expect("disable");
         assert_eq!(service.view().last_error, None);
     }

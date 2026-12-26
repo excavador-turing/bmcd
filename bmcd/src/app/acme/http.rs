@@ -19,7 +19,11 @@
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use instant_acme::{BodyWrapper, BytesResponse, Error, HttpClient};
+use openssl::ssl::{HandshakeError, SslConnector, SslMethod};
+use openssl::x509::store::X509StoreBuilder;
+use openssl::x509::X509;
 use std::future::Future;
+use std::net::TcpStream;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +57,93 @@ pub struct Https {
     retry_after: RetryAfter,
     /// Bytes of answers so far. A client is made for each attempt.
     read: Arc<AtomicUsize>,
+    /// For finding out why a connection failed.
+    ca_bundle: Arc<str>,
+}
+
+/// A failure said in plain words, with the technical text after them.
+#[derive(Debug)]
+pub struct Explained(String);
+
+impl std::fmt::Display for Explained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Explained {}
+
+/// Why there is no HTTPS connection to the CA, when it is one of the usual
+/// reasons. reqwest does not hand over OpenSSL's verdict, so the connection is
+/// made once more, step by step: the step that fails and the verify code say
+/// it, not the words of a message.
+async fn why_no_connection(url: &http::Uri, ca_bundle: &str) -> Option<&'static str> {
+    const NOT_FOUND: &str = "the name in the CA's directory address cannot be looked up";
+    const UNREACHABLE: &str = "the CA's address cannot be reached";
+
+    // An IPv6 address is in brackets in a URL.
+    let host = url.host()?.trim_matches(['[', ']']).to_string();
+    let port = url.port_u16().unwrap_or(443);
+    let Ok(Ok(addresses)) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    else {
+        return Some(NOT_FOUND);
+    };
+    let addresses: Vec<_> = addresses.collect();
+    if addresses.is_empty() {
+        return Some(NOT_FOUND);
+    }
+    let Ok(Ok(stream)) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect(addresses.as_slice()),
+    )
+    .await
+    else {
+        return Some(UNREACHABLE);
+    };
+    let stream = stream.into_std().ok()?;
+    stream.set_nonblocking(false).ok()?;
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT)).ok()?;
+    let ca_bundle = ca_bundle.to_string();
+    tokio::task::spawn_blocking(move || handshake_verdict(&host, stream, &ca_bundle))
+        .await
+        .ok()?
+}
+
+/// What OpenSSL says of the CA's certificate, with the bundle as the only
+/// roots.
+fn handshake_verdict(host: &str, stream: TcpStream, ca_bundle: &str) -> Option<&'static str> {
+    let mut roots = X509StoreBuilder::new().ok()?;
+    for root in X509::stack_from_pem(ca_bundle.as_bytes()).ok()? {
+        roots.add_cert(root).ok()?;
+    }
+    let mut tls = SslConnector::builder(SslMethod::tls()).ok()?;
+    tls.set_cert_store(roots.build());
+    let failed = tls.build().connect(host, stream).err()?;
+    let HandshakeError::Failure(half_way) = failed else {
+        return None;
+    };
+    verdict(half_way.ssl().verify_result().as_raw())
+}
+
+/// The `X509_V_ERR_*` codes that have a plain meaning here.
+fn verdict(code: i32) -> Option<&'static str> {
+    match code {
+        // Signature failure; no issuer; self-signed, alone or in the chain.
+        7 | 18 | 19 | 20 | 21 => {
+            Some("the CA's HTTPS certificate does not match the root certificate you gave")
+        }
+        // Host name or IP address mismatch.
+        62 | 64 => Some(
+            "the name or address in the CA's directory address is not in the CA's HTTPS \
+             certificate",
+        ),
+        _ => None,
+    }
 }
 
 impl Https {
@@ -80,6 +171,7 @@ impl Https {
             client,
             retry_after,
             read: Arc::default(),
+            ca_bundle: ca_bundle.into(),
         })
     }
 }
@@ -106,6 +198,7 @@ impl HttpClient for Https {
         let client = self.client.clone();
         let retry_after = self.retry_after.clone();
         let total = self.read.clone();
+        let ca_bundle = self.ca_bundle.clone();
         Box::pin(async move {
             let (parts, body) = request.into_parts();
             // The library's body cannot fail to collect.
@@ -113,13 +206,23 @@ impl HttpClient for Https {
                 Ok(body) => body.to_bytes(),
                 Err(never) => match never {},
             };
-            let mut response = client
+            let sent = client
                 .request(parts.method, parts.uri.to_string())
                 .headers(parts.headers)
                 .body(body)
                 .send()
-                .await
-                .map_err(|e| Error::Other(Box::new(e)))?;
+                .await;
+            let mut response = match sent {
+                Ok(response) => response,
+                Err(error) if error.is_connect() => {
+                    let technical = super::order::describe(&error);
+                    return Err(match why_no_connection(&parts.uri, &ca_bundle).await {
+                        Some(plain) => other(Explained(format!("{plain} ({technical})"))),
+                        None => Error::Other(Box::new(error)),
+                    });
+                }
+                Err(error) => return Err(Error::Other(Box::new(error))),
+            };
 
             let status = response.status();
             if status.is_client_error() || status.is_server_error() {

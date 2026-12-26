@@ -17,12 +17,12 @@
 //! Everything the CA answers is untrusted. What comes back is checked by the
 //! caller before it is served.
 
-use super::http::{Https, RetryAfter};
+use super::http::{Explained, Https, RetryAfter};
 use super::provider::PROVIDER;
 use super::{identifier, Eab, Settings, StoredAccount};
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Error, ExternalAccountKey,
-    Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
+    Identifier, NewAccount, NewOrder, Order, OrderStatus, Problem, RetryPolicy,
 };
 use openssl::error::ErrorStack;
 use openssl::hash::MessageDigest;
@@ -121,7 +121,7 @@ pub fn clean(message: &str) -> String {
 
 /// An error with what caused it: "error sending request" alone does not say
 /// that the CA's certificate was refused.
-fn describe(error: &dyn std::error::Error) -> String {
+pub(super) fn describe(error: &dyn std::error::Error) -> String {
     let mut message = error.to_string();
     let mut cause = error.source();
     while let Some(next) = cause {
@@ -138,10 +138,32 @@ fn describe(error: &dyn std::error::Error) -> String {
 fn acme_failure(what: &str, error: Error) -> Failure {
     let forget_account = matches!(&error, Error::Api(problem)
         if problem.r#type.as_deref().is_some_and(|t| t.ends_with(":accountDoesNotExist")));
+    // Plain words come first, not what was being done when it failed.
+    let message = match &error {
+        Error::Other(cause) if cause.is::<Explained>() => cause.to_string(),
+        Error::Api(problem) => match on_port_80(problem) {
+            Some(plain) => format!("{plain} ({})", describe(&error)),
+            None => format!("{what}: {}", describe(&error)),
+        },
+        _ => format!("{what}: {}", describe(&error)),
+    };
     Failure {
-        message: clean(&format!("{what}: {}", describe(&error))),
+        message: clean(&message),
         retry_after: None,
         forget_account,
+    }
+}
+
+/// The CA's own word for a check of the board that could not be made. The
+/// types are those of RFC 8555.
+fn on_port_80(problem: &Problem) -> Option<&'static str> {
+    let kind = problem.r#type.as_deref()?;
+    if kind.ends_with(":error:connection") {
+        Some("the CA could not reach the board on port 80")
+    } else if kind.ends_with(":error:dns") {
+        Some("the CA could not look up a name of the board")
+    } else {
+        None
     }
 }
 
@@ -196,7 +218,10 @@ async fn refusal(order: &mut Order) -> String {
         };
         for challenge in &state.challenges {
             if let Some(problem) = &challenge.error {
-                return format!("the CA refused the challenge: {problem}");
+                return match on_port_80(problem) {
+                    Some(plain) => format!("{plain} ({problem})"),
+                    None => format!("the CA refused the challenge: {problem}"),
+                };
             }
         }
     }
@@ -487,6 +512,87 @@ mod tests {
         let (message, fetched) = order_from_hostile_ca(10, 10).await;
         assert!(message.contains("sent too much"), "{message}");
         assert!(fetched <= 5, "{fetched}");
+    }
+
+    /// The message of an attempt at `directory_url`, trusting `ca_bundle`.
+    async fn attempt_at(directory_url: String, ca_bundle: String) -> String {
+        let group = EcGroup::from_curve_name(Nid::SECP384R1).expect("curve");
+        let request = Request {
+            settings: Settings {
+                directory_url,
+                ca_bundle,
+                names: Vec::new(),
+                eab_key_id: None,
+                replace_fingerprint: None,
+            },
+            names: vec!["bmc.lan".into()],
+            key: PKey::from_ec_key(EcKey::generate(&group).expect("key")).expect("pkey"),
+            account: None,
+            eab: None,
+        };
+        issue(request, Tokens::default(), Box::new(|_, _| Ok(())))
+            .await
+            .expect_err("no certificate")
+            .message
+    }
+
+    #[tokio::test]
+    async fn the_usual_mistakes_are_said_in_plain_words_first() {
+        let (url, root, _) = hostile_ca(0);
+        let (_, another_root, _) = hostile_ca(0);
+        let by_another_name = url.replace("127.0.0.1", "localhost");
+        // A port that was free a moment ago, with nothing on it now.
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("port");
+        for (url, bundle, plain) in [
+            (
+                url.clone(),
+                another_root,
+                "the CA's HTTPS certificate does not match the root certificate you gave (",
+            ),
+            (
+                by_another_name,
+                root.clone(),
+                "the name or address in the CA's directory address is not in the CA's HTTPS \
+                 certificate (",
+            ),
+            (
+                format!("https://{closed}/dir"),
+                root.clone(),
+                "the CA's address cannot be reached (",
+            ),
+            (
+                "https://no-such-host.invalid/dir".to_string(),
+                root.clone(),
+                "the name in the CA's directory address cannot be looked up (",
+            ),
+        ] {
+            let message = attempt_at(url, bundle).await;
+            assert!(message.starts_with(plain), "{plain}: {message}");
+            assert!(message.len() > plain.len() + 10, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_check_of_port_80_that_failed_is_said_in_plain_words() {
+        let problem = |kind: &str| -> Problem {
+            serde_json::from_value(serde_json::json!({
+                "type": format!("urn:ietf:params:acme:error:{kind}"),
+                "detail": "as the CA says it",
+            }))
+            .expect("problem")
+        };
+        let failure = acme_failure("waiting", Error::Api(problem("connection")));
+        assert!(
+            failure
+                .message
+                .starts_with("the CA could not reach the board on port 80 ("),
+            "{}",
+            failure.message
+        );
+        assert!(failure.message.contains("as the CA says it"));
+        assert_eq!(on_port_80(&problem("unauthorized")), None);
     }
 
     #[test]

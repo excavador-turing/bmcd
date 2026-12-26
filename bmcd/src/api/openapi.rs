@@ -1370,7 +1370,7 @@ pub fn document() -> Value {
             "description": "ACME settings without secrets, and state. See GET /api/bmc/tls/acme. \
                             To know how a PUT or a renew ended: keep `requested` of its answer, then \
                             read until `finished` is at least that number; `last_error` is then null \
-                            for success. If `requested` is lower than your number, the daemon was \
+                            for success, unless `enabled` is false: ACME was turned off first. If `requested` is lower than your number, the daemon was \
                             restarted. While the clock is not synchronised the request stays \
                             unfinished, with `waiting_for_clock` true.",
             "properties": {
