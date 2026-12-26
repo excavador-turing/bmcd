@@ -24,8 +24,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   put back. The answer is sent first, and rsyslog is restarted about one
   second later. A `-R` set by hand in `/etc/default/syslogd` is imported as
   UDP the first time the settings are read, if `syslog.json` is absent, and
-  that file is left untouched. There is no legacy form. Change the factory
-  password first.
+  that file is left untouched. The firmware drop-in from that `-R` is then
+  removed, so the board does not forward twice. After a hostname change,
+  rsyslog is restarted so later lines carry the new name. There is no
+  legacy form. Change the factory password first.
 
 ## [2.57.0] — 2026-12-26
 

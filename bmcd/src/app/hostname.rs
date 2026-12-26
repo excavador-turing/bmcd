@@ -131,6 +131,13 @@ pub async fn set(name: &str) -> Result<(), String> {
     // still advertising the old one is not a failed rename.
     restart_mdns().await;
 
+    // rsyslog stamps every line with the hostname it read at start. A HUP
+    // only closes files; the init script restarts instead. Never fatal: the
+    // rename has happened.
+    tokio::task::spawn_blocking(crate::app::syslog::restart_after_hostname_change)
+        .await
+        .ok();
+
     Ok(())
 }
 

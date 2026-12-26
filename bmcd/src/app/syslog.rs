@@ -43,6 +43,10 @@ use std::time::Duration;
 pub const SETTINGS_FILE: &str = "/etc/bmcd/syslog.json";
 /// The rsyslog drop-in. `rsyslog.conf` includes `/etc/rsyslog.d/*.conf`.
 pub const CONF_FILE: &str = "/etc/rsyslog.d/50-collector.conf";
+/// Written by the firmware on first start from a hand-set `-R`. Once bmcd
+/// owns the collector, this file must go: rsyslog would otherwise forward
+/// twice, and a disable would leave the old action in place.
+pub const HAND_SET_FILE: &str = "/etc/rsyslog.d/50-hand-set.conf";
 /// BusyBox used this. rsyslog does not. Read once, never written.
 pub const SYSLOGD_DEFAULTS: &str = "/etc/default/syslogd";
 const RSYSLOGD: &str = "/usr/sbin/rsyslogd";
@@ -134,6 +138,7 @@ type Restart = Arc<dyn Fn() + Send + Sync>;
 pub struct Collector {
     settings_file: PathBuf,
     conf_file: PathBuf,
+    hand_set_file: PathBuf,
     syslogd_defaults: PathBuf,
     check: Check,
     restart: Restart,
@@ -146,6 +151,7 @@ impl Collector {
         Self {
             settings_file: PathBuf::from(SETTINGS_FILE),
             conf_file: PathBuf::from(CONF_FILE),
+            hand_set_file: PathBuf::from(HAND_SET_FILE),
             syslogd_defaults: PathBuf::from(SYSLOGD_DEFAULTS),
             check: Arc::new(check_rsyslog),
             restart: Arc::new(restart_rsyslog),
@@ -159,6 +165,7 @@ impl Collector {
         Self {
             settings_file: dir.join("syslog.json"),
             conf_file: dir.join("50-collector.conf"),
+            hand_set_file: dir.join("50-hand-set.conf"),
             syslogd_defaults: dir.join("syslogd"),
             check,
             restart: Arc::new(|| {}),
@@ -239,7 +246,20 @@ impl Collector {
                 self.settings_file.display()
             )));
         }
+        self.drop_hand_set()?;
         Ok(())
+    }
+
+    /// The firmware drop-in and this one would both match `*.conf`.
+    fn drop_hand_set(&self) -> Result<(), Error> {
+        match fs::remove_file(&self.hand_set_file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::Io(format!(
+                "cannot remove {}: {e}",
+                self.hand_set_file.display()
+            ))),
+        }
     }
 }
 
@@ -420,6 +440,12 @@ fn restart_rsyslog() {
     }
 }
 
+/// rsyslog reads the hostname at start. `S01rsyslogd reload` is a restart:
+/// SIGHUP only closes files and does not pick up a new name.
+pub fn restart_after_hostname_change() {
+    restart_rsyslog();
+}
+
 /// A `-R` in `/etc/default/syslogd`, as UDP. `None` when the file is absent
 /// or has no `-R`. The file is only read.
 fn read_hand_set(path: &Path) -> Result<Option<Settings>, Error> {
@@ -540,6 +566,15 @@ fn parse_port(port: &str) -> Result<u16, Error> {
 pub fn import_at_start() {
     let collector = Collector::board();
     if collector.settings_file.exists() {
+        // The API settings win. A leftover firmware drop-in would still
+        // forward, including after the collector was turned off.
+        if collector.hand_set_file.exists() {
+            if let Err(e) = collector.drop_hand_set() {
+                tracing::warn!("{e}");
+                return;
+            }
+            collector.restart();
+        }
         return;
     }
     match collector.load() {
@@ -549,6 +584,8 @@ pub fn import_at_start() {
                 settings.host,
                 settings.port
             );
+            // rsyslog started before this daemon, with the firmware drop-in.
+            collector.restart();
         }
         Ok(_) => {}
         Err(e) => tracing::warn!("cannot import a collector from {SYSLOGD_DEFAULTS}: {e}"),
@@ -692,6 +729,24 @@ mod tests {
         let conf = fs::read_to_string(&collector.conf_file).unwrap();
         assert!(conf.contains("target=\"logs.example\""), "{conf}");
         assert!(conf.contains("protocol=\"udp\""), "{conf}");
+    }
+
+    #[test]
+    fn taking_over_the_collector_removes_the_firmware_drop_in() {
+        let dir = tempfile::TempDir::with_prefix("collector-hand-set").unwrap();
+        let collector = collector(dir.path());
+        fs::write(&collector.hand_set_file, "action(type=\"omfwd\")\n").unwrap();
+        collector
+            .store(Proposal {
+                enable: false,
+                host: Some("logs.example".into()),
+                port: None,
+                protocol: None,
+            })
+            .unwrap();
+        assert!(!collector.hand_set_file.exists());
+        let conf = fs::read_to_string(&collector.conf_file).unwrap();
+        assert!(!conf.contains("omfwd"), "{conf}");
     }
 
     #[test]
