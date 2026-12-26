@@ -10,6 +10,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Every state-changing API call writes one audit line**, naming the
+  action, the value when it is on the allowlist, the user, the peer and
+  the result. Login and logout are included. Power, reset and USB name
+  the node and the new setting in both the legacy form and the path
+  form. A password, a certificate, a client CA, a backup and a config
+  import never log a value. The factory-password gate is logged once
+  per boot. Failed reads write one error line. Front-panel power and
+  reset, an automatic revert of an unconfirmed change, and opening or
+  closing a serial console are audited too.
+
 ## [2.57.0] — 2026-12-26
 
 ### Added

@@ -256,7 +256,11 @@ async fn main() -> anyhow::Result<()> {
             let app = App::new()
                 .service(
                     web::scope("/api/bmc")
+                        // Last wrap is outermost. Audit sits outside
+                        // authentication so login, logout and every refusal
+                        // are seen after they are answered.
                         .wrap(authentication.clone())
+                        .wrap(crate::api::audit::Audit::new())
                         .app_data(bmc.clone())
                         .app_data(streaming_data_service.clone())
                         .app_data(serial_service.clone())
@@ -279,9 +283,8 @@ async fn main() -> anyhow::Result<()> {
                         .configure(paths::config)
                         // Who may get in: the local password and the trust
                         // anchor for proxied identity (SQU-209). Its own
-                        // module because the legacy dispatcher writes every
-                        // `set` query to the audit log, and a password must
-                        // not be in one.
+                        // module because a password must not travel through
+                        // the legacy dispatcher.
                         .configure(crate::api::access::config)
                         .configure(crate::api::tls::config)
                         .configure(crate::api::network::config)
@@ -455,7 +458,7 @@ fn init_logger(log_config: &Log) -> WorkerGuard {
             .with_level(false)
             .with_target(false)
             .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                meta.target() == "audit"
+                meta.target() == "audit" || meta.target() == "error"
             }))
     });
 
@@ -506,6 +509,28 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SyslogSink {
         SyslogLine {
             socket: self.socket.clone(),
             line: Vec::new(),
+            pri: 86,
+        }
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        let pri = if meta.target() == "audit" {
+            match *meta.level() {
+                tracing::Level::ERROR => 83,
+                tracing::Level::WARN => 84,
+                _ => 86,
+            }
+        } else {
+            match *meta.level() {
+                tracing::Level::ERROR => 131,
+                tracing::Level::WARN => 132,
+                _ => 134,
+            }
+        };
+        SyslogLine {
+            socket: self.socket.clone(),
+            line: Vec::new(),
+            pri,
         }
     }
 }
@@ -514,6 +539,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SyslogSink {
 struct SyslogLine {
     socket: Arc<UnixDatagram>,
     line: Vec<u8>,
+    pri: u8,
 }
 
 impl std::io::Write for SyslogLine {
@@ -527,10 +553,8 @@ impl std::io::Write for SyslogLine {
             return Ok(());
         }
 
-        // authpriv.info: facility 10, severity 6. An audit trail is what
-        // authpriv is for, and a reader filtering their collector by facility
-        // should find these where they expect them.
-        let mut datagram = format!("<86>bmcd[{}]: ", std::process::id()).into_bytes();
+        // Audit lines stay authpriv; failed-read error lines use local0.
+        let mut datagram = format!("<{}>bmcd[{}]: ", self.pri, std::process::id()).into_bytes();
         datagram.extend_from_slice(self.line.trim_ascii_end());
         self.line.clear();
 

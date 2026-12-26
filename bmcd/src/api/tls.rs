@@ -31,10 +31,9 @@
 //!
 //! ## Why its own path and a JSON body
 //!
-//! The legacy dispatcher writes every `opt=set` call to the audit log with its
-//! whole query string. A private key routed through it would be recorded in
-//! clear in `/tmp/bmcd.<date>.log`. So this takes a body, and logs the action,
-//! the actor and the certificate's subject -- never the key.
+//! A private key must not travel through the legacy dispatcher. This takes a
+//! body. The audit middleware logs the action and the actor; certificate is
+//! not on the allowlist, so the line never carries the key.
 //!
 //! ## Where it is written
 //!

@@ -1,0 +1,1090 @@
+// Copyright 2026 Oleg Tsarev
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! One audit line for each state change, and one error line for a failed read.
+//!
+//! The middleware sits on `/api/bmc`, outside authentication, so login,
+//! logout and every refusal are seen. `paths.rs` calls the same dispatcher
+//! as the legacy form, so both spellings write the same line. The raw query
+//! string is never logged. A value is logged only when the action names it
+//! on the allowlist; anything else is `changed`. Password, certificate,
+//! client CA, backup, config import and uart command text never log a value.
+
+use crate::api::paths::ALIASES;
+use crate::authentication::authentication_context::{Actor, FactoryGate, LoginName};
+use crate::authentication::request_policy;
+use actix_web::body::MessageBody;
+use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform};
+use actix_web::http::{header, Method, StatusCode};
+use actix_web::{web, Error, HttpMessage, HttpRequest};
+use futures::future::LocalBoxFuture;
+use futures::StreamExt;
+use std::collections::HashMap;
+use std::future::{ready, Ready};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a collapsed refusal or uart burst is held before the count line.
+const COLLAPSE_WINDOW: Duration = Duration::from_secs(60);
+/// How many collapse keys are kept. A flood of distinct peers cannot grow
+/// this without bound.
+const COLLAPSE_CAP: usize = 256;
+/// Bodies larger than this are not read for a value. Uploads are skipped
+/// before this is asked.
+const BODY_CAP: usize = 64 * 1024;
+/// Longest value written on a line, after escaping.
+const VALUE_CAP: usize = 128;
+
+/// Shared collapse, uart and factory-gate state for one daemon.
+#[derive(Clone, Default)]
+pub struct Audit {
+    state: Arc<Mutex<AuditState>>,
+}
+
+#[derive(Default)]
+struct AuditState {
+    factory_logged: bool,
+    refusals: HashMap<String, Collapse>,
+    uart: HashMap<String, Collapse>,
+    reads: HashMap<String, Collapse>,
+}
+
+struct Collapse {
+    first: Instant,
+    extra: u32,
+    line: String,
+}
+
+impl Audit {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Front-panel power or reset. `user=front-panel`.
+pub fn record_front_panel(action: &str, value: &str, ok: bool) {
+    let result = if ok {
+        "ok".to_string()
+    } else {
+        "error".to_string()
+    };
+    let error = if ok { "-" } else { "failed" };
+    write_audit(&format_line(
+        action,
+        value,
+        "front-panel",
+        "-",
+        &result,
+        "-",
+        "-",
+        error,
+    ));
+}
+
+/// Automatic revert of an unconfirmed switch or address change. `user=timer`.
+pub fn record_timer_revert(action: &str, ok: bool) {
+    let result = if ok {
+        "ok".to_string()
+    } else {
+        "error".to_string()
+    };
+    let error = if ok { "-" } else { "failed" };
+    write_audit(&format_line(
+        action, "-", "timer", "-", &result, "-", "-", error,
+    ));
+}
+
+/// Serial console opened or closed.
+pub fn record_console(open: bool, node: &str, user: &str, peer: &str) {
+    let action = if open {
+        "console_open"
+    } else {
+        "console_close"
+    };
+    write_audit(&format_line(
+        action,
+        &format!("node={}", escape(node)),
+        user,
+        peer,
+        "ok",
+        "-",
+        "/api/bmc/serial/ws",
+        "-",
+    ));
+}
+
+/// Actor when the request has one, otherwise `unattributed`.
+pub fn user_of(request: &HttpRequest) -> String {
+    request
+        .extensions()
+        .get::<Actor>()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "unattributed".to_string())
+}
+
+pub fn peer_of(request: &HttpRequest) -> String {
+    request
+        .connection_info()
+        .peer_addr()
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn write_audit(line: &str) {
+    tracing::info!(target: "audit", "{line}");
+}
+
+fn write_error(line: &str) {
+    tracing::error!(target: "error", "{line}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_line(
+    action: &str,
+    value: &str,
+    user: &str,
+    peer: &str,
+    result: &str,
+    method: &str,
+    path: &str,
+    error: &str,
+) -> String {
+    format!(
+        "action={} value={} user={} peer={} result={} method={} path={} error={}",
+        empty_dash(action),
+        empty_dash(value),
+        empty_dash(user),
+        empty_dash(peer),
+        empty_dash(result),
+        empty_dash(method),
+        empty_dash(path),
+        empty_dash(error),
+    )
+}
+
+fn empty_dash(value: &str) -> &str {
+    if value.is_empty() {
+        "-"
+    } else {
+        value
+    }
+}
+
+/// Control characters, spaces and quotes escaped; length capped.
+pub fn escape(value: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in value.chars().enumerate() {
+        if i >= VALUE_CAP {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ' ' => out.push_str("\\s"),
+            '"' => out.push_str("\\\""),
+            '=' => out.push_str("\\="),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    if out.is_empty() {
+        "-".to_string()
+    } else {
+        out
+    }
+}
+
+fn is_mutating(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}
+
+fn should_buffer(method: &Method, path: &str, headers: &header::HeaderMap) -> bool {
+    if !is_mutating(method) {
+        return false;
+    }
+    if path.contains("/upload/") {
+        return false;
+    }
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if mime.starts_with("multipart/") || mime == "application/octet-stream" {
+        return false;
+    }
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if len > BODY_CAP {
+            return false;
+        }
+    }
+    true
+}
+
+fn action_of(method: &Method, path: &str, query: &str) -> String {
+    if path == "/api/bmc/authenticate" {
+        return "login".to_string();
+    }
+    if path == "/api/bmc/logout" {
+        return "logout".to_string();
+    }
+    if path == "/api/bmc/backup" {
+        return "backup".to_string();
+    }
+    if path == "/api/bmc/access/password" {
+        return "password".to_string();
+    }
+    if path == "/api/bmc/access/client-ca" {
+        return "client_ca".to_string();
+    }
+    if path == "/api/bmc/tls/certificate" {
+        return "certificate".to_string();
+    }
+    if path == "/api/bmc/access/ssh-keys" {
+        return if *method == Method::DELETE {
+            "ssh_key_remove".to_string()
+        } else {
+            "ssh_key_add".to_string()
+        };
+    }
+    if path == "/api/bmc/storage/repair" {
+        return "storage_repair".to_string();
+    }
+    if path == "/api/bmc/network/switch" {
+        return "switch".to_string();
+    }
+    if path == "/api/bmc/network/switch/confirm" {
+        return "switch_confirm".to_string();
+    }
+    if path == "/api/bmc/network/switch/revert" {
+        return "switch_revert".to_string();
+    }
+    if path == "/api/bmc/network/address" {
+        return "address".to_string();
+    }
+    if path == "/api/bmc/network/address/confirm" {
+        return "address_confirm".to_string();
+    }
+    if path == "/api/bmc/network/address/revert" {
+        return "address_revert".to_string();
+    }
+    if path.starts_with("/api/bmc/upload/") {
+        return if path.ends_with("/cancel") {
+            "upload_cancel".to_string()
+        } else {
+            "upload".to_string()
+        };
+    }
+    if path == "/api/bmc/serial/status" {
+        return "serial_status".to_string();
+    }
+    if let Some(rest) = path.strip_prefix("/api/bmc") {
+        if rest.is_empty() || rest == "/" {
+            if let Ok(params) = web::Query::<HashMap<String, String>>::from_query(query) {
+                if let Some(ty) = params.get("type") {
+                    return ty.clone();
+                }
+            }
+            return "legacy".to_string();
+        }
+        for alias in ALIASES {
+            if rest == alias.path {
+                return alias.ty.to_string();
+            }
+        }
+        return rest.trim_start_matches('/').replace('/', "_");
+    }
+    path.to_string()
+}
+
+fn never_logs_value(action: &str) -> bool {
+    matches!(
+        action,
+        "password"
+            | "certificate"
+            | "client_ca"
+            | "backup"
+            | "config"
+            | "uart"
+            | "login"
+            | "logout"
+            | "ssh_key_add"
+    )
+}
+
+fn node_setting_action(action: &str) -> bool {
+    matches!(
+        action,
+        "power" | "reset" | "usb" | "usb_node1" | "usb_boot" | "node_to_msd"
+    )
+}
+
+fn allowlist(action: &str) -> &'static [&'static str] {
+    match action {
+        "power" => &["node1", "node2", "node3", "node4"],
+        "reset" | "usb_boot" | "node_to_msd" => &["node"],
+        "usb" => &["node", "mode"],
+        "usb_node1" => &["alternative_port"],
+        "hostname" => &["name"],
+        "cooling" => &["step"],
+        "ssh_key_remove" => &["fingerprint"],
+        "storage_repair" => &["confirm"],
+        "firmware_install" => &["version", "source"],
+        _ => &[],
+    }
+}
+
+fn params_from(query: &str, body: Option<&[u8]>, content_type: &str) -> HashMap<String, String> {
+    let mut params = web::Query::<HashMap<String, String>>::from_query(query)
+        .map(|q| q.into_inner())
+        .unwrap_or_default();
+    let Some(body) = body.filter(|b| !b.is_empty()) else {
+        return params;
+    };
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    match mime {
+        "application/x-www-form-urlencoded" => {
+            if let Ok(text) = std::str::from_utf8(body) {
+                if let Ok(form) = web::Query::<HashMap<String, String>>::from_query(text) {
+                    for (k, v) in form.into_inner() {
+                        params.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
+        "application/json" | "" => {
+            if let Ok(serde_json::Value::Object(members)) = serde_json::from_slice(body) {
+                for (k, v) in members {
+                    let text = match v {
+                        serde_json::Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    params.entry(k).or_insert(text);
+                }
+            }
+        }
+        _ => {}
+    }
+    params
+}
+
+fn value_of(action: &str, path: &str, params: &HashMap<String, String>) -> String {
+    if never_logs_value(action) {
+        return "-".to_string();
+    }
+    let legacy = path == "/api/bmc" || path == "/api/bmc/";
+    if legacy && !node_setting_action(action) {
+        return "-".to_string();
+    }
+    let allowed = allowlist(action);
+    if allowed.is_empty() {
+        if params.is_empty()
+            || params
+                .keys()
+                .all(|k| matches!(k.as_str(), "opt" | "type" | "token"))
+        {
+            return "-".to_string();
+        }
+        return "changed".to_string();
+    }
+    if params
+        .keys()
+        .any(|k| !allowed.contains(&k.as_str()) && !matches!(k.as_str(), "opt" | "type"))
+    {
+        return "changed".to_string();
+    }
+    let mut parts = Vec::new();
+    for key in allowed {
+        if let Some(value) = params.get(*key) {
+            parts.push(format!("{}={}", key, escape(value)));
+        }
+    }
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+fn reason_of(status: StatusCode, factory: bool) -> &'static str {
+    if factory {
+        return "factory_password";
+    }
+    match status.as_u16() {
+        400 => "bad_request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        408 => "timeout",
+        409 => "conflict",
+        413 => "too_large",
+        429 => "banned",
+        500 => "internal",
+        507 => "insufficient_storage",
+        _ => "refused",
+    }
+}
+
+fn success(status: StatusCode) -> bool {
+    status.is_success() || status.as_u16() == 101
+}
+
+impl<S, B> Transform<S, ServiceRequest> for Audit
+where
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
+    S::Future: 'static,
+    B: MessageBody + 'static,
+{
+    type Response = ServiceResponse<B>;
+    type Error = Error;
+    type InitError = ();
+    type Transform = AuditMiddleware<S>;
+    type Future = Ready<Result<Self::Transform, Self::InitError>>;
+
+    fn new_transform(&self, service: S) -> Self::Future {
+        ready(Ok(AuditMiddleware {
+            service: Rc::new(service),
+            state: self.state.clone(),
+        }))
+    }
+}
+
+pub struct AuditMiddleware<S> {
+    service: Rc<S>,
+    state: Arc<Mutex<AuditState>>,
+}
+
+impl<S, B> Service<ServiceRequest> for AuditMiddleware<S>
+where
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
+    S::Future: 'static,
+    B: MessageBody + 'static,
+{
+    type Response = ServiceResponse<B>;
+    type Error = Error;
+    type Future = LocalBoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    actix_web::dev::forward_ready!(service);
+
+    fn call(&self, mut request: ServiceRequest) -> Self::Future {
+        let service = self.service.clone();
+        let state = self.state.clone();
+        Box::pin(async move {
+            let method = request.method().clone();
+            let path = request.path().to_string();
+            let query = request.query_string().to_string();
+            let content_type = request
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
+            let body = if should_buffer(&method, &path, request.headers()) {
+                buffer_payload(&mut request).await
+            } else {
+                None
+            };
+
+            let response = service.call(request).await?;
+            observe(
+                &state,
+                response.request(),
+                &method,
+                &path,
+                &query,
+                body.as_deref(),
+                &content_type,
+                response.status(),
+            );
+            Ok(response)
+        })
+    }
+}
+
+async fn buffer_payload(request: &mut ServiceRequest) -> Option<Vec<u8>> {
+    let mut payload = request.take_payload();
+    let mut buf = Vec::new();
+    while let Some(chunk) = payload.next().await {
+        let chunk = chunk.ok()?;
+        if buf.len().saturating_add(chunk.len()) > BODY_CAP {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let bytes = bytes::Bytes::from(buf.clone());
+    request.set_payload(bytes.into());
+    Some(buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe(
+    state: &Arc<Mutex<AuditState>>,
+    request: &HttpRequest,
+    method: &Method,
+    path: &str,
+    query: &str,
+    body: Option<&[u8]>,
+    content_type: &str,
+    status: StatusCode,
+) {
+    if path == "/api/bmc/serial/ws" {
+        return;
+    }
+
+    let factory = request.extensions().get::<FactoryGate>().is_some();
+    let mutating = is_mutating(method)
+        || request_policy::is_get_state_change(path, query)
+        || (path == "/api/bmc/serial/ws");
+
+    if factory {
+        let mut guard = state.lock().expect("audit state");
+        if guard.factory_logged {
+            flush_due(&mut guard, Instant::now());
+            return;
+        }
+        guard.factory_logged = true;
+        drop(guard);
+        let user = identity(request);
+        let peer = peer_of(request);
+        write_audit(&format_line(
+            &action_of(method, path, query),
+            "-",
+            &user,
+            &peer,
+            "403",
+            method.as_str(),
+            path,
+            "factory_password",
+        ));
+        return;
+    }
+
+    if !mutating {
+        if !success(status) && status.as_u16() >= 400 {
+            let user = identity(request);
+            let peer = peer_of(request);
+            let line = format!(
+                "method={} path={} status={} user={} peer={} error={}",
+                method.as_str(),
+                path,
+                status.as_u16(),
+                escape(&user),
+                escape(&peer),
+                reason_of(status, false),
+            );
+            emit_collapsed(
+                state,
+                CollapseKind::Read,
+                &format!("{peer}|{user}|{}", status.as_u16()),
+                line,
+            );
+        }
+        return;
+    }
+
+    let action = action_of(method, path, query);
+    let params = params_from(query, body, content_type);
+    let mut value = value_of(&action, path, &params);
+    let user = identity(request);
+    let peer = peer_of(request);
+    let (result, error) = if success(status) {
+        ("ok".to_string(), "-")
+    } else {
+        (status.as_u16().to_string(), reason_of(status, false))
+    };
+
+    if action == "uart" {
+        value = "-".to_string();
+        let node = params.get("node").map(String::as_str).unwrap_or("-");
+        let key = format!("{user}|{node}");
+        let line = format_line(
+            &action,
+            &value,
+            &escape(&user),
+            &escape(&peer),
+            &result,
+            method.as_str(),
+            path,
+            error,
+        );
+        emit_uart(state, &key, line);
+        return;
+    }
+
+    let line = format_line(
+        &action,
+        &value,
+        &escape(&user),
+        &escape(&peer),
+        &result,
+        method.as_str(),
+        path,
+        error,
+    );
+
+    if !success(status) {
+        let key = if action == "login" {
+            format!("login|{peer}|{}", status.as_u16())
+        } else {
+            format!("{peer}|{user}|{}", status.as_u16())
+        };
+        emit_collapsed(state, CollapseKind::Refusal, &key, line);
+        return;
+    }
+
+    write_audit(&line);
+}
+
+fn identity(request: &HttpRequest) -> String {
+    if let Some(actor) = request.extensions().get::<Actor>() {
+        return actor.to_string();
+    }
+    if let Some(LoginName(name)) = request.extensions().get::<LoginName>() {
+        return escape(name);
+    }
+    "unattributed".to_string()
+}
+
+enum CollapseKind {
+    Refusal,
+    Read,
+}
+
+fn emit_uart(state: &Arc<Mutex<AuditState>>, key: &str, line: String) {
+    let mut guard = state.lock().expect("audit state");
+    let now = Instant::now();
+    flush_due(&mut guard, now);
+    match guard.uart.get_mut(key) {
+        Some(slot) if now.duration_since(slot.first) < COLLAPSE_WINDOW => {
+            slot.extra = slot.extra.saturating_add(1);
+        }
+        _ => {
+            cap_insert(
+                &mut guard.uart,
+                key.to_string(),
+                Collapse {
+                    first: now,
+                    extra: 0,
+                    line: line.clone(),
+                },
+            );
+            drop(guard);
+            write_audit(&line);
+        }
+    }
+}
+
+fn emit_collapsed(state: &Arc<Mutex<AuditState>>, kind: CollapseKind, key: &str, line: String) {
+    let mut guard = state.lock().expect("audit state");
+    let now = Instant::now();
+    flush_due(&mut guard, now);
+    let map = match kind {
+        CollapseKind::Refusal => &mut guard.refusals,
+        CollapseKind::Read => &mut guard.reads,
+    };
+    match map.get_mut(key) {
+        Some(slot) if now.duration_since(slot.first) < COLLAPSE_WINDOW => {
+            slot.extra = slot.extra.saturating_add(1);
+        }
+        _ => {
+            let write_error_line = matches!(kind, CollapseKind::Read);
+            cap_insert(
+                map,
+                key.to_string(),
+                Collapse {
+                    first: now,
+                    extra: 0,
+                    line: line.clone(),
+                },
+            );
+            drop(guard);
+            if write_error_line {
+                write_error(&line);
+            } else {
+                write_audit(&line);
+            }
+        }
+    }
+}
+
+fn cap_insert(map: &mut HashMap<String, Collapse>, key: String, slot: Collapse) {
+    if map.len() >= COLLAPSE_CAP && !map.contains_key(&key) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, slot)| slot.first)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, slot);
+}
+
+fn flush_due(state: &mut AuditState, now: Instant) {
+    flush_map(&mut state.refusals, now, false);
+    flush_map(&mut state.uart, now, false);
+    flush_map(&mut state.reads, now, true);
+}
+
+fn flush_map(map: &mut HashMap<String, Collapse>, now: Instant, error_line: bool) {
+    let due: Vec<String> = map
+        .iter()
+        .filter(|(_, slot)| slot.extra > 0 && now.duration_since(slot.first) >= COLLAPSE_WINDOW)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in due {
+        if let Some(slot) = map.remove(&key) {
+            let line = format!("{} count={}", slot.line, slot.extra);
+            if error_line {
+                write_error(&line);
+            } else {
+                write_audit(&line);
+            }
+        }
+    }
+    map.retain(|_, slot| now.duration_since(slot.first) < COLLAPSE_WINDOW || slot.extra > 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authentication::factory_password::{FactoryPassword, FACTORY_PASSWORD};
+    use crate::authentication::linux_authenticator::LinuxAuthenticator;
+    use actix_web::test::{call_service, init_service, TestRequest};
+    use actix_web::{App, HttpResponse};
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        (captured, guard)
+    }
+
+    fn log_of(captured: &Captured) -> String {
+        String::from_utf8(captured.0.lock().unwrap().clone()).unwrap()
+    }
+
+    fn hash_of(password: &str) -> String {
+        pwhash::sha512_crypt::hash(password).expect("hash")
+    }
+
+    fn shadow(dir: &std::path::Path, password: &str) -> std::path::PathBuf {
+        let path = dir.join("shadow");
+        std::fs::write(
+            &path,
+            format!(
+                "daemon:*:19000:0:99999:7:::\nroot:{}:19000:0:99999:7:::\n",
+                hash_of(password)
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    async fn app_with(
+        auth: LinuxAuthenticator,
+    ) -> impl actix_web::dev::Service<
+        actix_http::Request,
+        Response = actix_web::dev::ServiceResponse<impl MessageBody>,
+        Error = Error,
+    > {
+        init_service(
+            App::new().wrap(auth).wrap(Audit::new()).service(
+                web::scope("/api/bmc")
+                    .route(
+                        "/logout",
+                        web::post().to(|| async { HttpResponse::NoContent().finish() }),
+                    )
+                    .route(
+                        "/access/password",
+                        web::post().to(|| async { HttpResponse::NoContent().finish() }),
+                    )
+                    .route(
+                        "/power",
+                        web::post().to(|| async { HttpResponse::NoContent().finish() }),
+                    )
+                    .route(
+                        "/power",
+                        web::get().to(|| async { HttpResponse::Ok().finish() }),
+                    )
+                    .route(
+                        "",
+                        web::post().to(|| async { HttpResponse::NoContent().finish() }),
+                    ),
+            ),
+        )
+        .await
+    }
+
+    #[test]
+    fn a_password_field_is_never_an_allowlisted_value() {
+        let mut params = HashMap::new();
+        params.insert("current_password".into(), "secret".into());
+        params.insert("new_password".into(), "also-secret".into());
+        assert_eq!(
+            value_of("password", "/api/bmc/access/password", &params),
+            "-"
+        );
+        params.clear();
+        params.insert("password".into(), "typed-as-number".into());
+        params.insert("username".into(), "root".into());
+        assert_eq!(value_of("login", "/api/bmc/authenticate", &params), "-");
+    }
+
+    #[test]
+    fn power_logs_the_node_and_the_setting_in_both_spellings() {
+        let mut params = HashMap::new();
+        params.insert("opt".into(), "set".into());
+        params.insert("type".into(), "power".into());
+        params.insert("node1".into(), "0".into());
+        assert_eq!(value_of("power", "/api/bmc", &params), "node1=0");
+        assert_eq!(value_of("power", "/api/bmc/power", &params), "node1=0");
+    }
+
+    #[test]
+    fn a_legacy_set_that_is_not_power_reset_or_usb_logs_no_value() {
+        let mut params = HashMap::new();
+        params.insert("opt".into(), "set".into());
+        params.insert("type".into(), "hostname".into());
+        params.insert("name".into(), "hive".into());
+        assert_eq!(value_of("hostname", "/api/bmc", &params), "-");
+        assert_eq!(
+            value_of("hostname", "/api/bmc/hostname", &params),
+            "name=hive"
+        );
+    }
+
+    #[test]
+    fn anything_off_the_allowlist_logs_changed() {
+        let mut params = HashMap::new();
+        params.insert("name".into(), "hive".into());
+        params.insert("extra".into(), "nope".into());
+        assert_eq!(
+            value_of("hostname", "/api/bmc/hostname", &params),
+            "changed"
+        );
+    }
+
+    #[test]
+    fn a_typed_name_is_escaped() {
+        assert_eq!(escape("ada lovelace"), "ada\\slovelace");
+        assert_eq!(escape("a\"b"), "a\\\"b");
+        assert!(!escape("root\npassword=x").contains('\n'));
+    }
+
+    #[actix_web::test]
+    async fn a_password_in_the_body_is_logged_as_changed_or_dash() {
+        let dir = tempfile::TempDir::with_prefix("audit-pw").unwrap();
+        let shadow = shadow(dir.path(), "a-long-enough-password");
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        let login = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .set_json(serde_json::json!({
+                "username": "root",
+                "password": "a-long-enough-password"
+            }))
+            .to_request();
+        let response = call_service(&app, login).await;
+        assert!(response.status().is_success(), "{}", response.status());
+        let token = response
+            .headers()
+            .get("X-Auth-Token")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let change = TestRequest::post()
+            .uri("/api/bmc/access/password")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(
+                r#"{"username":"root","current_password":"a-long-enough-password","new_password":"another-long-password"}"#,
+            )
+            .to_request();
+        let response = call_service(&app, change).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let log = log_of(&captured);
+        assert!(
+            !log.contains("a-long-enough-password") && !log.contains("another-long-password"),
+            "{log}"
+        );
+        assert!(log.contains("action=password"), "{log}");
+        assert!(
+            log.contains("value=-") || log.contains("value=changed"),
+            "{log}"
+        );
+        let _ = shadow;
+    }
+
+    #[actix_web::test]
+    async fn a_204_logout_is_result_ok() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        let login = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .set_json(serde_json::json!({
+                "username": "root",
+                "password": "a-long-enough-password"
+            }))
+            .to_request();
+        let response = call_service(&app, login).await;
+        let token = response
+            .headers()
+            .get("X-Auth-Token")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let logout = TestRequest::post()
+            .uri("/api/bmc/logout")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_request();
+        let response = call_service(&app, logout).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let log = log_of(&captured);
+        let logout_line = log
+            .lines()
+            .find(|l| l.contains("action=logout"))
+            .unwrap_or("");
+        assert!(logout_line.contains("result=ok"), "{log}");
+        assert!(logout_line.contains("value=-"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_failed_login_is_one_line_and_contains_no_password() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        let login = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .set_json(serde_json::json!({
+                "username": "root",
+                "password": "wrong-password-value"
+            }))
+            .to_request();
+        let response = call_service(&app, login).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let log = log_of(&captured);
+        let lines: Vec<_> = log.lines().filter(|l| l.contains("action=login")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(!log.contains("wrong-password-value"), "{log}");
+        assert!(lines[0].contains("user=root"), "{log}");
+        assert!(lines[0].contains("result=403"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn the_factory_gate_403_is_logged_once_per_boot() {
+        let dir = tempfile::TempDir::with_prefix("audit-gate").unwrap();
+        let shadow = shadow(dir.path(), FACTORY_PASSWORD);
+        assert!(FactoryPassword::new(&shadow).still_set());
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of(FACTORY_PASSWORD))],
+            &shadow,
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        let login = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .set_json(serde_json::json!({
+                "username": "root",
+                "password": FACTORY_PASSWORD
+            }))
+            .to_request();
+        let response = call_service(&app, login).await;
+        assert!(response.status().is_success(), "{}", response.status());
+        let token = response
+            .headers()
+            .get("X-Auth-Token")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        for _ in 0..2 {
+            let power = TestRequest::post()
+                .uri("/api/bmc/power")
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .to_request();
+            let response = call_service(&app, power).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+
+        let log = log_of(&captured);
+        let gate: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("error=factory_password"))
+            .collect();
+        assert_eq!(gate.len(), 1, "{log}");
+    }
+}

@@ -20,12 +20,10 @@
 //! interface that asks for the password on every login, which meant nobody
 //! could answer "who can reach this board" without logging into it.
 //!
-//! NOT THE LEGACY DISPATCHER, and that is the point. Every `opt=set` call is
-//! written to the audit log with its whole query string (`legacy::audit`), so
-//! a password routed through it would be recorded in clear in
-//! `/tmp/bmcd.<date>.log` and in remote syslog once that lands. These
-//! handlers take a JSON body, log the ACTION and the actor and never the
-//! secret.
+//! NOT THE LEGACY DISPATCHER, and that is the point. These handlers take a
+//! JSON body. The audit middleware logs the action and the actor and never
+//! the secret: password is not on the allowlist, so the line carries no
+//! value.
 //!
 //! THE DAEMON NEVER REWRITES config.yaml. That file is the operator's, it
 //! carries comments, and this daemon reads it with the `config` crate, which
