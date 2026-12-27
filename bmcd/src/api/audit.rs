@@ -671,7 +671,8 @@ fn identity(request: &HttpRequest) -> String {
         return actor.to_string();
     }
     if let Some(LoginName(name)) = request.extensions().get::<LoginName>() {
-        return escape(name);
+        // The line escapes the name once, with every other field.
+        return name.clone();
     }
     "unattributed".to_string()
 }
@@ -1083,6 +1084,32 @@ mod tests {
             lines[0].contains("result=403") || lines[0].contains("result=401"),
             "{log}"
         );
+    }
+
+    #[actix_web::test]
+    async fn a_failed_login_name_is_escaped_once() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        let login = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .set_json(serde_json::json!({
+                "username": "ro ot",
+                "password": "wrong-password-value"
+            }))
+            .to_request();
+        let response = call_service(&app, login).await;
+        assert!(response.status().is_client_error(), "{}", response.status());
+
+        let log = log_of(&captured);
+        assert!(log.contains("user=ro\\sot"), "{log}");
+        assert!(!log.contains("user=ro\\\\sot"), "{log}");
+        assert!(!log.contains("wrong-password-value"), "{log}");
     }
 
     #[actix_web::test]

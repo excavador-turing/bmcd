@@ -21,6 +21,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   per boot. Failed reads write one error line. Front-panel power and
   reset, an automatic revert of an unconfirmed change, and opening or
   closing a serial console are audited too.
+- **A name typed at a failed login is escaped once.** A space was written
+  as `\\s`, so `ro ot` appeared as `user=ro\\sot` instead of `user=ro\sot`.
 
 ## [2.57.0] — 2026-12-26
 
