@@ -51,6 +51,11 @@ pub const HAND_SET_FILE: &str = "/etc/rsyslog.d/50-hand-set.conf";
 pub const SYSLOGD_DEFAULTS: &str = "/etc/default/syslogd";
 const RSYSLOGD: &str = "/usr/sbin/rsyslogd";
 const RSYSLOG_INIT: &str = "/etc/init.d/S01rsyslogd";
+/// `/etc/rsyslog.conf` names these. `/run` is a tmpfs, so they are gone
+/// after every boot until something creates them. `rsyslogd -N1` refuses a
+/// missing work directory, and that refusal is not a bad collector file.
+const WORK_DIR: &str = "/run/rsyslog";
+const RUN_DROPIN_DIR: &str = "/run/rsyslog.d";
 
 /// How long the answer has to leave before rsyslog is restarted.
 pub const RESTART_DELAY: Duration = Duration::from_secs(1);
@@ -415,7 +420,14 @@ fn restore_conf(path: &Path, previous: Option<&[u8]>) -> Result<(), Error> {
     }
 }
 
+fn ensure_work_dirs(work: &Path, dropin: &Path) -> Result<(), String> {
+    fs::create_dir_all(work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
+    fs::create_dir_all(dropin).map_err(|e| format!("cannot create {}: {e}", dropin.display()))?;
+    Ok(())
+}
+
 fn check_rsyslog() -> Result<(), String> {
+    ensure_work_dirs(Path::new(WORK_DIR), Path::new(RUN_DROPIN_DIR))?;
     let output = Command::new(RSYSLOGD)
         .arg("-N1")
         .output()
@@ -836,6 +848,22 @@ mod tests {
             fs::read_to_string(&collector.settings_file).unwrap(),
             old_json
         );
+    }
+
+    #[test]
+    fn the_work_directories_are_created_when_they_are_missing() {
+        let dir = tempfile::TempDir::with_prefix("collector-workdir").unwrap();
+        let work = dir.path().join("rsyslog");
+        let dropin = dir.path().join("rsyslog.d");
+        assert!(!work.exists());
+        assert!(!dropin.exists());
+        ensure_work_dirs(&work, &dropin).unwrap();
+        assert!(work.is_dir(), "{}", work.display());
+        assert!(dropin.is_dir(), "{}", dropin.display());
+        // A second call leaves the directories in place.
+        ensure_work_dirs(&work, &dropin).unwrap();
+        assert!(work.is_dir());
+        assert!(dropin.is_dir());
     }
 
     #[test]
