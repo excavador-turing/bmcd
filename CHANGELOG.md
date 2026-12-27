@@ -10,6 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **bmcd writes every log line to the system log**, not only audit lines.
+  The hourly files in `/tmp` are gone. Audit lines keep authpriv; other
+  lines use local0. Debug and trace stay on stdout. A missing `/dev/log`
+  is not an error. A full socket drops the line rather than stalling the
+  daemon, and the next line that arrives names how many were dropped.
+
 ## [2.58.0] — 2026-12-27
 
 ### Added
@@ -29,14 +37,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   [#139](https://github.com/excavador-turing/bmcd/pull/139)). Thank you.
 - When the daemon restarts during a switch trial, `last_revert` now says that
   the trial was put back. Before, the board went back without a word.
-
-### Changed
-
-- **bmcd writes every log line to the system log**, not only audit lines.
-  The hourly files in `/tmp` are gone. Audit lines keep authpriv; other
-  lines use local0. Debug and trace stay on stdout. A missing `/dev/log`
-  is not an error. A full socket drops the line rather than stalling the
-  daemon, and the next line that arrives names how many were dropped.
 
 ## [2.57.0] — 2026-12-26
 
