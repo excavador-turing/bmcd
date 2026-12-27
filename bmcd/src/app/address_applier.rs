@@ -102,6 +102,30 @@ pub struct SystemExec;
 
 impl Exec for SystemExec {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, ApplyError> {
+        if program == super::switch_applier::LINK_SPEED {
+            if let [name, speed] = args {
+                if matches!(*name, "node1" | "node2" | "node3" | "node4" | "ge0" | "ge1") {
+                    let speed = match *speed {
+                        "auto" => Some(None),
+                        "10" => Some(Some(10)),
+                        "100" => Some(Some(100)),
+                        "1000" => Some(Some(1000)),
+                        _ => None,
+                    };
+                    if let Some(speed) = speed {
+                        return super::switch_links::set_speed(name, speed)
+                            .map(|()| String::new())
+                            .map_err(|error| ApplyError::Command {
+                                command: format!("{program} {}", args.join(" ")),
+                                detail: format!("{error:#}"),
+                            });
+                    }
+                }
+            }
+            return Err(ApplyError::Io(std::io::Error::other(
+                "invalid switch link command",
+            )));
+        }
         let output = std::process::Command::new(program)
             .args(args)
             .output()

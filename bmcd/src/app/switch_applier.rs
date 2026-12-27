@@ -72,7 +72,6 @@ fn front_ports(running: &SwitchDocument, wanted: &SwitchDocument) -> Vec<PortId>
 }
 
 pub const BOND: &str = "bond0";
-pub const BOND_MODE: &str = "802.3ad";
 pub const BOND_MIIMON: &str = "100";
 /// The RTL8370 trunk copies this at `port_lag_join`: `layer2+3` adds SIP/DIP
 /// to the ASIC hash, so bridged node flows spread across ge0/ge1. The kernel
@@ -163,7 +162,11 @@ fn additions(
     now_lag: bool,
 ) -> Vec<Command> {
     let (dev, bridge_self) = vlan_target(port);
-    let was = effective_was(port, running, was_lag, now_lag);
+    let was = if port == PortId::Bond0 && replacing_bond(running, wanted) {
+        PortConfig::untagged(1)
+    } else {
+        effective_was(port, running, was_lag, now_lag)
+    };
     let now = wanted.ports.get(&port).cloned().unwrap_or_default();
     let mut out = Vec::new();
     for vid in &now.tagged {
@@ -204,12 +207,18 @@ pub fn is_best_effort(command: &Command) -> bool {
 /// the order is the part that matters and an order is not something you can
 /// get right one line at a time.
 pub fn plan(running: &SwitchDocument, wanted: &SwitchDocument) -> Vec<Command> {
+    let mut commands = layout_plan(running, wanted);
+    commands.extend(link_speed_commands(running, wanted).map(|(_, command)| command));
+    commands
+}
+
+pub(super) fn layout_plan(running: &SwitchDocument, wanted: &SwitchDocument) -> Vec<Command> {
     let mut commands = Vec::new();
 
     let turning_on = wanted.vlan_filtering && !running.vlan_filtering;
     let turning_off = !wanted.vlan_filtering && running.vlan_filtering;
-    let was_lag = running.second_uplink == SecondUplink::Lag;
-    let now_lag = wanted.second_uplink == SecondUplink::Lag;
+    let was_lag = running.second_uplink.bonded();
+    let now_lag = wanted.second_uplink.bonded();
 
     // ON FIRST. A bridge with filtering on and no VLANs yet forwards nothing,
     // so the VLANs have to exist before it starts caring about them... and
@@ -254,11 +263,15 @@ pub fn plan(running: &SwitchDocument, wanted: &SwitchDocument) -> Vec<Command> {
     // ge0/ge1 are not briefly both bridged and bonded with the wrong VIDs.
     // A port that joins the bridge gets the kernel's default_pvid 1; clear
     // that before the additions when the document does not want VID 1.
-    if was_lag && !now_lag {
+    if replacing_bond(running, wanted) {
+        commands.extend(remove_bond());
+        commands.extend(setup_lag(wanted.second_uplink));
+        plan_kernel_pvid_clear(&mut commands, wanted, &[PortId::Bond0]);
+    } else if was_lag && !now_lag {
         commands.extend(teardown_lag());
         plan_kernel_pvid_clear(&mut commands, wanted, &[PortId::Ge0, PortId::Ge1]);
     } else if !was_lag && now_lag {
-        commands.extend(setup_lag());
+        commands.extend(setup_lag(wanted.second_uplink));
         plan_kernel_pvid_clear(&mut commands, wanted, &[PortId::Bond0]);
     }
 
@@ -297,6 +310,29 @@ pub fn plan(running: &SwitchDocument, wanted: &SwitchDocument) -> Vec<Command> {
     commands
 }
 
+pub(super) const LINK_SPEED: &str = "switch-link-speed";
+
+pub(super) fn link_speed_commands<'a>(
+    running: &'a SwitchDocument,
+    wanted: &'a SwitchDocument,
+) -> impl Iterator<Item = (PortId, Command)> + 'a {
+    PortId::ALL.into_iter().filter_map(move |port| {
+        let name = interface_name(port)?;
+        let previous = running.link_speeds.get(&port);
+        let speed = wanted.link_speeds.get(&port);
+        (speed != previous).then(|| {
+            (
+                port,
+                vec![
+                    LINK_SPEED.into(),
+                    name.into(),
+                    speed.map(u16::to_string).unwrap_or_else(|| "auto".into()),
+                ],
+            )
+        })
+    })
+}
+
 /// Drop the kernel `default_pvid` left on a port that just joined `br0`.
 fn plan_kernel_pvid_clear(commands: &mut Vec<Command>, wanted: &SwitchDocument, ports: &[PortId]) {
     for &port in ports {
@@ -332,49 +368,87 @@ fn effective_was(
     }
 }
 
-pub fn setup_lag() -> Vec<Command> {
-    vec![
-        cmd(&[
-            "ip",
-            "link",
-            "add",
-            BOND,
-            "type",
-            "bond",
-            "mode",
-            BOND_MODE,
-            "miimon",
-            BOND_MIIMON,
+fn setup_lag(uplink: SecondUplink) -> Vec<Command> {
+    let mut create = cmd(&[
+        "ip",
+        "link",
+        "add",
+        BOND,
+        "type",
+        "bond",
+        "mode",
+        uplink.bond_mode().expect("bonded uplink"),
+        "miimon",
+        BOND_MIIMON,
+    ]);
+    if uplink == SecondUplink::Lag {
+        create.extend(cmd(&[
             "xmit_hash_policy",
             BOND_XMIT_HASH_POLICY,
             "lacp_rate",
             BOND_LACP_RATE,
-        ]),
+        ]));
+    }
+    let mut commands = vec![
+        create,
         cmd(&["ip", "link", "set", "dev", "ge0", "nomaster"]),
         cmd(&["ip", "link", "set", "dev", "ge1", "nomaster"]),
         cmd(&["ip", "link", "set", "dev", "ge0", "down"]),
         cmd(&["ip", "link", "set", "dev", "ge1", "down"]),
         cmd(&["ip", "link", "set", "dev", "ge0", "master", BOND]),
         cmd(&["ip", "link", "set", "dev", "ge1", "master", BOND]),
+    ];
+    if uplink == SecondUplink::ActiveBackup {
+        commands.push(cmd(&[
+            "ip",
+            "link",
+            "set",
+            "dev",
+            BOND,
+            "type",
+            "bond",
+            "primary",
+            "ge0",
+            "primary_reselect",
+            "failure",
+        ]));
+    }
+    commands.extend([
         cmd(&["ip", "link", "set", "dev", "ge0", "up"]),
         cmd(&["ip", "link", "set", "dev", "ge1", "up"]),
         cmd(&["ip", "link", "set", "dev", BOND, "up"]),
         cmd(&["ip", "link", "set", "dev", BOND, "master", BRIDGE]),
-    ]
+    ]);
+    commands
 }
 
-pub fn teardown_lag() -> Vec<Command> {
+fn replacing_bond(running: &SwitchDocument, wanted: &SwitchDocument) -> bool {
+    running.second_uplink.bonded()
+        && wanted.second_uplink.bonded()
+        && running.second_uplink != wanted.second_uplink
+}
+
+fn remove_bond() -> Vec<Command> {
     vec![
         cmd(&["ip", "link", "set", "dev", BOND, "nomaster"]),
+        cmd(&["ip", "link", "set", "dev", "ge0", "down"]),
+        cmd(&["ip", "link", "set", "dev", "ge1", "down"]),
         cmd(&["ip", "link", "set", "dev", "ge0", "nomaster"]),
         cmd(&["ip", "link", "set", "dev", "ge1", "nomaster"]),
         cmd(&["ip", "link", "set", "dev", BOND, "down"]),
         cmd(&["ip", "link", "delete", BOND]),
+    ]
+}
+
+fn teardown_lag() -> Vec<Command> {
+    let mut commands = remove_bond();
+    commands.extend([
         cmd(&["ip", "link", "set", "dev", "ge0", "master", BRIDGE]),
         cmd(&["ip", "link", "set", "dev", "ge1", "master", BRIDGE]),
         cmd(&["ip", "link", "set", "dev", "ge0", "up"]),
         cmd(&["ip", "link", "set", "dev", "ge1", "up"]),
-    ]
+    ]);
+    commands
 }
 
 /// True for the command that creates `bond0`.
@@ -408,8 +482,7 @@ pub fn undo_plan(
     document: &SwitchDocument,
     bond_created: bool,
 ) -> Vec<Command> {
-    let into_lag =
-        document.second_uplink == SecondUplink::Lag && previous.second_uplink != SecondUplink::Lag;
+    let into_lag = document.second_uplink.bonded() && !previous.second_uplink.bonded();
     if !into_lag || bond_created {
         return plan(document, previous);
     }
@@ -423,6 +496,7 @@ pub fn undo_plan(
         second_uplink: previous.second_uplink,
         ports: BTreeMap::new(),
         names: BTreeMap::new(),
+        link_speeds: document.link_speeds.clone(),
     };
     plan(&partial, previous)
 }
@@ -500,8 +574,8 @@ pub fn expected_vlans(document: &SwitchDocument) -> BTreeMap<&'static str, BTree
     for (port, config) in &document.ports {
         if let Some(name) = interface_name(*port) {
             // A slave of the bond is not a bridge port, so it holds nothing.
-            let bonded = document.second_uplink == SecondUplink::Lag
-                && matches!(port, PortId::Ge0 | PortId::Ge1);
+            let bonded =
+                document.second_uplink.bonded() && matches!(port, PortId::Ge0 | PortId::Ge1);
             if !bonded && !config.vlans().is_empty() {
                 out.insert(name, config.vlans());
             }
@@ -515,7 +589,7 @@ pub fn expected_vlans(document: &SwitchDocument) -> BTreeMap<&'static str, BTree
 /// tests, which have no kernel to ask.
 #[cfg(test)]
 pub(crate) fn show_vlans_json(document: &SwitchDocument) -> String {
-    let lag = document.second_uplink == SecondUplink::Lag;
+    let lag = document.second_uplink.bonded();
     let entries: Vec<serde_json::Value> = document
         .ports
         .iter()
@@ -588,8 +662,13 @@ pub fn document_from_kernel(
         second_uplink: SecondUplink::Redundant,
         ports,
         names: fallback.names.clone(),
+        link_speeds: fallback.link_speeds.clone(),
     };
-    document.second_uplink = infer_second_uplink(&document);
+    document.second_uplink = if bond_present && fallback.second_uplink.bonded() {
+        fallback.second_uplink
+    } else {
+        infer_second_uplink(&document)
+    };
     document
 }
 
@@ -605,6 +684,55 @@ mod tests {
             second_uplink: SecondUplink::Redundant,
         }
         .expand()
+    }
+
+    #[test]
+    fn changing_bond_modes_keeps_members_off_the_bridge_and_restores_bond_vlans() {
+        let lacp = lag_trunk();
+        let mut backup = lacp.clone();
+        backup.second_uplink = SecondUplink::ActiveBackup;
+        let commands = joined(&plan(&lacp, &backup));
+        let remove = commands
+            .iter()
+            .position(|line| line == "ip link delete bond0")
+            .unwrap();
+        let create = commands
+            .iter()
+            .position(|line| line == "ip link add bond0 type bond mode active-backup miimon 100")
+            .unwrap();
+        assert!(remove < create);
+        assert!(commands
+            .iter()
+            .any(|line| line
+                == "ip link set dev bond0 type bond primary ge0 primary_reselect failure"));
+        assert!(
+            !commands
+                .iter()
+                .any(|line| line.contains("dev ge0 master br0")
+                    || line.contains("dev ge1 master br0"))
+        );
+        assert!(commands
+            .iter()
+            .any(|line| line.starts_with("bridge vlan add dev bond0 ")));
+        let revert = joined(&undo_plan(&lacp, &backup, true));
+        assert!(revert
+            .iter()
+            .any(|line| line.contains("type bond mode 802.3ad")));
+    }
+
+    #[test]
+    fn link_advertisements_are_part_of_the_forward_and_reverse_plan() {
+        let flat = Preset::flat().expand();
+        let mut limited = flat.clone();
+        limited.link_speeds.insert(PortId::Ge1, 100);
+        assert_eq!(
+            joined(&plan(&flat, &limited)),
+            ["switch-link-speed ge1 100"]
+        );
+        assert_eq!(
+            joined(&plan(&limited, &flat)),
+            ["switch-link-speed ge1 auto"]
+        );
     }
 
     fn joined(commands: &[Command]) -> Vec<String> {
@@ -1113,7 +1241,7 @@ mod tests {
                 &held,
                 document.vlan_filtering,
                 document.stp,
-                document.second_uplink == SecondUplink::Lag,
+                document.second_uplink.bonded(),
                 &document,
             );
             assert_eq!(back, document);

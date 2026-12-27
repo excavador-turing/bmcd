@@ -104,6 +104,39 @@ There is no `GET /api/bmc/info`: it answers 401 unauthenticated, which makes it
 look like a route, and once authenticated it falls through to the SPA and
 returns `index.html`.
 
+### Switch QoS limits and pause frames
+
+Read `GET /api/bmc/network/switch/qos` before editing. To start a trial, POST
+to the same path with `"action": "test"`, the original six `ports` copied to
+`expected_ports` and the edited policy in `ports`. A missing baseline returns
+HTTP 428. If the policy changed, HTTP 412 leaves it untouched. Reload the
+current policy and review your edits before trying again. Confirm and revert
+only need the action and trial ID. HTTP 410 means that trial is no longer live.
+
+Ingress enters the switch from a node or the external network. Egress goes to
+the node or out to the network. Rates are integer kbit/s. Zero means unlimited.
+A nonzero ingress or egress limit below 10000 kbit/s on `ge0` or `ge1` can block
+remote access. The API checks the requested rate before rounding to 8 kbit/s steps.
+For these limits, include `"allow_low_uplink_rates": true` alongside
+`"action": "test"` and `ports`. Otherwise the API returns HTTP 400 and names the
+missing override. Confirm from another machine with `"action": "confirm"` and
+the trial `id` within 120 seconds to save the policy and restore it at boot.
+Without confirmation the driver rolls back the trial.
+
+While an ingress limit is active, the RTL8370MB driver clears bit 11 in the
+port's miscellaneous control register. The ingress limiter drops excess frames
+instead of requesting PAUSE. Removing the limit restores the original bit.
+This setting only affects the ingress limiter. Buffer congestion can still
+trigger IEEE 802.3x pause frames toward a node.
+
+A large mismatch between the node's link speed and its limit can stall or
+repeatedly interrupt that link. Sustained UDP traffic above the limit is
+particularly susceptible because UDP has no built-in congestion control.
+TCP usually adapts to the available throughput. The daemon leaves the node's
+pause settings unchanged. If the link becomes unstable, remove the limit or
+disable pause handling on the affected node with
+`ethtool -A <interface> rx off tx off`.
+
 ### A node's serial console, from the web and from the BMC itself
 
 Each node's UART is read by the daemon alone. The web console and the legacy

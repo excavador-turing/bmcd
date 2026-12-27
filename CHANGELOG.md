@@ -38,6 +38,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   answered 400, and the interface hid the Collector card. The check now
   creates `/run/rsyslog` and `/run/rsyslog.d` before it runs.
 
+- **Switch diagnostics and port controls.** The API reports a minute of
+  traffic per port and learned MAC addresses by VLAN. Earlier traffic stays
+  visible across link changes and counter resets. Link speeds use
+  the existing switch confirmation window. Failed boot speed overrides are
+  removed from saved settings. LACP errors explain how to supply matching
+  uplink speeds. On supported boards, `second_uplink: active-backup` selects
+  hardware failover with ge0 preferred at startup.
+  Supported boards can also try and confirm rate limits and priorities.
+  Uplink limits below 10 Mbit/s require an explicit API acknowledgement.
+  The API reference explains how rate limiting can trigger pause frames,
+  especially with sustained UDP traffic and a large rate mismatch.
+
 ## [2.57.0] — 2026-12-26
 
 ### Added
