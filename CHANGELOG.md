@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.58.0] — 2026-12-27
+
 ### Added
 
 - **Switch diagnostics and port controls.** The API reports a minute of
@@ -23,6 +25,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Uplink limits below 10 Mbit/s require an explicit API acknowledgement.
   The API reference explains how rate limiting can trigger pause frames,
   especially with sustained UDP traffic and a large rate mismatch.
+  By BolverBlitz ([@BolverBlitz](https://github.com/BolverBlitz),
+  [#139](https://github.com/excavador-turing/bmcd/pull/139)). Thank you.
+- When the daemon restarts during a switch trial, `last_revert` now says that
+  the trial was put back. Before, the board went back without a word.
 
 ### Changed
 
