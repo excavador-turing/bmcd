@@ -99,7 +99,9 @@ pub(crate) fn from_the_board_itself(request: &HttpRequest) -> bool {
 fn refuse(e: AddressError) -> LegacyResponse {
     match e {
         AddressError::Change(_) => LegacyResponse::bad_request(e.to_string()),
-        AddressError::NoManagedBridge(_) | AddressError::HandWritten(_) => {
+        AddressError::QosPending
+        | AddressError::NoManagedBridge(_)
+        | AddressError::HandWritten(_) => {
             LegacyResponse::Error(StatusCode::CONFLICT, e.to_string().into())
         }
         AddressError::Apply(_) | AddressError::Io(_) => {

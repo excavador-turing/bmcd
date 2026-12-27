@@ -42,6 +42,7 @@ use crate::utils::write_synced;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 
@@ -92,6 +93,7 @@ pub struct AddressView {
 
 #[derive(Debug)]
 pub enum AddressError {
+    QosPending,
     Change(ChangeError),
     /// `br0` is not there. Nothing was changed.
     NoManagedBridge(String),
@@ -105,6 +107,7 @@ pub enum AddressError {
 impl std::fmt::Display for AddressError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            AddressError::QosPending => f.write_str("A QoS trial is already pending"),
             AddressError::Change(e) => write!(f, "{e}"),
             AddressError::NoManagedBridge(m) | AddressError::HandWritten(m) => write!(f, "{m}"),
             AddressError::Apply(e) => write!(f, "{e}"),
@@ -122,7 +125,7 @@ impl From<ChangeError> for AddressError {
 }
 
 pub struct AddressService {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     path: PathBuf,
     /// Confirmed switch document twin; injected so tests stay hermetic.
     switch_path: PathBuf,
@@ -247,14 +250,14 @@ impl AddressService {
             state.adopt_persisted(document);
         }
         AddressService {
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 state,
                 running: read.document.unwrap_or(AddressDocument::Dhcp),
                 file: read.origin,
                 replaces_hand_written: read.replaces_hand_written,
                 stamp: read.stamp,
                 file_backup: None,
-            }),
+            })),
             path,
             switch_path: switch_path.as_ref().to_path_buf(),
             applier,
@@ -394,18 +397,33 @@ impl AddressService {
         }
     }
 
+    /// Keep the address stable from the pending check until the kernel has
+    /// accepted or rejected the QoS trial. The blocking worker owns the guard
+    /// even if the HTTP client disconnects.
+    pub(crate) async fn reserve_for_qos(&self) -> Option<impl Send + 'static> {
+        let inner = self.inner.clone().lock_owned().await;
+        inner.state.pending().is_none().then_some(inner)
+    }
+
+    async fn reserve_for_address(
+        &self,
+        qos_busy: impl FnOnce() -> bool,
+    ) -> Result<tokio::sync::MutexGuard<'_, Inner>, AddressError> {
+        let inner = self.inner.lock().await;
+        if qos_busy() {
+            return Err(AddressError::QosPending);
+        }
+        Ok(inner)
+    }
+
     /// Put a document on the bridge and start waiting to be proved right.
-    ///
-    /// Two refusals come before anything is touched, and neither leaves a
-    /// trace in the state: no `br0` to put it on, and a file written by hand
-    /// that the caller has not said may be replaced.
     pub async fn apply(
         &self,
         document: AddressDocument,
         window: Duration,
         replace_hand_written: bool,
     ) -> Result<Pending, AddressError> {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.reserve_for_address(super::switch_qos::busy).await?;
         self.refresh(&mut inner);
         if let Some(message) = self.applier.missing_message(NO_MANAGED_BRIDGE) {
             return Err(AddressError::NoManagedBridge(message));
@@ -821,7 +839,6 @@ mod tests {
     use crate::app::address_change::RevertReason;
     use crate::app::address_document::StaticAddress;
     use crate::app::network_interfaces::tests::{ADDR_SPLIT, ADDR_STOCK, ROUTE_SPLIT, ROUTE_STOCK};
-    use std::sync::Arc;
 
     /// The user's file: two bridges, no `br0`, written by hand.
     const SPLIT_FILE: &str = "auto lo\niface lo inet loopback\n\nauto br-wan\niface br-wan inet dhcp\n  bridge-ports ge0\n\nauto br-lan\niface br-lan inet static\n  address 192.168.1.10/24\n  bridge-ports ge1\n";
@@ -884,6 +901,23 @@ mod tests {
 
     fn board(file: Option<&str>, br0: bool) -> Rig {
         rig(file, br0, FakeExec::board(ADDR_STOCK, ROUTE_STOCK))
+    }
+
+    #[tokio::test]
+    async fn qos_and_address_trials_exclude_each_other_in_both_orders() {
+        let rig = board(None, true);
+        let service = &rig.service;
+        let guard = service.reserve_for_qos().await.unwrap();
+        let address = service.reserve_for_address(|| true);
+        tokio::pin!(address);
+        assert!(futures::poll!(&mut address).is_pending());
+        drop(guard);
+        assert!(matches!(address.await, Err(AddressError::QosPending)));
+
+        service.apply(lan(), DEFAULT_WINDOW, true).await.unwrap();
+        assert!(service.reserve_for_qos().await.is_none());
+        service.revert().await.unwrap();
+        assert!(service.reserve_for_qos().await.is_some());
     }
 
     fn split_board() -> Rig {
