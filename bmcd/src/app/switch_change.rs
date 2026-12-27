@@ -275,6 +275,16 @@ impl SwitchState {
         Ok(effect_of(transition))
     }
 
+    /// A trial that a daemon restart cut short was put back at start. Its
+    /// window went with the old process, so it was never confirmed.
+    pub fn record_interrupted(&mut self, document: SwitchDocument, now: SystemTime) {
+        self.last_revert = Some(RevertRecord {
+            at: now,
+            reason: RevertReason::NotConfirmed,
+            document,
+        });
+    }
+
     /// Put the pending change back now.
     pub fn revert(&mut self, now: SystemTime) -> Result<Effect, ChangeError> {
         match self.inner.revert(now).map_err(change_error)? {
