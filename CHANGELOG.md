@@ -10,8 +10,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [2.58.0] — 2026-12-27
-
 ### Added
 
 - **You can point the board at a collector** through `GET` and `PUT /api/bmc/syslog`:
@@ -30,6 +28,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   removed, so the board does not forward twice. After a hostname change,
   rsyslog is restarted so later lines carry the new name. There is no
   legacy form. Change the factory password first.
+
+### Fixed
+
+- **The collector check creates rsyslog's work directories.** `/run` is a
+  tmpfs, so `/run/rsyslog` is gone after every boot until something creates
+  it. `rsyslogd -N1` refuses a missing work directory, and that refusal was
+  reported as a bad collector file. `GET` and `PUT /api/bmc/syslog` then
+  answered 400, and the interface hid the Collector card. The check now
+  creates `/run/rsyslog` and `/run/rsyslog.d` before it runs.
+
+## [2.58.0] — 2026-12-27
+
+### Added
+
 - **Switch diagnostics and port controls.** The API reports a minute of
   traffic per port and learned MAC addresses by VLAN. Earlier traffic stays
   visible across link changes and counter resets. Link speeds use
@@ -45,15 +57,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   [#139](https://github.com/excavador-turing/bmcd/pull/139)). Thank you.
 - When the daemon restarts during a switch trial, `last_revert` now says that
   the trial was put back. Before, the board went back without a word.
-
-### Fixed
-
-- **The collector check creates rsyslog's work directories.** `/run` is a
-  tmpfs, so `/run/rsyslog` is gone after every boot until something creates
-  it. `rsyslogd -N1` refuses a missing work directory, and that refusal was
-  reported as a bad collector file. `GET` and `PUT /api/bmc/syslog` then
-  answered 400, and the interface hid the Collector card. The check now
-  creates `/run/rsyslog` and `/run/rsyslog.d` before it runs.
 
 ## [2.57.0] — 2026-12-26
 
