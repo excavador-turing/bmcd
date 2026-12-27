@@ -544,9 +544,12 @@ impl SwitchService {
         mut trial: SwitchDocument,
         previous: SwitchDocument,
     ) -> Result<(), SwitchError> {
+        // What the user asked for; `trial` is adjusted below to what the
+        // kernel actually got.
+        let attempted = trial.clone();
         // Confirmation writes interfaces first. Repair only that interrupted
         // write, leaving unrelated or hand-written files alone.
-        let twin = with_interfaces_lock(|| {
+        let twin: Result<(), SwitchError> = with_interfaces_lock(|| {
             let disk = std::fs::read_to_string(&self.interfaces_path).unwrap_or_default();
             if switch_from_header(&disk).as_ref() == Some(&trial) {
                 self.write_interfaces_twin(&previous, false)?;
@@ -571,7 +574,13 @@ impl SwitchService {
         }
         tracing::warn!("reverting an interrupted switch trial");
         self.carry_out(turn, Effect::Apply(previous), trial).await?;
-        twin
+        twin?;
+        self.inner
+            .lock()
+            .await
+            .state
+            .record_interrupted(attempted, SystemTime::now());
+        Ok(())
     }
 
     pub async fn view(&self) -> SwitchView {
@@ -1613,7 +1622,7 @@ mod tests {
             let mut trial = flat.clone();
             trial.link_speeds.insert(PortId::Ge0, 10);
             rig.service
-                .apply(trial, DEFAULT_WINDOW, false)
+                .apply(trial.clone(), DEFAULT_WINDOW, false)
                 .await
                 .unwrap();
             let service = restart(&rig);
@@ -1622,6 +1631,12 @@ mod tests {
             assert_eq!(service.view().await.running, flat);
             assert_eq!(service.view().await.confirmed, confirmed);
             assert!(!service.trial_path.exists());
+            let revert = service.view().await.last_revert.expect("recorded");
+            assert_eq!(
+                revert.reason,
+                crate::app::switch_change::RevertReason::NotConfirmed
+            );
+            assert_eq!(revert.document, trial);
         }
     }
 
@@ -1672,6 +1687,21 @@ mod tests {
         assert!(rig.exec.ran().is_empty());
     }
 
+    /// Recovery plans from what the kernel got; the record still names what
+    /// was asked for.
+    #[tokio::test]
+    async fn restart_records_the_trial_even_when_its_bond_was_never_made() {
+        let rig = rig("trial-no-bond", false, false, None);
+        rig.service
+            .apply(lag_flat(), DEFAULT_WINDOW, false)
+            .await
+            .unwrap();
+        let service = restart(&rig);
+        service.boot_apply().await.unwrap();
+        let revert = service.view().await.last_revert.expect("recorded");
+        assert_eq!(revert.document, lag_flat());
+    }
+
     #[tokio::test]
     async fn restart_keeps_a_commit_that_preceded_trial_cleanup() {
         let rig = rig("committed", false, false, None);
@@ -1691,6 +1721,7 @@ mod tests {
         assert_eq!(rig.exec.ran(), ["switch-link-speed ge0 10"]);
         assert_eq!(service.view().await.running, saved);
         assert!(!service.trial_path.exists());
+        assert!(service.view().await.last_revert.is_none());
     }
 
     #[tokio::test]
@@ -1715,10 +1746,14 @@ mod tests {
             .await
             .unwrap();
         rig.exec.fail("switch-link-speed ge0 auto");
-        restart(&rig).boot_apply().await.unwrap_err();
+        let service = restart(&rig);
+        service.boot_apply().await.unwrap_err();
+        assert!(service.view().await.last_revert.is_none());
         assert!(rig.service.trial_path.exists());
         rig.exec.failing.lock().unwrap().clear();
-        restart(&rig).boot_apply().await.unwrap();
+        let service = restart(&rig);
+        service.boot_apply().await.unwrap();
+        assert!(service.view().await.last_revert.is_some());
         assert!(rig.exec.ran_any("switch-link-speed ge0 auto"));
         assert!(!rig.service.trial_path.exists());
     }
