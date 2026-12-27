@@ -64,7 +64,10 @@ use std::{
     io::Read,
     os::unix::net::UnixDatagram,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tracing::Metadata;
@@ -428,9 +431,10 @@ fn init_logger(log_config: &Log) {
     );
 
     // Every event that passes the filter, at info and above, goes to
-    // /dev/log. Debug and trace stay on stdout. When the socket is absent
-    // the sink is skipped: tests, and a board whose logger has not started.
-    let syslog_layer = SyslogSink::open().map(|sink| {
+    // /dev/log. Debug and trace stay on stdout. A missing socket is not
+    // fatal: the sink reconnects when rsyslog appears.
+    let syslog_layer = {
+        let sink = SyslogSink::new();
         tracing_subscriber::fmt::layer()
             .with_writer(sink)
             .with_ansi(false)
@@ -441,7 +445,7 @@ fn init_logger(log_config: &Log) {
             .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
                 *meta.level() <= tracing::Level::INFO
             }))
-    });
+    };
 
     tracing_subscriber::registry()
         .with(stdout_layer)
@@ -461,28 +465,29 @@ const SYSLOG_PATH: &str = "/dev/log";
 struct SyslogSink {
     path: Arc<PathBuf>,
     socket: Arc<std::sync::Mutex<Option<UnixDatagram>>>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl SyslogSink {
-    /// `None` when there is no system log to write to -- a workstation
-    /// running the tests, or a board whose rsyslog has not started. There
-    /// is no fallback file.
-    fn open() -> Option<Self> {
+    /// Always present. A missing `/dev/log` is not an error: tests, and a
+    /// board whose rsyslog has not started, reconnect on the next line.
+    fn new() -> Self {
         Self::open_at(Path::new(SYSLOG_PATH))
     }
 
-    fn open_at(path: &Path) -> Option<Self> {
-        let socket = connect_log(path)?;
-        Some(SyslogSink {
+    fn open_at(path: &Path) -> Self {
+        SyslogSink {
             path: Arc::new(path.to_path_buf()),
-            socket: Arc::new(std::sync::Mutex::new(Some(socket))),
-        })
+            socket: Arc::new(std::sync::Mutex::new(connect_log(path))),
+            dropped: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     fn make_writer_for_pri(&self, pri: u8) -> SyslogLine {
         SyslogLine {
             path: self.path.clone(),
             socket: self.socket.clone(),
+            dropped: self.dropped.clone(),
             pri,
             line: Vec::new(),
         }
@@ -540,6 +545,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SyslogSink {
 struct SyslogLine {
     path: Arc<PathBuf>,
     socket: Arc<std::sync::Mutex<Option<UnixDatagram>>>,
+    dropped: Arc<AtomicU64>,
     pri: u8,
     line: Vec<u8>,
 }
@@ -547,18 +553,41 @@ struct SyslogLine {
 impl SyslogLine {
     fn send(&self, datagram: &[u8]) {
         let Ok(mut slot) = self.socket.lock() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
         if slot.is_none() {
             *slot = connect_log(&self.path);
         }
-        if let Some(socket) = slot.as_ref() {
-            if socket.send(datagram).is_err() {
-                *slot = connect_log(&self.path);
-                if let Some(socket) = slot.as_ref() {
-                    let _ = socket.send(datagram);
-                }
+        let sent = slot
+            .as_ref()
+            .is_some_and(|socket| socket.send(datagram).is_ok());
+        if !sent {
+            *slot = connect_log(&self.path);
+            let resent = slot
+                .as_ref()
+                .is_some_and(|socket| socket.send(datagram).is_ok());
+            if !resent {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
             }
+        }
+        self.report_drops(&mut slot);
+    }
+
+    /// A drop is counted, then named on the next line that does arrive.
+    /// The report is written straight to the socket so it cannot recurse.
+    fn report_drops(&self, slot: &mut Option<UnixDatagram>) {
+        let n = self.dropped.swap(0, Ordering::Relaxed);
+        if n == 0 {
+            return;
+        }
+        let report = format!("<132>bmcd[{}]: {n} log lines dropped", std::process::id());
+        let sent = slot
+            .as_ref()
+            .is_some_and(|socket| socket.send(report.as_bytes()).is_ok());
+        if !sent {
+            self.dropped.fetch_add(n, Ordering::Relaxed);
         }
     }
 }
@@ -1732,7 +1761,7 @@ mod tests {
     }
 
     fn with_syslog(path: &Path, directive: &str, emit: impl FnOnce()) {
-        let sink = SyslogSink::open_at(path).expect("sink");
+        let sink = SyslogSink::open_at(path);
         let subscriber = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
                 .with_writer(sink)
@@ -1801,18 +1830,18 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_dev_log_skips_the_sink() {
-        assert!(SyslogSink::open_at(Path::new("/no/such/bmcd-dev-log")).is_none());
-        if !Path::new(SYSLOG_PATH).exists() {
-            assert!(SyslogSink::open().is_none());
-        }
+    fn a_missing_dev_log_is_not_an_error() {
+        let sink = SyslogSink::open_at(Path::new("/no/such/bmcd-dev-log"));
+        use tracing_subscriber::fmt::MakeWriter;
+        let mut writer = sink.make_writer_for(&syslog_meta("bmcd", tracing::Level::INFO));
+        writer.write_all(b"no-logger\n").expect("write");
     }
 
     #[test]
     fn the_sink_reconnects_after_the_logger_restarts() {
         let dir = tempfile::TempDir::with_prefix("bmcd-syslog-reconnect").expect("temp dir");
         let (path, first) = bind_log(&dir);
-        let sink = SyslogSink::open_at(&path).expect("sink");
+        let sink = SyslogSink::open_at(&path);
 
         {
             use tracing_subscriber::fmt::MakeWriter;
@@ -1852,18 +1881,40 @@ mod tests {
     fn a_full_socket_does_not_block() {
         let dir = tempfile::TempDir::with_prefix("bmcd-syslog-full").expect("temp dir");
         let (path, socket) = bind_log(&dir);
-        let sink = SyslogSink::open_at(&path).expect("sink");
+        let sink = SyslogSink::open_at(&path);
         let started = std::time::Instant::now();
-        for i in 0..8_000 {
+        let mut i = 0;
+        while sink.dropped.load(Ordering::Relaxed) == 0 && i < 50_000 {
             use tracing_subscriber::fmt::MakeWriter;
             let mut writer = sink.make_writer_for(&syslog_meta("bmcd", tracing::Level::INFO));
             let line = format!("fill-{i}-{}\n", "x".repeat(512));
             writer.write_all(line.as_bytes()).expect("write");
+            i += 1;
         }
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "a full log socket blocked the sender"
         );
+        assert!(
+            sink.dropped.load(Ordering::Relaxed) > 0,
+            "the socket never filled, so nothing was dropped"
+        );
+        // Drain what arrived, then the next line names the drops.
+        socket.set_nonblocking(true).expect("nonblocking");
+        let mut buf = [0u8; 2048];
+        while socket.recv(&mut buf).is_ok() {}
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut writer = sink.make_writer_for(&syslog_meta("bmcd", tracing::Level::INFO));
+            writer.write_all(b"after-full\n").expect("write");
+        }
+        let after = recv_line(&socket);
+        assert!(after.contains("after-full"), "{after}");
+        let report = recv_line(&socket);
+        assert!(report.contains("log lines dropped"), "{report}");
         drop(socket);
     }
 
