@@ -38,6 +38,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   answered 400, and the interface hid the Collector card. The check now
   creates `/run/rsyslog` and `/run/rsyslog.d` before it runs.
 
+### Added
+
 - **Switch diagnostics and port controls.** The API reports a minute of
   traffic per port and learned MAC addresses by VLAN. Earlier traffic stays
   visible across link changes and counter resets. Link speeds use
