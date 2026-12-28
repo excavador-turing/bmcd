@@ -24,6 +24,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A name typed at a failed login is escaped once.** A space was written
   as `\\s`, so `ro ot` appeared as `user=ro\\sot` instead of `user=ro\sot`.
 
+### Fixed
+
+- **The audit middleware caps a body before login.** A request with no
+  `Content-Length` can no longer fill RAM. `action` and `path` are escaped.
+  Refusals collapse with the action in the key. An added SSH key logs its
+  fingerprint, never the key. One `Audit` is shared by both workers.
+  A refused serial websocket handshake is logged.
+
 ## [2.58.0] — 2026-12-27
 
 ### Added

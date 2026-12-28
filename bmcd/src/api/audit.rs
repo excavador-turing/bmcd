@@ -24,10 +24,10 @@
 use crate::api::paths::ALIASES;
 use crate::authentication::authentication_context::{Actor, FactoryGate, LoginName};
 use crate::authentication::request_policy;
-use actix_web::body::MessageBody;
+use actix_web::body::{EitherBody, MessageBody};
 use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::http::{header, Method, StatusCode};
-use actix_web::{web, Error, HttpMessage, HttpRequest};
+use actix_web::{web, Error, HttpMessage, HttpRequest, HttpResponse};
 use futures::future::LocalBoxFuture;
 use futures::StreamExt;
 use std::collections::HashMap;
@@ -52,6 +52,11 @@ const VALUE_CAP: usize = 128;
 pub struct Audit {
     state: Arc<Mutex<AuditState>>,
 }
+
+/// Fingerprint of a key the add handler accepted. The middleware logs this,
+/// never the key itself.
+#[derive(Clone, Debug)]
+pub struct SshFingerprint(pub String);
 
 #[derive(Default)]
 struct AuditState {
@@ -163,13 +168,13 @@ fn format_line(
 ) -> String {
     format!(
         "action={} value={} user={} peer={} result={} method={} path={} error={}",
-        empty_dash(action),
+        escape(empty_dash(action)),
         empty_dash(value),
         empty_dash(user),
         empty_dash(peer),
         empty_dash(result),
         empty_dash(method),
-        empty_dash(path),
+        escape(empty_dash(path)),
         empty_dash(error),
     )
 }
@@ -300,6 +305,9 @@ fn action_of(method: &Method, path: &str, query: &str) -> String {
     if path == "/api/bmc/serial/status" {
         return "serial_status".to_string();
     }
+    if path == "/api/bmc/syslog" {
+        return "syslog".to_string();
+    }
     if let Some(rest) = path.strip_prefix("/api/bmc") {
         if rest.is_empty() || rest == "/" {
             if let Ok(params) = web::Query::<HashMap<String, String>>::from_query(query) {
@@ -352,6 +360,7 @@ fn allowlist(action: &str) -> &'static [&'static str] {
         "ssh_key_remove" => &["fingerprint"],
         "storage_repair" => &["confirm"],
         "firmware_install" => &["version", "source"],
+        "syslog" => &["host", "port", "protocol"],
         _ => &[],
     }
 }
@@ -458,7 +467,7 @@ where
     S::Future: 'static,
     B: MessageBody + 'static,
 {
-    type Response = ServiceResponse<B>;
+    type Response = ServiceResponse<EitherBody<B>>;
     type Error = Error;
     type InitError = ();
     type Transform = AuditMiddleware<S>;
@@ -483,7 +492,7 @@ where
     S::Future: 'static,
     B: MessageBody + 'static,
 {
-    type Response = ServiceResponse<B>;
+    type Response = ServiceResponse<EitherBody<B>>;
     type Error = Error;
     type Future = LocalBoxFuture<'static, Result<Self::Response, Self::Error>>;
 
@@ -504,7 +513,17 @@ where
                 .to_string();
 
             let body = if should_buffer(&method, &path, request.headers()) {
-                buffer_payload(&mut request).await
+                match buffer_payload(&mut request).await {
+                    Ok(body) => body,
+                    Err(BufferError::TooLarge) => {
+                        return Ok(request
+                            .into_response(
+                                HttpResponse::PayloadTooLarge().body("the request is too large"),
+                            )
+                            .map_into_right_body());
+                    }
+                    Err(BufferError::Read(err)) => return Err(err),
+                }
             } else {
                 None
             };
@@ -520,31 +539,39 @@ where
                 &content_type,
                 response.status(),
             );
-            Ok(response)
+            Ok(response.map_into_left_body())
         })
     }
 }
 
-async fn buffer_payload(request: &mut ServiceRequest) -> Option<Vec<u8>> {
+enum BufferError {
+    TooLarge,
+    Read(Error),
+}
+
+async fn buffer_payload(request: &mut ServiceRequest) -> Result<Option<Vec<u8>>, BufferError> {
     let mut payload = request.take_payload();
     let mut buf = Vec::new();
-    let mut overflow = false;
     while let Some(chunk) = payload.next().await {
-        let Ok(chunk) = chunk else {
-            request.set_payload(bytes::Bytes::from(buf).into());
-            return None;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                // Give the handler the error, not the bytes that arrived.
+                request.set_payload(bytes::Bytes::new().into());
+                return Err(BufferError::Read(err.into()));
+            }
         };
-        if !overflow && buf.len().saturating_add(chunk.len()) > BODY_CAP {
-            overflow = true;
+        if buf.len().saturating_add(chunk.len()) > BODY_CAP {
+            // Stop at the cap. Do not keep the body, and do not pass a
+            // truncated body to the handler.
+            buf.clear();
+            request.set_payload(bytes::Bytes::new().into());
+            return Err(BufferError::TooLarge);
         }
         buf.extend_from_slice(&chunk);
     }
     request.set_payload(bytes::Bytes::from(buf.clone()).into());
-    if overflow {
-        None
-    } else {
-        Some(buf)
-    }
+    Ok(Some(buf))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,10 +585,6 @@ fn observe(
     content_type: &str,
     status: StatusCode,
 ) {
-    if path == "/api/bmc/serial/ws" {
-        return;
-    }
-
     let factory = request.extensions().get::<FactoryGate>().is_some();
     let mutating = is_mutating(method)
         || request_policy::is_get_state_change(path, query)
@@ -616,6 +639,11 @@ fn observe(
     let action = action_of(method, path, query);
     let params = params_from(query, body, content_type);
     let mut value = value_of(&action, path, &params);
+    if action == "ssh_key_add" {
+        if let Some(SshFingerprint(fingerprint)) = request.extensions().get::<SshFingerprint>() {
+            value = format!("fingerprint={}", escape(fingerprint));
+        }
+    }
     let user = identity(request);
     let peer = peer_of(request);
     let (result, error) = if success(status) {
@@ -657,7 +685,7 @@ fn observe(
         let key = if action == "login" {
             format!("login|{peer}|{}", status.as_u16())
         } else {
-            format!("{peer}|{user}|{}", status.as_u16())
+            format!("{peer}|{user}|{}|{action}", status.as_u16())
         };
         emit_collapsed(state, CollapseKind::Refusal, &key, line);
         return;
@@ -782,7 +810,7 @@ mod tests {
     use super::*;
     use crate::authentication::factory_password::{FactoryPassword, FACTORY_PASSWORD};
     use crate::authentication::linux_authenticator::LinuxAuthenticator;
-    use actix_web::test::{call_service, init_service, TestRequest};
+    use actix_web::test::{call_service, init_service, try_call_service, TestRequest};
     use actix_web::{App, HttpResponse};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
@@ -839,8 +867,19 @@ mod tests {
         Response = actix_web::dev::ServiceResponse<impl MessageBody>,
         Error = Error,
     > {
+        app_with_audit(auth, Audit::new()).await
+    }
+
+    async fn app_with_audit(
+        auth: LinuxAuthenticator,
+        audit: Audit,
+    ) -> impl actix_web::dev::Service<
+        actix_http::Request,
+        Response = actix_web::dev::ServiceResponse<impl MessageBody>,
+        Error = Error,
+    > {
         init_service(
-            App::new().wrap(auth).wrap(Audit::new()).service(
+            App::new().wrap(auth).wrap(audit).service(
                 web::scope("/api/bmc")
                     .route(
                         "/logout",
@@ -849,6 +888,27 @@ mod tests {
                     .route(
                         "/access/password",
                         web::post().to(|| async { HttpResponse::NoContent().finish() }),
+                    )
+                    .route(
+                        "/access/ssh-keys",
+                        web::post().to(|request: HttpRequest| async move {
+                            request.extensions_mut().insert(SshFingerprint(
+                                crate::app::ssh_keys::tests::ED25519_FP.to_string(),
+                            ));
+                            HttpResponse::Created().finish()
+                        }),
+                    )
+                    .route(
+                        "/serial/ws",
+                        web::get().to(|| async { HttpResponse::Unauthorized().finish() }),
+                    )
+                    .route(
+                        "/syslog",
+                        web::put().to(|| async { HttpResponse::Ok().finish() }),
+                    )
+                    .route(
+                        "/firmware",
+                        web::post().to(|| async { HttpResponse::Forbidden().finish() }),
                     )
                     .route(
                         "/power",
@@ -1396,5 +1456,234 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2, "{log}");
         assert!(lines.iter().all(|l| l.contains("value=node1=0")), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn an_oversized_body_without_content_length_is_not_kept() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let token = login_token(&app, "a-long-enough-password").await;
+
+        let mut request = TestRequest::post()
+            .uri("/api/bmc/power")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(vec![b'x'; BODY_CAP + 8])
+            .to_request();
+        request.headers_mut().remove(header::CONTENT_LENGTH);
+        let response = call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[actix_web::test]
+    async fn a_legacy_type_is_escaped_on_the_audit_line() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        let request = TestRequest::post()
+            .uri("/api/bmc?opt=set&type=x%20user%3Droot%20result%3Dok")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .to_request();
+        let response = call_service(&app, request).await;
+        assert!(response.status().is_client_error(), "{}", response.status());
+
+        let log = log_of(&captured);
+        assert!(
+            log.contains("action=x\\suser\\=root\\sresult\\=ok"),
+            "{log}"
+        );
+        assert!(!log.contains("action=x user=root result=ok"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn refusals_of_different_actions_do_not_collapse() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let token = login_token(&app, "a-long-enough-password").await;
+
+        for uri in ["/api/bmc/power", "/api/bmc/firmware"] {
+            let request = TestRequest::post()
+                .uri(uri)
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .to_request();
+            let _ = call_service(&app, request).await;
+        }
+
+        // power without a body may succeed in this stub; firmware is refused.
+        // Drive two refused actions through the legacy form instead.
+        let (captured, _guard) = capture();
+        for ty in ["power", "firmware_install"] {
+            let request = TestRequest::get()
+                .uri(&format!("/api/bmc?opt=set&type={ty}"))
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .to_request();
+            let response = call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let log = log_of(&captured);
+        assert!(log.contains("action=power"), "{log}");
+        assert!(log.contains("action=firmware_install"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn adding_an_ssh_key_logs_the_fingerprint_and_not_the_key() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+        let token = login_token(&app, "a-long-enough-password").await;
+
+        let request = TestRequest::post()
+            .uri("/api/bmc/access/ssh-keys")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(format!(
+                r#"{{"key":"{}"}}"#,
+                crate::app::ssh_keys::tests::ED25519_KEY
+            ))
+            .to_request();
+        let response = call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let log = log_of(&captured);
+        assert!(log.contains("action=ssh_key_add"), "{log}");
+        assert!(
+            log.contains(&format!(
+                "value=fingerprint={}",
+                crate::app::ssh_keys::tests::ED25519_FP
+            )),
+            "{log}"
+        );
+        assert!(
+            !log.contains(crate::app::ssh_keys::tests::ED25519_KEY),
+            "{log}"
+        );
+    }
+
+    #[actix_web::test]
+    async fn a_shared_audit_logs_the_factory_gate_once() {
+        let dir = tempfile::TempDir::with_prefix("audit-shared").unwrap();
+        let shadow = shadow(dir.path(), FACTORY_PASSWORD);
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of(FACTORY_PASSWORD))],
+            &shadow,
+        );
+        let audit = Audit::new();
+        let first = app_with_audit(auth.clone(), audit.clone()).await;
+        let second = app_with_audit(auth, audit).await;
+        let (captured, _guard) = capture();
+
+        let login = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .set_json(serde_json::json!({
+                "username": "root",
+                "password": FACTORY_PASSWORD
+            }))
+            .to_request();
+        let response = call_service(&first, login).await;
+        let token = response
+            .headers()
+            .get("X-Auth-Token")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let power = TestRequest::post()
+            .uri("/api/bmc/power")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_request();
+        assert_eq!(
+            call_service(&first, power).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let power = TestRequest::post()
+            .uri("/api/bmc/power")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_request();
+        assert_eq!(
+            call_service(&second, power).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let log = log_of(&captured);
+        let gate: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("error=factory_password"))
+            .collect();
+        assert_eq!(gate.len(), 1, "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_refused_websocket_handshake_is_logged() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        let request = TestRequest::get()
+            .uri("/api/bmc/serial/ws")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .to_request();
+        let response = call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let log = log_of(&captured);
+        assert!(log.contains("path=/api/bmc/serial/ws"), "{log}");
+        assert!(log.contains("result=401"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_body_read_error_is_not_handed_on_as_bytes() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let token = login_token(&app, "a-long-enough-password").await;
+
+        let stream = futures::stream::iter(vec![
+            Ok(bytes::Bytes::from_static(br#"{"node1":"#)),
+            Err(actix_web::error::PayloadError::Incomplete(None)),
+        ]);
+        let request = TestRequest::post()
+            .uri("/api/bmc/power")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .insert_header(("Content-Type", "application/json"))
+            .to_request();
+        let payload: std::pin::Pin<
+            Box<
+                dyn futures::Stream<Item = Result<bytes::Bytes, actix_web::error::PayloadError>>
+                    + 'static,
+            >,
+        > = Box::pin(stream);
+        let (request, _) = request.replace_payload(payload.into());
+        let result = try_call_service(&app, request).await;
+        assert!(
+            result.is_err(),
+            "a body read error was handed on as the bytes that arrived"
+        );
     }
 }

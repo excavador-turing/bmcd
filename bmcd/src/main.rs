@@ -250,6 +250,9 @@ async fn main() -> anyhow::Result<()> {
     let port_80_acme = acme.clone();
     let metrics_host = config.host.clone();
     let metrics_port = config.metrics_port;
+    // One Audit for the daemon. Creating it inside the App factory gave
+    // each of the two workers its own "once per boot" flag.
+    let audit = crate::api::audit::Audit::new();
 
     let run_server = Server::build()
         .workers(2)
@@ -261,7 +264,7 @@ async fn main() -> anyhow::Result<()> {
                         // authentication so login, logout and every refusal
                         // are seen after they are answered.
                         .wrap(authentication.clone())
-                        .wrap(crate::api::audit::Audit::new())
+                        .wrap(audit.clone())
                         .app_data(bmc.clone())
                         .app_data(streaming_data_service.clone())
                         .app_data(serial_service.clone())

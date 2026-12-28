@@ -30,7 +30,7 @@ use crate::app::ssh_keys::{
 };
 use actix_web::error::JsonPayloadError;
 use actix_web::http::StatusCode;
-use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
+use actix_web::{web, HttpMessage, HttpRequest, HttpResponse, ResponseError};
 use serde::Deserialize;
 
 /// A request holds one key line or one fingerprint.
@@ -119,12 +119,18 @@ async fn list(store: web::Data<AuthorizedKeys>) -> Result<HttpResponse, LegacyRe
 }
 
 async fn add(
+    request: HttpRequest,
     store: web::Data<AuthorizedKeys>,
     body: web::Json<AddKey>,
 ) -> Result<HttpResponse, LegacyResponse> {
     let new = NewKey::parse(&body.key)
         .map_err(|error: KeyError| LegacyResponse::bad_request(error.to_string()))?;
     let added = blocking(move || add_key(&store, new)).await?;
+    request
+        .extensions_mut()
+        .insert(crate::api::audit::SshFingerprint(
+            added.key.fingerprint.clone(),
+        ));
     let status = if added.added {
         StatusCode::CREATED
     } else {
