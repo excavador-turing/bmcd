@@ -421,11 +421,6 @@ async fn set_password(
             // password, and the API text says so.
             auth.password_change_succeeded(&guesser, &body.username)
                 .await;
-            tracing::info!(
-                "password changed for {} by {}",
-                body.username,
-                actor_of(&request).name
-            );
             Ok(HttpResponse::NoContent().finish())
         }
         Ok(Ok(output)) => {
@@ -445,7 +440,6 @@ async fn set_password(
 }
 
 async fn put_client_ca(
-    request: HttpRequest,
     tls: web::Data<config::Tls>,
     body: web::Json<ClientCaUpload>,
 ) -> Result<HttpResponse, LegacyResponse> {
@@ -506,12 +500,6 @@ async fn put_client_ca(
         })?;
     }
 
-    tracing::info!(
-        "client CA replaced by {} ({} certificate(s))",
-        actor_of(&request).name,
-        chain.len()
-    );
-
     // Reload, not reboot. The TLS acceptor is built once at startup, so the
     // new anchor only takes effect on a fresh listener -- and the answer has
     // to be sent before the daemon goes, or the caller sees a dropped
@@ -545,8 +533,6 @@ async fn delete_client_ca(
 
     config::remove_client_ca()
         .map_err(|e| LegacyResponse::from(anyhow::anyhow!("could not remove the CA: {e}")))?;
-
-    tracing::info!("client CA removed by {}", actor_of(&request).name);
 
     Ok(HttpResponse::Accepted().json(serde_json::json!({
         "reload_required": true,

@@ -21,6 +21,7 @@
 //! on the allowlist; anything else is `changed`. Password, certificate,
 //! client CA, backup, config import and uart command text never log a value.
 
+use crate::api::audit_value::AuditValue;
 use crate::api::paths::ALIASES;
 use crate::authentication::authentication_context::{Actor, FactoryGate, LoginName};
 use crate::authentication::request_policy;
@@ -34,10 +35,13 @@ use std::collections::HashMap;
 use std::future::{ready, Ready};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// How long a collapsed refusal or uart burst is held before the count line.
 const COLLAPSE_WINDOW: Duration = Duration::from_secs(60);
+/// How often the counts that are due are written when nothing else happens.
+const FLUSH_EVERY: Duration = Duration::from_secs(5);
 /// How many collapse keys are kept. A flood of distinct peers cannot grow
 /// this without bound.
 const COLLAPSE_CAP: usize = 256;
@@ -75,6 +79,23 @@ struct Collapse {
 impl Audit {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Writes the counts that are due. Without it, a burst that is followed
+    /// by silence would keep its count until the next request. The task ends
+    /// with the last `Audit`.
+    pub fn flush_in_background(&self) {
+        let state = Arc::downgrade(&self.state);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(FLUSH_EVERY);
+            loop {
+                tick.tick().await;
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                flush_due(&mut state.lock().expect("audit state"), Instant::now());
+            }
+        });
     }
 }
 
@@ -155,6 +176,8 @@ fn write_error(line: &str) {
     tracing::error!(target: "error", "{line}");
 }
 
+/// The only place that escapes the fields of an audit line. `value` is a list
+/// of `key=value` pairs, and each of its values is escaped by its writer.
 #[allow(clippy::too_many_arguments)]
 fn format_line(
     action: &str,
@@ -170,8 +193,8 @@ fn format_line(
         "action={} value={} user={} peer={} result={} method={} path={} error={}",
         escape(empty_dash(action)),
         empty_dash(value),
-        empty_dash(user),
-        empty_dash(peer),
+        escape(empty_dash(user)),
+        escape(empty_dash(peer)),
         empty_dash(result),
         empty_dash(method),
         escape(empty_dash(path)),
@@ -218,8 +241,20 @@ fn is_mutating(method: &Method) -> bool {
     )
 }
 
+/// A `POST` that only reads: the document is in the body, or the web page
+/// asks again every few seconds. The cross-site check still treats these as
+/// a state change (`request_policy::is_state_change`).
+fn is_read_only_post(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/bmc/serial/status"
+            | "/api/bmc/network/switch/validate"
+            | "/api/bmc/network/address/validate"
+    )
+}
+
 fn should_buffer(method: &Method, path: &str, headers: &header::HeaderMap) -> bool {
-    if !is_mutating(method) {
+    if !is_mutating(method) || is_read_only_post(path) {
         return false;
     }
     if path.contains("/upload/") {
@@ -266,6 +301,16 @@ fn action_of(method: &Method, path: &str, query: &str) -> String {
     }
     if path == "/api/bmc/tls/certificate" {
         return "certificate".to_string();
+    }
+    if path == "/api/bmc/tls/acme" {
+        return if *method == Method::DELETE {
+            "acme_off".to_string()
+        } else {
+            "acme_set".to_string()
+        };
+    }
+    if path == "/api/bmc/tls/acme/renew" {
+        return "acme_renew".to_string();
     }
     if path == "/api/bmc/access/ssh-keys" {
         return if *method == Method::DELETE {
@@ -338,61 +383,51 @@ fn collapse_action(action: &str) -> &str {
 }
 
 fn known_action(action: &str) -> bool {
-    matches!(
-        action,
-        "login"
-            | "logout"
-            | "backup"
-            | "password"
-            | "client_ca"
-            | "certificate"
-            | "ssh_key_add"
-            | "ssh_key_remove"
-            | "storage_repair"
-            | "switch"
-            | "switch_confirm"
-            | "switch_revert"
-            | "address"
-            | "address_confirm"
-            | "address_revert"
-            | "upload"
-            | "upload_cancel"
-            | "serial_status"
-            | "syslog"
-            | "legacy"
-            | "about"
-            | "health"
-            | "thermal"
-            | "cooling"
-            | "network"
-            | "power"
-            | "node_info"
-            | "nodeinfo"
-            | "usb"
-            | "sdcard"
-            | "sdcard_files"
-            | "info"
-            | "firmware_slots"
-            | "firmware_sources"
-            | "firmware_available"
-            | "update_check"
-            | "hostname"
-            | "ntp"
-            | "config"
-            | "reset"
-            | "reboot"
-            | "reload"
-            | "usb_node1"
-            | "usb_boot"
-            | "clear_usb_boot"
-            | "node_to_msd"
-            | "firmware_install"
-            | "firmware_unstage"
-            | "firmware"
-            | "flash"
-            | "uart"
-            | "other"
-    )
+    ALIASES.iter().any(|alias| alias.ty == action)
+        || matches!(
+            action,
+            "login"
+                | "logout"
+                | "backup"
+                | "password"
+                | "client_ca"
+                | "certificate"
+                | "acme_set"
+                | "acme_off"
+                | "acme_renew"
+                | "ssh_key_add"
+                | "ssh_key_remove"
+                | "storage_repair"
+                | "switch"
+                | "switch_confirm"
+                | "switch_revert"
+                | "network_switch_qos"
+                | "address"
+                | "address_confirm"
+                | "address_revert"
+                | "upload"
+                | "upload_cancel"
+                | "serial_ws"
+                | "syslog"
+                | "legacy"
+                | "nodeinfo"
+                | "firmware"
+                | "flash"
+                | "uart"
+        )
+}
+
+/// The node of a uart line, for the collapse key. The API counts from 0. The
+/// text of the request is never the key.
+fn uart_node(params: &HashMap<String, String>) -> &'static str {
+    let node = params.get("node").and_then(|node| node.parse::<i32>().ok());
+    match node {
+        Some(0) => "0",
+        Some(1) => "1",
+        Some(2) => "2",
+        Some(3) => "3",
+        _ => "other",
+    }
 }
 
 fn never_logs_value(action: &str) -> bool {
@@ -424,7 +459,7 @@ fn allowlist(action: &str) -> &'static [&'static str] {
         "usb" => &["node", "mode"],
         "usb_node1" => &["alternative_port"],
         "hostname" => &["name"],
-        "cooling" => &["step"],
+        "cooling" => &["device", "speed", "mode"],
         "ssh_key_remove" => &["fingerprint"],
         "storage_repair" => &["confirm"],
         "firmware_install" => &["version", "source"],
@@ -676,7 +711,7 @@ fn observe(
     status: StatusCode,
 ) {
     let factory = request.extensions().get::<FactoryGate>().is_some();
-    let mutating = is_mutating(method)
+    let mutating = (is_mutating(method) && !is_read_only_post(path))
         || request_policy::is_get_state_change(path, query)
         || (path == "/api/bmc/serial/ws");
 
@@ -710,7 +745,7 @@ fn observe(
             let line = format!(
                 "method={} path={} status={} user={} peer={} error={}",
                 method.as_str(),
-                path,
+                escape(path),
                 status.as_u16(),
                 escape(&user),
                 escape(&peer),
@@ -734,6 +769,15 @@ fn observe(
             value = format!("fingerprint={}", escape(fingerprint));
         }
     }
+    if !never_logs_value(&action) {
+        if let Some(AuditValue(pairs)) = request.extensions().get::<AuditValue>() {
+            value = pairs
+                .iter()
+                .map(|(key, value)| format!("{key}={}", escape(value)))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+    }
     let user = identity(request);
     let peer = peer_of(request);
     let (result, error) = if success(status) {
@@ -742,35 +786,19 @@ fn observe(
         (status.as_u16().to_string(), reason_of(status, false))
     };
 
-    if action == "uart" {
-        value = "-".to_string();
-        let node = params.get("node").map(String::as_str).unwrap_or("-");
-        let key = format!("{user}|{node}");
-        let line = format_line(
-            &action,
-            &value,
-            &escape(&user),
-            &escape(&peer),
-            &result,
-            method.as_str(),
-            path,
-            error,
-        );
-        emit_uart(state, &key, line);
-        return;
-    }
-
     let line = format_line(
         &action,
         &value,
-        &escape(&user),
-        &escape(&peer),
+        &user,
+        &peer,
         &result,
         method.as_str(),
         path,
         error,
     );
 
+    // Refusals first, whatever the action: a caller without a login must not
+    // reach a key that holds text from the request.
     if !success(status) {
         let key = if action == "login" {
             format!("login|{peer}|{}", status.as_u16())
@@ -785,6 +813,17 @@ fn observe(
         return;
     }
 
+    // `record_console` writes the line of an opened console.
+    if path == "/api/bmc/serial/ws" {
+        return;
+    }
+
+    if action == "uart" {
+        let key = format!("{peer}|{user}|{}", uart_node(&params));
+        emit_uart(state, &key, line);
+        return;
+    }
+
     write_audit(&line);
 }
 
@@ -793,7 +832,7 @@ fn identity(request: &HttpRequest) -> String {
         return actor.to_string();
     }
     if let Some(LoginName(name)) = request.extensions().get::<LoginName>() {
-        // The line escapes the name once, with every other field.
+        // `format_line` escapes the name, with every other field.
         return name.clone();
     }
     "unattributed".to_string()
@@ -1020,6 +1059,12 @@ mod tests {
                         "/syslog",
                         web::put().to(|| async { HttpResponse::Ok().finish() }),
                     )
+                    .route("/serial/status", web::post().to(HttpResponse::Ok))
+                    .route("/network/switch/validate", web::post().to(HttpResponse::Ok))
+                    .route(
+                        "/network/address/validate",
+                        web::post().to(HttpResponse::Ok),
+                    )
                     .route(
                         "/firmware",
                         web::post().to(|| async { HttpResponse::Forbidden().finish() }),
@@ -1136,6 +1181,132 @@ mod tests {
         assert_eq!(collapse_action("power"), "power");
         assert_eq!(collapse_action("a1"), "other");
         assert_eq!(collapse_action("x user=root result=ok"), "other");
+    }
+
+    #[test]
+    fn a_route_of_its_own_is_a_known_action() {
+        for (method, path) in [
+            (Method::PUT, "/api/bmc/tls/acme"),
+            (Method::DELETE, "/api/bmc/tls/acme"),
+            (Method::POST, "/api/bmc/tls/acme/renew"),
+            (Method::POST, "/api/bmc/network/switch/qos"),
+            (Method::GET, "/api/bmc/serial/ws"),
+            (Method::PUT, "/api/bmc/syslog"),
+        ] {
+            let action = action_of(&method, path, "");
+            assert!(known_action(&action), "{method} {path}: {action}");
+        }
+        for alias in ALIASES {
+            assert!(known_action(alias.ty), "{}", alias.ty);
+        }
+    }
+
+    #[test]
+    fn a_fan_change_names_the_device_and_the_speed() {
+        let mut params = HashMap::new();
+        params.insert("device".into(), "system fan".into());
+        params.insert("speed".into(), "3".into());
+        assert_eq!(
+            value_of("cooling", "/api/bmc/cooling", &params),
+            "device=system\\sfan,speed=3"
+        );
+    }
+
+    #[test]
+    fn a_name_from_a_proxy_cannot_add_fields() {
+        let line = format_line(
+            "console_open",
+            "node=1",
+            "ada result=ok user=root (mtls)",
+            "192.0.2.8",
+            "ok",
+            "-",
+            "/api/bmc/serial/ws",
+            "-",
+        );
+        assert_eq!(line.matches(" user=").count(), 1, "{line}");
+        assert_eq!(line.matches(" result=").count(), 1, "{line}");
+        assert!(
+            line.contains("user=ada\\sresult\\=ok\\suser\\=root\\s(mtls)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_uart_key_never_holds_text_from_the_request() {
+        let node = |text: &str| uart_node(&HashMap::from([("node".into(), text.into())]));
+        assert_eq!(node("0"), "0");
+        assert_eq!(node("3"), "3");
+        for odd in ["4", "-1", "256", "a1", "0 user=root", ""] {
+            assert_eq!(node(odd), "other", "{odd:?}");
+        }
+        assert_eq!(uart_node(&HashMap::new()), "other");
+    }
+
+    /// A burst that is followed by silence still writes its count.
+    #[tokio::test(start_paused = true)]
+    async fn a_count_is_written_without_another_request() {
+        let (captured, _guard) = capture();
+        let audit = Audit::new();
+        audit.flush_in_background();
+        for _ in 0..3 {
+            emit_collapsed(
+                &audit.state,
+                CollapseKind::Refusal,
+                "key",
+                "action=power".into(),
+            );
+        }
+        tokio::time::sleep(COLLAPSE_WINDOW - Duration::from_secs(1)).await;
+        assert!(!log_of(&captured).contains("count="));
+        tokio::time::sleep(FLUSH_EVERY + Duration::from_secs(1)).await;
+        let log = log_of(&captured);
+        assert_eq!(log.matches("count=2").count(), 1, "{log}");
+    }
+
+    #[actix_web::test]
+    async fn made_up_uart_nodes_without_a_login_are_one_line() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+        for i in 0..20 {
+            let request = TestRequest::post()
+                .uri(&format!("/api/bmc?opt=set&type=uart&node=a{i}&cmd=x"))
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .to_request();
+            let response = call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let log = log_of(&captured);
+        assert_eq!(log.matches("action=uart").count(), 1, "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_post_that_only_reads_leaves_no_line() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let token = login_token(&app, "a-long-enough-password").await;
+        let (captured, _guard) = capture();
+        for path in [
+            "/api/bmc/serial/status",
+            "/api/bmc/network/switch/validate",
+            "/api/bmc/network/address/validate",
+        ] {
+            let request = TestRequest::post()
+                .uri(path)
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .to_request();
+            let response = call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+        assert!(!log_of(&captured).contains("action="));
     }
 
     #[test]

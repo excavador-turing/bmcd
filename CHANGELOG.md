@@ -20,12 +20,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   import never log a value. The factory-password gate is logged once
   per boot. Failed reads write one error line. Front-panel power and
   reset, an automatic revert of an unconfirmed change, and opening or
-  closing a serial console are audited too.
+  closing a serial console are audited too. So are the ACME changes, with
+  the directory URL and the names that were asked for.
 - **A name typed at a failed login is escaped once.** A space was written
   as `\\s`, so `ro ot` appeared as `user=ro\\sot` instead of `user=ro\sot`.
 
 ### Fixed
 
+- **A caller without a login cannot fill the log with `type=uart`.** A
+  refusal is joined with the others before anything else, and the node in
+  the key is one of the four or `other`.
+- **A `POST` that only reads writes no audit line**: `/serial/status`, which
+  the web page asks for every few seconds, and the two `validate` calls.
+- **The count of a burst is written when the burst is over**, not at the next
+  request.
+- **A user name from a proxy cannot add fields to a line.** Every field is
+  escaped in one place.
+- **One line for one change.** The separate lines for a password, a client CA
+  and a removed certificate are gone, and so is the warning for each request
+  that the factory-password gate refuses. The line for an installed
+  certificate stays, because it names the subject and the expiry date.
+- **A refused cross-site or percent-encoded request is a debug message**
+  beside its audit line, which is joined.
+- **A fan change names the fan and the speed.**
 - **The audit middleware caps a body before login.** A request with no
   `Content-Length` can no longer fill RAM. `action` and `path` are escaped.
   Refusals collapse with the action in the key. An added SSH key logs its

@@ -253,6 +253,7 @@ async fn main() -> anyhow::Result<()> {
     // One Audit for the daemon. Creating it inside the App factory gave
     // each of the two workers its own "once per boot" flag.
     let audit = crate::api::audit::Audit::new();
+    audit.flush_in_background();
 
     let run_server = Server::build()
         .workers(2)

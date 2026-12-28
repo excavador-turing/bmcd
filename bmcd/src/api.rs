@@ -15,6 +15,7 @@ pub mod access;
 pub mod acme;
 pub mod address;
 pub mod audit;
+pub mod audit_value;
 pub mod into_legacy_response;
 pub mod legacy;
 pub mod metrics;

@@ -45,11 +45,10 @@
 
 use crate::api::into_legacy_response::LegacyResponse;
 use crate::app::acme::service::AcmeService;
-use crate::authentication::authentication_context::{actor_label, Actor};
 use crate::config;
 use crate::tls_store::{Served, ServedCertificate, Source};
 use crate::utils::write_durably_with_mode;
-use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
+use actix_web::{web, HttpResponse};
 use openssl::pkey::{PKey, Private};
 use openssl::x509::X509;
 use serde::{Deserialize, Serialize};
@@ -105,10 +104,6 @@ struct CertificateUpload {
     certificate: String,
     /// Its private key, PEM. Never logged, never echoed back.
     private_key: String,
-}
-
-fn actor_name(request: &HttpRequest) -> String {
-    actor_label(request.extensions().get::<Actor>())
 }
 
 fn name_to_string(name: &openssl::x509::X509NameRef) -> String {
@@ -415,7 +410,6 @@ pub(crate) async fn check_certificate(
 }
 
 async fn put_certificate(
-    request: HttpRequest,
     tls: web::Data<config::Tls>,
     store: web::Data<ServedCertificate>,
     acme: web::Data<AcmeService>,
@@ -457,17 +451,14 @@ async fn put_certificate(
     .ok_or_else(owned_by_acme)??;
 
     // The subject and the expiry, because those are what an operator checks
-    // afterwards. Never the key, and never the certificate body.
-    tracing::info!(
-        "certificate installed by {}: {subject}, valid until {not_after}",
-        actor_name(&request)
-    );
+    // afterwards. Never the key, and never the certificate body. Who did it
+    // is on the audit line.
+    tracing::info!("now serving the certificate {subject}, valid until {not_after}");
 
     Ok(HttpResponse::Ok().json(describe(&store.current())))
 }
 
 async fn delete_certificate(
-    request: HttpRequest,
     tls: web::Data<config::Tls>,
     store: web::Data<ServedCertificate>,
     acme: web::Data<AcmeService>,
@@ -475,11 +466,6 @@ async fn delete_certificate(
     // ACME would only ask for another one, so it is switched off first.
     acme.unless_enabled(|| remove_installed(&tls, &store))
         .ok_or_else(owned_by_acme)??;
-
-    tracing::info!(
-        "installed certificate removed by {}; the board issued its own",
-        actor_name(&request)
-    );
 
     Ok(HttpResponse::Ok().json(describe(&store.current())))
 }

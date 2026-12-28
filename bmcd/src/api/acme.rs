@@ -15,16 +15,15 @@
 //! `/api/bmc/tls/acme`: the board's own certificate from a private CA.
 //!
 //! Like the certificate beside it, a JSON body and not the legacy query
-//! string, because the EAB key is a secret. The changes write an audit line.
+//! string, because the EAB key is a secret. The audit middleware logs the changes.
 //! Nothing that was sent is repeated in a refusal of a malformed body.
 //!
 //! Who may call them is decided by the authentication middleware. They are
 //! not among the calls a board on its factory password answers.
 
+use crate::api::audit_value::AuditValue;
 use crate::api::into_legacy_response::LegacyResponse;
-use crate::app::acme::order::clean;
 use crate::app::acme::service::{AcmeService, Change, EabChange, Refusal};
-use crate::authentication::authentication_context::{actor_label, Actor};
 use actix_web::error::JsonPayloadError;
 use actix_web::http::StatusCode;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse, ResponseError};
@@ -95,32 +94,9 @@ fn refused(refusal: Refusal) -> LegacyResponse {
     LegacyResponse::Error(status, refusal.to_string().into())
 }
 
-/// The audit line: what goes to the system log as well (see `main.rs`).
-fn audit(request: &HttpRequest, action: &str, asked: &str, outcome: &Result<(), Refusal>) {
-    let actor = actor_label(request.extensions().get::<Actor>());
-    let peer = request
-        .connection_info()
-        .peer_addr()
-        .unwrap_or_default()
-        .to_string();
-    let outcome = match outcome {
-        Ok(()) => "done".to_string(),
-        Err(refusal) => refusal.to_string(),
-    };
-    tracing::info!(
-        target: "audit",
-        action,
-        actor,
-        peer,
-        asked,
-        outcome,
-        "{action} by {actor} from {peer}:{asked} {outcome}"
-    );
-}
-
-/// What a PUT asked for, for its audit line. No secret: not the EAB key, and
-/// not a password or a query in the URL.
-fn describe(settings: &Settings) -> String {
+/// What a PUT asked for, for the audit line that the middleware writes. No
+/// secret: not the EAB key, and not a password or a query in the URL.
+fn describe(settings: &Settings) -> AuditValue {
     let url = match reqwest::Url::parse(&settings.directory_url) {
         Ok(mut url) => {
             // Fails only for a URL that can have no user.
@@ -131,11 +107,11 @@ fn describe(settings: &Settings) -> String {
         }
         Err(_) => "(not a URL)".to_string(),
     };
-    clean(&format!(
-        " directory_url={url} names=[{}] replace_installed={}",
-        settings.names.join(", "),
-        settings.replace_installed
-    ))
+    AuditValue(vec![
+        ("directory_url", url),
+        ("names", settings.names.join("+")),
+        ("replace_installed", settings.replace_installed.to_string()),
+    ])
 }
 
 async fn get(service: web::Data<AcmeService>) -> HttpResponse {
@@ -148,7 +124,7 @@ async fn put(
     body: web::Json<Settings>,
 ) -> Result<HttpResponse, LegacyResponse> {
     let body = body.into_inner();
-    let asked = describe(&body);
+    request.extensions_mut().insert(describe(&body));
     let change = Change {
         directory_url: body.directory_url,
         ca_bundle: body.ca_bundle,
@@ -163,29 +139,17 @@ async fn put(
         },
         replace_installed: body.replace_installed,
     };
-    let outcome = service.configure(change);
-    audit(&request, "acme_set", &asked, &outcome);
-    outcome.map_err(refused)?;
+    service.configure(change).map_err(refused)?;
     Ok(HttpResponse::Accepted().json(service.view()))
 }
 
-async fn delete(
-    request: HttpRequest,
-    service: web::Data<AcmeService>,
-) -> Result<HttpResponse, LegacyResponse> {
-    let outcome = service.disable();
-    audit(&request, "acme_off", "", &outcome);
-    outcome.map_err(refused)?;
+async fn delete(service: web::Data<AcmeService>) -> Result<HttpResponse, LegacyResponse> {
+    service.disable().map_err(refused)?;
     Ok(HttpResponse::Ok().json(service.view()))
 }
 
-async fn renew(
-    request: HttpRequest,
-    service: web::Data<AcmeService>,
-) -> Result<HttpResponse, LegacyResponse> {
-    let outcome = service.renew_now();
-    audit(&request, "acme_renew", "", &outcome);
-    outcome.map_err(refused)?;
+async fn renew(service: web::Data<AcmeService>) -> Result<HttpResponse, LegacyResponse> {
+    service.renew_now().map_err(refused)?;
     Ok(HttpResponse::Accepted().json(service.view()))
 }
 
@@ -292,7 +256,14 @@ mod tests {
         let ca = change("https://ca.lan/d").ca_bundle;
         tracing::subscriber::with_default(subscriber, || {
             actix_web::rt::System::new().block_on(async {
-                let app = app!(service);
+                let app = init_service(
+                    App::new().wrap(crate::api::audit::Audit::new()).service(
+                        web::scope("/api/bmc/tls")
+                            .app_data(web::Data::from(service.clone()))
+                            .configure(config),
+                    ),
+                )
+                .await;
                 for body in [
                     json!({ "directory_url": "https://ca.lan/d", "ca_bundle": ca,
                         "names": ["bmc.lan", "192.0.2.7"],
@@ -300,7 +271,7 @@ mod tests {
                     json!({ "directory_url": "https://ada:hunter2@ca.lan/d", "ca_bundle": ca,
                         "names": ["a\nforged line"], "replace_installed": true }),
                 ] {
-                    let request = TestRequest::put().uri(URI).set_json(body);
+                    let request = TestRequest::put().uri("/api/bmc/tls/acme").set_json(body);
                     call_service(&app, request.to_request()).await;
                 }
             });
@@ -309,8 +280,9 @@ mod tests {
         let lines: Vec<_> = log.lines().filter(|l| l.contains(" audit: ")).collect();
         assert_eq!(lines.len(), 2, "{log}");
         for expected in [
-            "https://ca.lan/d",
-            "bmc.lan, 192.0.2.7",
+            "action=acme_set",
+            "directory_url=https://ca.lan/d",
+            "names=bmc.lan+192.0.2.7",
             "replace_installed=false",
         ] {
             assert!(lines[0].contains(expected), "{}", lines[0]);
