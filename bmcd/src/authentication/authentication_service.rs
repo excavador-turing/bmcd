@@ -228,7 +228,7 @@ where
             // only authentication lock across that read stalls every other
             // request for as long as the sender likes.
             if routed_path(&request) == auth_path {
-                return authentication_request(&mut request, &peer, &context).await;
+                return authentication_request(&mut request, &peer, &context, realm).await;
             }
 
             // Bearer is decided under the lock. Basic only looks up the hash
@@ -323,6 +323,7 @@ async fn authentication_request<B>(
     request: &mut ServiceRequest,
     peer: &str,
     context: &Arc<Mutex<AuthenticationContext<UnixValidator>>>,
+    realm: &str,
 ) -> Result<ServiceResponse<EitherBody<B>>, Error> {
     tracing::debug!("authentication request");
     let buffer = {
@@ -348,14 +349,15 @@ async fn authentication_request<B>(
             ));
         }
         Err(LoginBodyError::Unreadable) => {
-            return forbidden_response(request.request(), "login body could not be read");
+            return bad_login_body(request.request(), LOGIN_BODY_UNREADABLE);
         }
     };
 
     let (username, password) =
         match AuthenticationContext::<UnixValidator>::credentials_from_body(&buffer) {
             Ok(credentials) => credentials,
-            Err(error) => return forbidden_response(request.request(), error),
+            // The parser's own message is not copied onto the wire.
+            Err(_) => return bad_login_body(request.request(), LOGIN_BODY_UNPARSED),
         };
     // The typed name, never the password. The audit middleware reads this
     // after the handler has run, when the body is gone.
@@ -370,25 +372,24 @@ async fn authentication_request<B>(
         {
             Ok(checked) => checked,
             Err(error) => {
-                return match error.retry_after() {
-                    Some(seconds) => too_many_requests_response(request.request(), seconds, error),
-                    None => forbidden_response(request.request(), error),
-                };
+                return login_failure(request.request(), error, realm);
             }
         };
     let response = {
         let mut context = context.lock().await;
         match context.establish_session(peer, username, checked).await {
             Ok(session) => authenticated_response(request.request(), session.id.clone(), session),
-            Err(error) => match error.retry_after() {
-                Some(seconds) => too_many_requests_response(request.request(), seconds, error),
-                None => forbidden_response(request.request(), error),
-            },
+            Err(error) => login_failure(request.request(), error, realm),
         }
     };
 
     response
 }
+
+/// A login body that cannot be read.
+const LOGIN_BODY_UNREADABLE: &str = "login body could not be read";
+/// A login body that is not the JSON a login sends.
+const LOGIN_BODY_UNPARSED: &str = "login body could not be parsed";
 
 /// The credential this request offers, written as an HTTP authorization line
 /// for [`AuthenticationContext::begin_authorization`] to take apart.
@@ -439,6 +440,61 @@ fn forbidden_response<B, E: ToString>(
     Ok(ServiceResponse::new(
         request.clone(),
         HttpResponse::Forbidden()
+            .body(response_text.to_string())
+            .map_into_right_body(),
+    ))
+}
+
+/// A login body that cannot be read or parsed. 400: the credential was
+/// never checked. The text is fixed so a parser error is not copied onto
+/// the wire.
+fn bad_login_body<B>(
+    request: &HttpRequest,
+    response_text: &'static str,
+) -> Result<ServiceResponse<EitherBody<B>>, Error> {
+    Ok(ServiceResponse::new(
+        request.clone(),
+        HttpResponse::BadRequest()
+            .body(response_text)
+            .map_into_right_body(),
+    ))
+}
+
+/// What a failed login answers, once the body has been read.
+///
+/// A ban or a full check queue is 429, as on every other path. Wrong
+/// credentials are 401 with a Bearer challenge: 401 is the status for a
+/// caller who is not authenticated, and Bearer is what a successful login
+/// issues. A browser offered `Basic` would put up a password popup. A check
+/// that could not run is still 403: it says nothing about the password.
+fn login_failure<B>(
+    request: &HttpRequest,
+    error: AuthenticationError,
+    realm: &str,
+) -> Result<ServiceResponse<EitherBody<B>>, Error> {
+    match error.retry_after() {
+        Some(seconds) => too_many_requests_response(request, seconds, error),
+        None if error == AuthenticationError::IncorrectCredentials => {
+            unauthorized_login(request, error, realm)
+        }
+        None => forbidden_response(request, error),
+    }
+}
+
+/// Wrong credentials at login. 401 with a Bearer challenge, so a browser
+/// does not open a password popup the way Basic would.
+fn unauthorized_login<B, E: ToString>(
+    request: &HttpRequest,
+    response_text: E,
+    realm: &str,
+) -> Result<ServiceResponse<EitherBody<B>>, Error> {
+    Ok(ServiceResponse::new(
+        request.clone(),
+        HttpResponse::Unauthorized()
+            .insert_header((
+                header::WWW_AUTHENTICATE,
+                format!(r#"Bearer realm="{realm}""#),
+            ))
             .body(response_text.to_string())
             .map_into_right_body(),
     ))
@@ -745,6 +801,71 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// A body that is not the JSON a login sends is a 400 with a fixed text,
+    /// not a 401 and not the parser's own message.
+    #[actix_web::test]
+    async fn a_login_body_that_cannot_be_parsed_is_a_bad_request() {
+        let response = call(
+            TestRequest::post()
+                .uri("/api/bmc/authenticate")
+                .peer_addr(PEER.parse().expect("a peer address"))
+                .set_payload("{not a valid json")
+                .to_srv_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(body(response).await, LOGIN_BODY_UNPARSED);
+    }
+
+    /// The payload stream itself failed. Same 400, same kind of fixed text.
+    #[actix_web::test]
+    async fn a_login_body_that_cannot_be_read_is_a_bad_request() {
+        let stream = futures::stream::once(async {
+            Err::<bytes::Bytes, _>(actix_web::error::PayloadError::Overflow)
+        });
+        let (req, _) = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr(PEER.parse().expect("a peer address"))
+            .to_srv_request()
+            .into_parts();
+        let response = call(ServiceRequest::from_parts(
+            req,
+            actix_web::dev::Payload::Stream {
+                payload: Box::pin(stream),
+            },
+        ))
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body(response).await, LOGIN_BODY_UNREADABLE);
+    }
+
+    /// Wrong credentials at login are 401 with a Bearer challenge. A browser
+    /// offered Basic would put up a password popup.
+    #[actix_web::test]
+    async fn a_wrong_password_at_login_is_unauthorized() {
+        let response = call(login(PEER, "not the password")).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(challenge(&response).starts_with("Bearer "));
+        assert!(!challenge(&response).contains("Basic"));
+        assert_eq!(body(response).await, "credentials incorrect");
+
+        let browser = call(
+            TestRequest::post()
+                .uri("/api/bmc/authenticate")
+                .peer_addr(PEER.parse().expect("a peer address"))
+                .insert_header(("Sec-Fetch-Mode", "cors"))
+                .insert_header(("Sec-Fetch-Site", "same-origin"))
+                .insert_header(("Origin", "https://bmc.local"))
+                .set_payload(r#"{"username":"root","password":"not the password"}"#)
+                .to_srv_request(),
+        )
+        .await;
+        assert_eq!(browser.status(), StatusCode::UNAUTHORIZED);
+        assert!(challenge(&browser).starts_with("Bearer "));
+        assert!(!challenge(&browser).contains("Basic"));
     }
 
     /// The body is still unread. A token request on the same service must
@@ -1108,7 +1229,7 @@ mod tests {
 
     /// The login endpoint is where the web interface reads its message from,
     /// so it is where the wrong answer did its damage. A wrong password there
-    /// is still the 403 it always was; a ban is a 429.
+    /// is 401 with a Bearer challenge; a ban is a 429.
     #[actix_web::test]
     async fn the_login_endpoint_reports_a_ban_too() {
         let service = service();
@@ -1120,7 +1241,11 @@ mod tests {
                 .expect("the middleware always answers");
             assert_eq!(
                 refused.status(),
-                StatusCode::FORBIDDEN,
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt} of {ATTEMPTS}"
+            );
+            assert!(
+                challenge(&refused).starts_with("Bearer "),
                 "attempt {attempt} of {ATTEMPTS}"
             );
         }
@@ -1732,7 +1857,7 @@ mod tests {
             .workers(1)
             .on_connect(move |_, extensions| {
                 if verified {
-                    extensions.insert(VerifiedProxy::new("CN=envoy.hive"));
+                    extensions.insert(VerifiedProxy::new("CN=proxy.test"));
                 }
             })
             .bind(("127.0.0.1", 0))
@@ -2237,7 +2362,7 @@ mod tests {
 
     /// A connection that presented a certificate our CA signed.
     fn verified() -> VerifiedProxy {
-        VerifiedProxy::new("CN=envoy.hive")
+        VerifiedProxy::new("CN=proxy.test")
     }
 
     #[actix_web::test]
@@ -2260,7 +2385,7 @@ mod tests {
 
         assert_eq!(
             who,
-            Some(("you@example.com".to_string(), "CN=envoy.hive".to_string()))
+            Some(("you@example.com".to_string(), "CN=proxy.test".to_string()))
         );
     }
 

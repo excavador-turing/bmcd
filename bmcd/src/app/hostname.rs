@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn the_rename_this_exists_for_is_accepted() {
-        assert!(validate("hive-a-bmc").is_ok());
+        assert!(validate("my-board-a").is_ok());
         assert!(validate("turingpi").is_ok());
         assert!(validate("bmc2").is_ok());
     }

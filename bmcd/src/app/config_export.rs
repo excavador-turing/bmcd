@@ -261,11 +261,11 @@ mod tests {
             format_version: FORMAT_VERSION,
             exported_at: "2026-09-09T00:00:00Z".into(),
             exported_from: ExportOrigin {
-                hostname: Some("hive-a-bmc".into()),
+                hostname: Some("my-board-a".into()),
                 board_serial: Some("XZCT250200139".into()),
                 firmware: Some("v2.8.1".into()),
             },
-            hostname: Some("hive-a-bmc".into()),
+            hostname: Some("my-board-a".into()),
             ntp_servers: Some(vec!["192.0.2.1".into()]),
             firmware_sources: None,
             nodes: Some(vec![NodeSettings {
@@ -296,15 +296,15 @@ mod tests {
         let legacy = serde_json::json!({
             "format_version": FORMAT_VERSION,
             "exported_at": "2026-09-09T00:00:00Z",
-            "exported_from": {"hostname": "hive-a-bmc"},
+            "exported_from": {"hostname": "my-board-a"},
             "contains_secrets": true,
-            "hostname": "hive-a-bmc",
+            "hostname": "my-board-a",
             "secrets": {"metrics_token": "deadbeef"},
         });
 
         let parsed: ConfigExport =
             serde_json::from_value(legacy).expect("an older export still parses");
-        assert_eq!(parsed.hostname.as_deref(), Some("hive-a-bmc"));
+        assert_eq!(parsed.hostname.as_deref(), Some("my-board-a"));
     }
 
     #[test]
@@ -312,7 +312,7 @@ mod tests {
         let original = document();
         let json = serde_json::to_string(&original).expect("serialises");
         let parsed: ConfigExport = serde_json::from_str(&json).expect("parses");
-        assert_eq!(parsed.hostname.as_deref(), Some("hive-a-bmc"));
+        assert_eq!(parsed.hostname.as_deref(), Some("my-board-a"));
         assert_eq!(parsed.ntp_servers, Some(vec!["192.0.2.1".to_string()]));
         assert_eq!(
             parsed.nodes.expect("nodes")[0].name.as_deref(),
@@ -330,11 +330,11 @@ mod tests {
             "exported_at": "2026-09-09T00:00:00Z",
             "exported_from": {},
             "contains_secrets": false,
-            "hostname": "hive-a-bmc",
+            "hostname": "my-board-a",
             "something_from_the_future": {"a": 1}
         }"#;
         let parsed: ConfigExport = serde_json::from_str(json).expect("parses");
-        assert_eq!(parsed.hostname.as_deref(), Some("hive-a-bmc"));
+        assert_eq!(parsed.hostname.as_deref(), Some("my-board-a"));
         assert!(parsed.ntp_servers.is_none());
     }
 
