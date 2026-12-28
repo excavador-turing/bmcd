@@ -500,12 +500,12 @@ mod tests {
     fn a_form_body_merges_like_a_query_string() {
         let p = merged(
             &[],
-            "name=hive-a-bmc&extra=1",
+            "name=my-board-a&extra=1",
             "application/x-www-form-urlencoded",
             None,
         )
         .expect("merges");
-        assert_eq!(p["name"], "hive-a-bmc");
+        assert_eq!(p["name"], "my-board-a");
         assert_eq!(p["extra"], "1");
     }
 
