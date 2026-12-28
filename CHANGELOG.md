@@ -53,6 +53,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   count first. A body that is too large, or that breaks off, leaves an
   audit line. A collector change names `enable` with the host, port and
   protocol.
+
+## [2.59.0] — 2026-12-28
+
+### Fixed
+
 - **A failed login answers 401, not 403.** Wrong credentials on
   `POST /api/bmc/authenticate` are 401 with `WWW-Authenticate: Bearer`,
   including from a browser, so the browser does not put up a password
