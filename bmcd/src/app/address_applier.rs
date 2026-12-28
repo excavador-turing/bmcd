@@ -65,7 +65,7 @@ pub struct LiveAddress {
     /// `dhcp` when udhcpc is running on `br0`, `static` otherwise.
     pub mode: String,
     /// The primary interface's global IPv4 address in CIDR form
-    /// (`192.168.77.30/24`), or `None` when no interface has one.
+    /// (`192.168.10.30/24`), or `None` when no interface has one.
     pub address: Option<String>,
     /// The device `address` was read from, e.g. `br0` or `br-wan`.
     pub interface: Option<String>,
@@ -427,12 +427,12 @@ mod tests {
     #[test]
     fn resolv_conf_is_read_the_way_udhcpc_writes_it() {
         let (dns, search) =
-            parse_resolv("search haarlem.internal # br0\nnameserver 192.168.77.1 # br0\nnameserver 1.1.1.1 # br0\n");
-        assert_eq!(search.as_deref(), Some("haarlem.internal"));
+            parse_resolv("search example.internal # br0\nnameserver 192.168.10.1 # br0\nnameserver 1.1.1.1 # br0\n");
+        assert_eq!(search.as_deref(), Some("example.internal"));
         assert_eq!(
             dns,
             vec![
-                "192.168.77.1".parse::<Ipv4Addr>().unwrap(),
+                "192.168.10.1".parse::<Ipv4Addr>().unwrap(),
                 "1.1.1.1".parse().unwrap()
             ]
         );

@@ -310,9 +310,11 @@ either. The token store is in memory too, so after a restart every
 client still holds a token the daemon has forgotten. That is not a guess, and
 a 64-character random token cannot be guessed anyway.
 
-**A ban is answered as a ban, not as a wrong password.** Every other
-authentication failure is the 401 (or, on `POST /api/bmc/authenticate`, the
-403) it has always been; `ExceededAllowedAttempts` is **429 Too Many
+**A ban is answered as a ban, not as a wrong password.** A wrong password is
+**401**. On `POST /api/bmc/authenticate` that 401 carries
+`WWW-Authenticate: Bearer`, including from a browser, so the browser does not
+put up a password popup. A login body that cannot be read or parsed is **400**
+with a fixed text. `ExceededAllowedAttempts` is **429 Too Many
 Requests** with `Retry-After` in seconds and the time left in the body, and no
 `WWW-Authenticate`, since a challenge there only tells a browser to prompt for
 the password again. An open session is not refused by a ban of its address;

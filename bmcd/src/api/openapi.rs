@@ -2283,7 +2283,7 @@ mod tests {
                 board_model: "Turing Pi 2".to_string(),
                 board_revision: "2.5.2".to_string(),
                 board_serial: serial,
-                hostname: "hive-bmc".to_string(),
+                hostname: "my-board".to_string(),
                 api: "1.1".to_string(),
                 version: "v2.15.0".to_string(),
                 bmcd_version: "2.28.0".to_string(),
@@ -2315,7 +2315,7 @@ mod tests {
     #[test]
     fn hostname_matches_its_schema_when_neither_half_is_readable() {
         for (live, next) in [
-            (Some("hive-bmc".to_string()), Some("hive-a-bmc".to_string())),
+            (Some("my-board".to_string()), Some("my-board-a".to_string())),
             (None, None),
         ] {
             let hostname = crate::api::responses::Hostname {
