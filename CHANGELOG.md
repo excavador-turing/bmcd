@@ -43,6 +43,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reported as a bad collector file. `GET` and `PUT /api/bmc/syslog` then
   answered 400, and the interface hid the Collector card. The check now
   creates `/run/rsyslog` before it runs.
+
+## [2.59.0] — 2026-12-28
+
+### Fixed
+
 - **A failed login answers 401, not 403.** Wrong credentials on
   `POST /api/bmc/authenticate` are 401 with `WWW-Authenticate: Bearer`,
   including from a browser, so the browser does not put up a password
