@@ -22,10 +22,11 @@
 //! later, so the answer can leave before the daemon that would have carried
 //! it is bounced.
 
+use crate::api::audit_value::AuditValue;
 use crate::app::syslog::{Collector, Error, Proposal};
 use actix_web::error::{InternalError, JsonPayloadError};
 use actix_web::http::{header, StatusCode};
-use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
+use actix_web::{web, HttpMessage, HttpRequest, HttpResponse, ResponseError};
 use serde_json::json;
 
 const JSON_REQUIRED: &str =
@@ -86,7 +87,7 @@ async fn get_syslog(collector: web::Data<Collector>) -> HttpResponse {
 }
 
 async fn put_syslog(
-    _request: HttpRequest,
+    request: HttpRequest,
     collector: web::Data<Collector>,
     body: web::Json<Proposal>,
 ) -> HttpResponse {
@@ -103,6 +104,14 @@ async fn put_syslog(
             )
         }
     };
+
+    // What is in force now: `{"enable": true}` alone names no host.
+    request.extensions_mut().insert(AuditValue(vec![
+        ("enable", settings.enable.to_string()),
+        ("host", settings.host.clone()),
+        ("port", settings.port.to_string()),
+        ("protocol", settings.protocol.as_str().to_string()),
+    ]));
 
     let collector = collector.get_ref().clone();
     let delay = collector.restart_delay();

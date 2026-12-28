@@ -51,17 +51,22 @@ pub const HAND_SET_FILE: &str = "/etc/rsyslog.d/50-hand-set.conf";
 pub const SYSLOGD_DEFAULTS: &str = "/etc/default/syslogd";
 const RSYSLOGD: &str = "/usr/sbin/rsyslogd";
 const RSYSLOG_INIT: &str = "/etc/init.d/S01rsyslogd";
-/// `/etc/rsyslog.conf` names these. `/run` is a tmpfs, so they are gone
-/// after every boot until something creates them. `rsyslogd -N1` refuses a
+/// `/etc/rsyslog.conf` names this. `/run` is a tmpfs, so it is gone after
+/// every boot until something creates it. `rsyslogd -N1` refuses a
 /// missing work directory, and that refusal is not a bad collector file.
 const WORK_DIR: &str = "/run/rsyslog";
-const RUN_DROPIN_DIR: &str = "/run/rsyslog.d";
 
 /// How long the answer has to leave before rsyslog is restarted.
 pub const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 /// In-memory queue, in messages. The same cap the firmware import uses.
 const QUEUE_SIZE: u32 = 1000;
+
+/// How long rsyslog waits before it tries a lost collector again, in seconds.
+/// The wait grows with each failure. rsyslog's own limits, 30 seconds and half
+/// an hour, would keep a returned collector without lines for too long.
+const RESUME_INTERVAL: u32 = 10;
+const RESUME_INTERVAL_MAX: u32 = 60;
 
 const DEFAULT_PORT: u16 = 514;
 const MAX_HOST_LEN: usize = 253;
@@ -77,7 +82,7 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Protocol::Udp => "udp",
             Protocol::Tcp => "tcp",
@@ -176,6 +181,12 @@ impl Collector {
             restart: Arc::new(|| {}),
             restart_delay: Duration::from_millis(0),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_restart(mut self, restart: Restart) -> Self {
+        self.restart = restart;
+        self
     }
 
     pub fn restart_delay(&self) -> Duration {
@@ -397,6 +408,8 @@ pub fn render(settings: &Settings) -> String {
          \tqueue.size=\"{QUEUE_SIZE}\"\n\
          \tqueue.timeoutEnqueue=\"0\"\n\
          \taction.resumeRetryCount=\"-1\"\n\
+         \taction.resumeInterval=\"{RESUME_INTERVAL}\"\n\
+         \taction.resumeIntervalMax=\"{RESUME_INTERVAL_MAX}\"\n\
          )\n",
         settings.port,
         settings.protocol.as_str()
@@ -421,14 +434,13 @@ fn restore_conf(path: &Path, previous: Option<&[u8]>) -> Result<(), Error> {
     }
 }
 
-fn ensure_work_dirs(work: &Path, dropin: &Path) -> Result<(), String> {
+fn ensure_work_dir(work: &Path) -> Result<(), String> {
     fs::create_dir_all(work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
-    fs::create_dir_all(dropin).map_err(|e| format!("cannot create {}: {e}", dropin.display()))?;
     Ok(())
 }
 
 fn check_rsyslog() -> Result<(), String> {
-    ensure_work_dirs(Path::new(WORK_DIR), Path::new(RUN_DROPIN_DIR))?;
+    ensure_work_dir(Path::new(WORK_DIR))?;
     let output = Command::new(RSYSLOGD)
         .arg("-N1")
         .output()
@@ -692,7 +704,9 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("action.resumeRetryCount=\"-1\""),
+            rendered.contains("action.resumeRetryCount=\"-1\"")
+                && rendered.contains("action.resumeInterval=\"10\"")
+                && rendered.contains("action.resumeIntervalMax=\"60\""),
             "{rendered}"
         );
         assert!(!rendered.contains("queue.filename"), "{rendered}");
@@ -856,19 +870,15 @@ mod tests {
     }
 
     #[test]
-    fn the_work_directories_are_created_when_they_are_missing() {
+    fn the_work_directory_is_created_when_it_is_missing() {
         let dir = tempfile::TempDir::with_prefix("collector-workdir").unwrap();
         let work = dir.path().join("rsyslog");
-        let dropin = dir.path().join("rsyslog.d");
         assert!(!work.exists());
-        assert!(!dropin.exists());
-        ensure_work_dirs(&work, &dropin).unwrap();
+        ensure_work_dir(&work).unwrap();
         assert!(work.is_dir(), "{}", work.display());
-        assert!(dropin.is_dir(), "{}", dropin.display());
-        // A second call leaves the directories in place.
-        ensure_work_dirs(&work, &dropin).unwrap();
+        // A second call leaves the directory in place.
+        ensure_work_dir(&work).unwrap();
         assert!(work.is_dir());
-        assert!(dropin.is_dir());
     }
 
     #[test]

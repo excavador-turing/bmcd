@@ -578,7 +578,7 @@ pub(crate) async fn dispatch(
     query: Query,
     request: &HttpRequest,
 ) -> LegacyResponse {
-    let response = dispatch_inner(bmc, serial, ty, is_set, query.clone()).await;
+    let response = dispatch_inner(bmc, serial, ty, is_set, query.clone(), request).await;
 
     if is_set {
         audit(ty, &query, request, &response);
@@ -641,6 +641,7 @@ async fn dispatch_inner(
     ty: &str,
     is_set: bool,
     query: Query,
+    request: &HttpRequest,
 ) -> LegacyResponse {
     match (ty, is_set) {
         ("usb_boot", true) => usb_boot(bmc, query).await.into(),
@@ -684,7 +685,7 @@ async fn dispatch_inner(
         ("hostname", false) => get_hostname().await.into(),
         ("hostname", true) => set_hostname(query).await,
         ("config", false) => get_config(bmc).await.into(),
-        ("config", true) => set_config(bmc, query).await,
+        ("config", true) => set_config(bmc, query, request).await,
         _ => (
             StatusCode::BAD_REQUEST,
             format!("Invalid `type` parameter {}", ty),
@@ -753,7 +754,7 @@ async fn get_config(bmc: &BmcApplication) -> impl Into<LegacyResponse> {
 /// Reports per field rather than as one verdict. There is no way to roll a
 /// hostname and a set of firmware sources back together, so a partial apply
 /// reported as a failure would leave an operator unsure which half took.
-async fn set_config(bmc: &BmcApplication, query: Query) -> LegacyResponse {
+async fn set_config(bmc: &BmcApplication, query: Query, request: &HttpRequest) -> LegacyResponse {
     let Some(body) = query.get("config") else {
         return LegacyResponse::bad_request("Missing `config` parameter");
     };
@@ -763,7 +764,7 @@ async fn set_config(bmc: &BmcApplication, query: Query) -> LegacyResponse {
         Err(e) => return LegacyResponse::bad_request(format!("`config` is not valid: {e}")),
     };
 
-    match crate::app::config_export::import(bmc, &document).await {
+    match crate::app::config_export::import(bmc, &document, &request.into()).await {
         Ok(report) => LegacyResponse::Success(Some(json!(report))),
         Err(e) => LegacyResponse::bad_request(e),
     }

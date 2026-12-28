@@ -19,7 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `enable` true needs a host. Turning it off keeps the last host, port and
   protocol. Settings live in `/etc/bmcd/syslog.json`; rsyslog reads
   `/etc/rsyslog.d/50-collector.conf`. The forwarding action queues in memory,
-  capped, and retries without limit. Nothing is written to NAND. The file is
+  capped, and retries without limit: after 10 seconds, then less often, but at
+  least once a minute. Nothing is written to NAND. The file is
   checked with `rsyslogd -N1` before it is used; a file rsyslog refuses is
   put back. The answer is sent first, and rsyslog is restarted about one
   second later. A `-R` set by hand in `/etc/default/syslogd` is imported as
@@ -31,7 +32,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is plaintext, for UDP and TCP. A full queue drops rather than stalling
   local logging. A change names `enable`, the host, the port and the
   protocol on the audit line. Importing a saved configuration applies the
-  collector on a blocking thread and writes that same line.
+  collector and writes that same line with the user and the address, but only
+  when the collector changed. rsyslog is then restarted one second later too.
 
 ### Fixed
 
@@ -40,7 +42,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   it. `rsyslogd -N1` refuses a missing work directory, and that refusal was
   reported as a bad collector file. `GET` and `PUT /api/bmc/syslog` then
   answered 400, and the interface hid the Collector card. The check now
-  creates `/run/rsyslog` and `/run/rsyslog.d` before it runs.
+  creates `/run/rsyslog` before it runs.
 - **A failed login answers 401, not 403.** Wrong credentials on
   `POST /api/bmc/authenticate` are 401 with `WWW-Authenticate: Bearer`,
   including from a browser, so the browser does not put up a password
