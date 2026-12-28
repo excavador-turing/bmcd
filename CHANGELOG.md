@@ -20,6 +20,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Audit lines ignore `log.directive`.** A `warn` directive used to drop
   audit info. Audit still goes to the system log at info, as it did on hive.
 
+## [2.59.0] — 2026-12-28
+
 ### Fixed
 
 - **A failed login answers 401, not 403.** Wrong credentials on
