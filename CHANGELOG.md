@@ -29,7 +29,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rsyslog is restarted so later lines carry the new name. There is no
   legacy form. Change the factory password first. Traffic to the collector
   is plaintext, for UDP and TCP. A full queue drops rather than stalling
-  local logging.
+  local logging. A change names `enable`, the host, the port and the
+  protocol on the audit line. Importing a saved configuration applies the
+  collector on a blocking thread and writes that same line.
 
 ### Fixed
 

@@ -210,17 +210,30 @@ pub async fn import(bmc: &BmcApplication, document: &ConfigExport) -> Result<Imp
 
     if let Some(syslog) = &document.syslog {
         let collector = crate::app::syslog::Collector::board();
-        match collector.store(crate::app::syslog::Proposal {
+        let proposal = crate::app::syslog::Proposal {
             enable: syslog.enable,
             host: Some(syslog.host.clone()),
             port: Some(syslog.port),
             protocol: Some(syslog.protocol),
-        }) {
-            Ok(_) => {
-                collector.restart();
+        };
+        let store_collector = collector.clone();
+        match tokio::task::spawn_blocking(move || store_collector.store(proposal)).await {
+            Ok(Ok(settings)) => {
+                // Written before the restart, so the old collector still
+                // receives the line that names the new one.
+                audit_imported_collector(&settings, true);
+                let restart_collector = collector.clone();
+                let _ = tokio::task::spawn_blocking(move || restart_collector.restart()).await;
                 report.applied.push("collector".into());
             }
-            Err(e) => report.failed.push(format!("collector: {e}")),
+            Ok(Err(e)) => {
+                audit_imported_collector(syslog, false);
+                report.failed.push(format!("collector: {e}"));
+            }
+            Err(e) => {
+                audit_imported_collector(syslog, false);
+                report.failed.push(format!("collector: {e}"));
+            }
         }
     } else {
         report
@@ -273,6 +286,46 @@ fn node_id(id: u8) -> Option<NodeId> {
         3 => Some(NodeId::Node3),
         4 => Some(NodeId::Node4),
         _ => None,
+    }
+}
+
+/// A config import never logs the document. A collector change still names
+/// the new host, the same line `PUT /api/bmc/syslog` writes.
+fn audit_imported_collector(settings: &crate::app::syslog::Settings, ok: bool) {
+    let protocol = match settings.protocol {
+        crate::app::syslog::Protocol::Udp => "udp",
+        crate::app::syslog::Protocol::Tcp => "tcp",
+    };
+    let value = format!(
+        "enable={},host={},port={},protocol={}",
+        settings.enable,
+        escape_audit(&settings.host),
+        settings.port,
+        protocol
+    );
+    let (result, error) = if ok { ("ok", "-") } else { ("error", "failed") };
+    tracing::info!(
+        target: "audit",
+        "action=syslog value={value} user=unattributed peer=- result={result} method=- path=config-import error={error}"
+    );
+}
+
+fn escape_audit(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ' ' => out.push_str("\\s"),
+            '"' => out.push_str("\\\""),
+            '=' => out.push_str("\\="),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    if out.is_empty() {
+        "-".to_string()
+    } else {
+        out
     }
 }
 
@@ -369,5 +422,43 @@ mod tests {
         assert!(node_id(4).is_some());
         assert!(node_id(0).is_none());
         assert!(node_id(5).is_none());
+    }
+
+    #[test]
+    fn an_imported_collector_line_names_enable_and_the_host() {
+        let settings = crate::app::syslog::Settings {
+            enable: true,
+            host: "logs.example".into(),
+            port: 514,
+            protocol: crate::app::syslog::Protocol::Udp,
+        };
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        audit_imported_collector(&settings, true);
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("action=syslog"), "{log}");
+        assert!(
+            log.contains("value=enable=true,host=logs.example,port=514,protocol=udp"),
+            "{log}"
+        );
+        assert!(!log.contains("value=changed"), "{log}");
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }
