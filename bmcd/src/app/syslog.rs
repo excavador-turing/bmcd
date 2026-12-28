@@ -395,6 +395,7 @@ pub fn render(settings: &Settings) -> String {
          \tprotocol=\"{}\"\n\
          \tqueue.type=\"linkedList\"\n\
          \tqueue.size=\"{QUEUE_SIZE}\"\n\
+         \tqueue.timeoutEnqueue=\"0\"\n\
          \taction.resumeRetryCount=\"-1\"\n\
          )\n",
         settings.port,
@@ -686,6 +687,10 @@ mod tests {
         assert!(rendered.contains("protocol=\"tcp\""), "{rendered}");
         assert!(rendered.contains("queue.type=\"linkedList\""), "{rendered}");
         assert!(rendered.contains("queue.size=\"1000\""), "{rendered}");
+        assert!(
+            rendered.contains("queue.timeoutEnqueue=\"0\""),
+            "{rendered}"
+        );
         assert!(
             rendered.contains("action.resumeRetryCount=\"-1\""),
             "{rendered}"

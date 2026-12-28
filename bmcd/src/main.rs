@@ -210,7 +210,9 @@ async fn main() -> anyhow::Result<()> {
     // the person watching a board come back from an update.
     crate::app::firmware_catalog::prime();
     crate::app::ntp::ensure_source_dir().await;
-    crate::app::syslog::import_at_start();
+    tokio::task::spawn_blocking(crate::app::syslog::import_at_start)
+        .await
+        .context("collector import")?;
 
     // The HTTPS listener is assembled by hand rather than with
     // `HttpServer::bind_openssl()`. That method takes an `SslAcceptorBuilder`

@@ -27,7 +27,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   that file is left untouched. The firmware drop-in from that `-R` is then
   removed, so the board does not forward twice. After a hostname change,
   rsyslog is restarted so later lines carry the new name. There is no
-  legacy form. Change the factory password first.
+  legacy form. Change the factory password first. Traffic to the collector
+  is plaintext, for UDP and TCP. A full queue drops rather than stalling
+  local logging.
 
 ### Fixed
 
