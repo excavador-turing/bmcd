@@ -17,6 +17,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   lines use local0. Debug and trace stay on stdout. A missing `/dev/log`
   is not an error. A full socket drops the line rather than stalling the
   daemon, and the next line that arrives names how many were dropped.
+- **Audit lines ignore `log.directive`.** A `warn` directive used to drop
+  audit info. Audit still goes to the system log at info, as it did on hive.
 
 ## [2.58.0] — 2026-12-27
 

@@ -431,25 +431,35 @@ fn init_logger(log_config: &Log) {
             .with_filter(filter.clone()),
     );
 
-    // Every event that passes the filter, at info and above, goes to
-    // /dev/log. Debug and trace stay on stdout. A missing socket is not
-    // fatal: the sink reconnects when rsyslog appears.
-    let syslog_layer = {
-        let sink = SyslogSink::new();
-        tracing_subscriber::fmt::layer()
-            .with_writer(sink)
-            .with_ansi(false)
-            .without_time()
-            .with_level(false)
-            .with_target(false)
-            .with_filter(filter)
-            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                *meta.level() <= tracing::Level::INFO
-            }))
-    };
+    // Every event at info and above goes to /dev/log. Debug and trace stay
+    // on stdout. A missing socket is not fatal: the sink reconnects when
+    // rsyslog appears. Audit lines keep their own filter: a `warn` directive
+    // must not hide an audit info line, which is how hive already treated
+    // `target == "audit"`.
+    let sink = SyslogSink::new();
+    let audit_layer = tracing_subscriber::fmt::layer()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target() == "audit" && *meta.level() <= tracing::Level::INFO
+        }));
+    let syslog_layer = tracing_subscriber::fmt::layer()
+        .with_writer(sink)
+        .with_ansi(false)
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_filter(filter)
+        .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target() != "audit" && *meta.level() <= tracing::Level::INFO
+        }));
 
     tracing_subscriber::registry()
         .with(stdout_layer)
+        .with(audit_layer)
         .with(syslog_layer)
         .init();
 
@@ -1763,18 +1773,30 @@ mod tests {
 
     fn with_syslog(path: &Path, directive: &str, emit: impl FnOnce()) {
         let sink = SyslogSink::open_at(path);
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(sink)
-                .with_ansi(false)
-                .without_time()
-                .with_level(false)
-                .with_target(false)
-                .with_filter(EnvFilter::builder().parse_lossy(directive))
-                .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                    *meta.level() <= tracing::Level::INFO
-                })),
-        );
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(sink.clone())
+                    .with_ansi(false)
+                    .without_time()
+                    .with_level(false)
+                    .with_target(false)
+                    .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                        meta.target() == "audit" && *meta.level() <= tracing::Level::INFO
+                    })),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(sink)
+                    .with_ansi(false)
+                    .without_time()
+                    .with_level(false)
+                    .with_target(false)
+                    .with_filter(EnvFilter::builder().parse_lossy(directive))
+                    .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                        meta.target() != "audit" && *meta.level() <= tracing::Level::INFO
+                    })),
+            );
         tracing::subscriber::with_default(subscriber, emit);
     }
 
@@ -1809,6 +1831,25 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("plain-error"), "{error}");
+    }
+
+    #[test]
+    fn a_warn_directive_still_sends_audit_info() {
+        let dir = tempfile::TempDir::with_prefix("bmcd-syslog-audit-warn").expect("temp dir");
+        let (path, socket) = bind_log(&dir);
+        socket.set_nonblocking(true).expect("nonblocking receiver");
+        with_syslog(&path, "warn", || {
+            tracing::info!(target: "audit", "audit-must-still-reach-the-log");
+            tracing::info!("plain-info-must-stay-off-the-log");
+        });
+
+        let line = recv_line(&socket);
+        assert!(line.contains("audit-must-still-reach-the-log"), "{line}");
+        let mut buf = [0u8; 2048];
+        assert!(
+            socket.recv(&mut buf).is_err(),
+            "plain info reached the system log under a warn directive"
+        );
     }
 
     #[test]
