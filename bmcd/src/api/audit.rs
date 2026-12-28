@@ -327,6 +327,74 @@ fn action_of(method: &Method, path: &str, query: &str) -> String {
     path.to_string()
 }
 
+/// Collapse refusals by a known action. A raw `type=` from the request
+/// would otherwise give every made-up name its own line.
+fn collapse_action(action: &str) -> &str {
+    if known_action(action) {
+        action
+    } else {
+        "other"
+    }
+}
+
+fn known_action(action: &str) -> bool {
+    matches!(
+        action,
+        "login"
+            | "logout"
+            | "backup"
+            | "password"
+            | "client_ca"
+            | "certificate"
+            | "ssh_key_add"
+            | "ssh_key_remove"
+            | "storage_repair"
+            | "switch"
+            | "switch_confirm"
+            | "switch_revert"
+            | "address"
+            | "address_confirm"
+            | "address_revert"
+            | "upload"
+            | "upload_cancel"
+            | "serial_status"
+            | "syslog"
+            | "legacy"
+            | "about"
+            | "health"
+            | "thermal"
+            | "cooling"
+            | "network"
+            | "power"
+            | "node_info"
+            | "nodeinfo"
+            | "usb"
+            | "sdcard"
+            | "sdcard_files"
+            | "info"
+            | "firmware_slots"
+            | "firmware_sources"
+            | "firmware_available"
+            | "update_check"
+            | "hostname"
+            | "ntp"
+            | "config"
+            | "reset"
+            | "reboot"
+            | "reload"
+            | "usb_node1"
+            | "usb_boot"
+            | "clear_usb_boot"
+            | "node_to_msd"
+            | "firmware_install"
+            | "firmware_unstage"
+            | "firmware"
+            | "flash"
+            | "uart"
+            | "other"
+    )
+}
+
 fn never_logs_value(action: &str) -> bool {
     matches!(
         action,
@@ -360,7 +428,7 @@ fn allowlist(action: &str) -> &'static [&'static str] {
         "ssh_key_remove" => &["fingerprint"],
         "storage_repair" => &["confirm"],
         "firmware_install" => &["version", "source"],
-        "syslog" => &["host", "port", "protocol"],
+        "syslog" => &["enable", "host", "port", "protocol"],
         _ => &[],
     }
 }
@@ -516,13 +584,35 @@ where
                 match buffer_payload(&mut request).await {
                     Ok(body) => body,
                     Err(BufferError::TooLarge) => {
+                        observe(
+                            &state,
+                            request.request(),
+                            &method,
+                            &path,
+                            &query,
+                            None,
+                            &content_type,
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                        );
                         return Ok(request
                             .into_response(
                                 HttpResponse::PayloadTooLarge().body("the request is too large"),
                             )
                             .map_into_right_body());
                     }
-                    Err(BufferError::Read(err)) => return Err(err),
+                    Err(BufferError::Read(err)) => {
+                        observe(
+                            &state,
+                            request.request(),
+                            &method,
+                            &path,
+                            &query,
+                            None,
+                            &content_type,
+                            StatusCode::BAD_REQUEST,
+                        );
+                        return Err(err);
+                    }
                 }
             } else {
                 None
@@ -685,7 +775,11 @@ fn observe(
         let key = if action == "login" {
             format!("login|{peer}|{}", status.as_u16())
         } else {
-            format!("{peer}|{user}|{}|{action}", status.as_u16())
+            format!(
+                "{peer}|{user}|{}|{}",
+                status.as_u16(),
+                collapse_action(&action)
+            )
         };
         emit_collapsed(state, CollapseKind::Refusal, &key, line);
         return;
@@ -719,7 +813,7 @@ fn emit_uart(state: &Arc<Mutex<AuditState>>, key: &str, line: String) {
             slot.extra = slot.extra.saturating_add(1);
         }
         _ => {
-            cap_insert(
+            let evicted = cap_insert(
                 &mut guard.uart,
                 key.to_string(),
                 Collapse {
@@ -729,6 +823,7 @@ fn emit_uart(state: &Arc<Mutex<AuditState>>, key: &str, line: String) {
                 },
             );
             drop(guard);
+            write_evicted(evicted, false);
             write_audit(&line);
         }
     }
@@ -748,7 +843,7 @@ fn emit_collapsed(state: &Arc<Mutex<AuditState>>, kind: CollapseKind, key: &str,
         }
         _ => {
             let write_error_line = matches!(kind, CollapseKind::Read);
-            cap_insert(
+            let evicted = cap_insert(
                 map,
                 key.to_string(),
                 Collapse {
@@ -758,6 +853,7 @@ fn emit_collapsed(state: &Arc<Mutex<AuditState>>, kind: CollapseKind, key: &str,
                 },
             );
             drop(guard);
+            write_evicted(evicted, write_error_line);
             if write_error_line {
                 write_error(&line);
             } else {
@@ -767,17 +863,35 @@ fn emit_collapsed(state: &Arc<Mutex<AuditState>>, kind: CollapseKind, key: &str,
     }
 }
 
-fn cap_insert(map: &mut HashMap<String, Collapse>, key: String, slot: Collapse) {
+fn cap_insert(
+    map: &mut HashMap<String, Collapse>,
+    key: String,
+    slot: Collapse,
+) -> Option<Collapse> {
+    let mut evicted = None;
     if map.len() >= COLLAPSE_CAP && !map.contains_key(&key) {
         if let Some(oldest) = map
             .iter()
             .min_by_key(|(_, slot)| slot.first)
             .map(|(k, _)| k.clone())
         {
-            map.remove(&oldest);
+            evicted = map.remove(&oldest);
         }
     }
     map.insert(key, slot);
+    evicted
+}
+
+fn write_evicted(evicted: Option<Collapse>, error_line: bool) {
+    let Some(slot) = evicted.filter(|slot| slot.extra > 0) else {
+        return;
+    };
+    let line = format!("{} count={}", slot.line, slot.extra);
+    if error_line {
+        write_error(&line);
+    } else {
+        write_audit(&line);
+    }
 }
 
 fn flush_due(state: &mut AuditState, now: Instant) {
@@ -1002,6 +1116,57 @@ mod tests {
             value_of("hostname", "/api/bmc/hostname", &params),
             "changed"
         );
+    }
+
+    #[test]
+    fn syslog_logs_enable_and_the_collector() {
+        let mut params = HashMap::new();
+        params.insert("enable".into(), "true".into());
+        params.insert("host".into(), "logs.example".into());
+        params.insert("port".into(), "514".into());
+        params.insert("protocol".into(), "udp".into());
+        assert_eq!(
+            value_of("syslog", "/api/bmc/syslog", &params),
+            "enable=true,host=logs.example,port=514,protocol=udp"
+        );
+    }
+
+    #[test]
+    fn an_unknown_action_collapses_as_other() {
+        assert_eq!(collapse_action("power"), "power");
+        assert_eq!(collapse_action("a1"), "other");
+        assert_eq!(collapse_action("x user=root result=ok"), "other");
+    }
+
+    #[test]
+    fn a_full_collapse_map_returns_the_oldest_entry() {
+        let mut map = HashMap::new();
+        let start = Instant::now();
+        for i in 0..COLLAPSE_CAP {
+            assert!(cap_insert(
+                &mut map,
+                format!("k{i}"),
+                Collapse {
+                    first: start + Duration::from_millis(i as u64),
+                    extra: 3,
+                    line: format!("line{i}"),
+                },
+            )
+            .is_none());
+        }
+        let evicted = cap_insert(
+            &mut map,
+            "new".into(),
+            Collapse {
+                first: start + Duration::from_secs(1),
+                extra: 0,
+                line: "fresh".into(),
+            },
+        )
+        .expect("oldest");
+        assert_eq!(evicted.line, "line0");
+        assert_eq!(evicted.extra, 3);
+        assert_eq!(map.len(), COLLAPSE_CAP);
     }
 
     #[test]
@@ -1475,8 +1640,14 @@ mod tests {
             .set_payload(vec![b'x'; BODY_CAP + 8])
             .to_request();
         request.headers_mut().remove(header::CONTENT_LENGTH);
+        let (captured, _guard) = capture();
         let response = call_service(&app, request).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let log = log_of(&captured);
+        assert!(log.contains("action=power"), "{log}");
+        assert!(log.contains("result=413"), "{log}");
+        assert!(log.contains("error=too_large"), "{log}");
     }
 
     #[actix_web::test]
@@ -1680,10 +1851,44 @@ mod tests {
             >,
         > = Box::pin(stream);
         let (request, _) = request.replace_payload(payload.into());
+        let (captured, _guard) = capture();
         let result = try_call_service(&app, request).await;
         assert!(
             result.is_err(),
             "a body read error was handed on as the bytes that arrived"
         );
+
+        let log = log_of(&captured);
+        assert!(log.contains("action=power"), "{log}");
+        assert!(log.contains("result=400"), "{log}");
+        assert!(log.contains("error=bad_request"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn unknown_legacy_types_collapse_to_one_refusal() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let (captured, _guard) = capture();
+
+        for ty in ["a1", "a2", "a3"] {
+            let request = TestRequest::post()
+                .uri(&format!("/api/bmc?opt=set&type={ty}"))
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .to_request();
+            let response = call_service(&app, request).await;
+            assert!(response.status().is_client_error(), "{}", response.status());
+        }
+
+        let log = log_of(&captured);
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| {
+                l.contains("action=a1") || l.contains("action=a2") || l.contains("action=a3")
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
     }
 }
