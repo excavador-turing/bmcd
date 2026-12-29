@@ -88,12 +88,30 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Run by an init script before the network starts, so before the daemon:
+    // it reads two files and may write one. Nothing else is set up for it, no
+    // log, no listener, no hardware.
+    if arguments.get_flag("rewrite-interfaces") {
+        if let Some(line) = app::switch_interfaces::rewrite_before_network(
+            Path::new(app::address_service::INTERFACES_FILE),
+            Path::new(app::switch_service::SWITCH_CONFIG),
+            app::switch_interfaces::bond_executor_present(),
+        ) {
+            println!("bmcd: {line}");
+        }
+        return Ok(());
+    }
+
     let config_path: PathBuf = arguments
         .get_one::<PathBuf>("config")
-        .expect("`config` is required unless `--openapi` was given")
+        .expect("clap requires `config` to run the daemon")
         .into();
     let config = Config::load(&config_path).context("Error parsing config file")?;
     let _logger_lifetime = init_logger(&config.log);
+    // Log export over OTLP, off unless it is set up. Started first, so that
+    // what follows is in it.
+    let otlp = Data::new(app::otlp::service::OtlpService::system());
+    let otlp_api = otlp.clone();
 
     let (tls, served_certificate) = load_tls_config(&config.tls)?;
     // Resolved ONCE, here, so the authenticator and the /access page cannot
@@ -272,6 +290,7 @@ async fn main() -> anyhow::Result<()> {
                         .app_data(address.clone())
                         .app_data(storage.clone())
                         .app_data(collector.clone())
+                        .app_data(otlp_api.clone())
                         // `Data::from` the Arc, not `Data::new`: the handlers extract
                         // `Data<LinuxAuthenticator>`, and `Data::new(arc)` would register a
                         // `Data<Arc<LinuxAuthenticator>>`, which actix answers with a bare 500.
@@ -293,7 +312,8 @@ async fn main() -> anyhow::Result<()> {
                         .configure(crate::api::network::config)
                         .configure(crate::api::address::config)
                         .configure(crate::api::storage::config)
-                        .configure(crate::api::syslog::config),
+                        .configure(crate::api::syslog::config)
+                        .configure(crate::api::otlp::config),
                 )
                 // The web UI. Must be the last item; see `web_ui` for what the
                 // browser may cache.
@@ -389,6 +409,7 @@ async fn main() -> anyhow::Result<()> {
     // run server(s)
     join_all(futures).await;
     tracing::info!("exiting {}", env!("CARGO_PKG_NAME"));
+    otlp.shutdown().await;
     Ok(())
 }
 
@@ -469,6 +490,7 @@ fn init_logger(log_config: &Log) -> WorkerGuard {
     tracing_subscriber::registry()
         .with(layers)
         .with(audit_layer)
+        .with(app::otlp::layer(&log_config.directive))
         .init();
 
     tracing::info!("Turing Pi 2 BMC Daemon v{}", env!("CARGO_PKG_VERSION"));
@@ -556,15 +578,20 @@ impl Drop for SyslogLine {
     }
 }
 
-/// `--config` is required to run the daemon. `--openapi` prints the API
-/// document and exits, so it is required-unless rather than required.
+/// `--config` is required to run the daemon. `--openapi` and
+/// `--rewrite-interfaces` do one thing and exit, so it is required-unless
+/// rather than required.
 fn arguments() -> clap::ArgMatches {
+    command_line().get_matches()
+}
+
+fn command_line() -> clap::Command {
     command!()
         .arg(
             Arg::new("config")
                 .long("config")
                 .value_parser(value_parser!(PathBuf))
-                .required_unless_present("openapi"),
+                .required_unless_present_any(["openapi", "rewrite-interfaces"]),
         )
         .arg(
             Arg::new("openapi")
@@ -572,7 +599,15 @@ fn arguments() -> clap::ArgMatches {
                 .action(ArgAction::SetTrue)
                 .help("Print this daemon's OpenAPI 3.1 document and exit"),
         )
-        .get_matches()
+        .arg(
+            Arg::new("rewrite-interfaces")
+                .long("rewrite-interfaces")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "Before the network starts: bring an /etc/network/interfaces that bmcd \
+                     wrote up to date, and exit",
+                ),
+        )
 }
 
 /// Reads a key and its certificate file: the leaf, then any intermediates
@@ -1629,5 +1664,19 @@ mod tests {
             store.current().facts().source.as_deref(),
             Some("self-signed")
         );
+    }
+
+    /// The init script runs it with no config file, and nothing else must
+    /// start: an option this build does not know is an error, not a daemon.
+    #[test]
+    fn rewrite_interfaces_needs_no_config_and_unknown_options_are_refused() {
+        let arguments = command_line()
+            .try_get_matches_from(["bmcd", "--rewrite-interfaces"])
+            .expect("no --config needed");
+        assert!(arguments.get_flag("rewrite-interfaces"));
+        assert!(command_line()
+            .try_get_matches_from(["bmcd", "--not-an-option"])
+            .is_err());
+        assert!(command_line().try_get_matches_from(["bmcd"]).is_err());
     }
 }

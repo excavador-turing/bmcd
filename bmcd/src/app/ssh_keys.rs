@@ -65,7 +65,7 @@ const SK_ECDSA: &str = "sk-ecdsa-sha2-nistp256@openssh.com";
 /// The types that can be added. They follow `PubkeyAcceptedAlgorithms` in the
 /// firmware's `sshd_config`, so that no key is taken that cannot log in; change
 /// the two together.
-const ACCEPTED: [&str; 5] = [ED25519, RSA, ECDSA_256, SK_ED25519, SK_ECDSA];
+const ACCEPTED: [&str; 6] = [ED25519, RSA, ECDSA_256, ECDSA_384, SK_ED25519, SK_ECDSA];
 
 /// One key, as the list shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -137,14 +137,15 @@ pub enum KeyError {
     #[error("DSA (ssh-dss) keys are not accepted")]
     Dsa,
     #[error(
-        "the board's SSH server does not accept ECDSA keys of 384 or 521 bits. Use \
-         ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256, sk-ssh-ed25519@openssh.com or \
-         sk-ecdsa-sha2-nistp256@openssh.com"
+        "the board's SSH server does not accept ECDSA keys of 521 bits. Use \
+         ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, \
+         sk-ssh-ed25519@openssh.com or sk-ecdsa-sha2-nistp256@openssh.com"
     )]
     EcdsaCurve,
     #[error(
         "not an accepted public key. Accepted: ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256, \
-         sk-ssh-ed25519@openssh.com, sk-ecdsa-sha2-nistp256@openssh.com"
+         ecdsa-sha2-nistp384, sk-ssh-ed25519@openssh.com, \
+         sk-ecdsa-sha2-nistp256@openssh.com"
     )]
     NotAKey,
     #[error("the key data is damaged or incomplete")]
@@ -310,7 +311,7 @@ fn shown(comment: &str) -> String {
 fn refuse_kind(kind: &str, rest: &str) -> KeyError {
     if kind == DSA {
         KeyError::Dsa
-    } else if kind == ECDSA_384 || kind == ECDSA_521 {
+    } else if kind == ECDSA_521 {
         KeyError::EcdsaCurve
     } else if kind.ends_with("-cert-v01@openssh.com") {
         KeyError::Certificate
@@ -859,7 +860,8 @@ pub mod tests {
     const RSA1024_KEY: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDoXvqc87hnsVbL8joQipPFTftFPfYmoJpl4V4oe0atMCNPU+UhDHYutEmIHdD6Y7+fC8onjWD24K69gfqrTVN8feBtaloZD7+g5yLvqmJHDig/gWTEf80hpPU/1dBVH1u8rDgzOgEP9CvN31k6Fq/xA5nWx3Fu5mxSTIhQQ80L/Q== rsa1024@test";
     const RSA1024_FP: &str = "SHA256:m2nTLxa0u2ThI9h/F6JyMPVooR6xwRzG35j37YPMQms";
     const ECDSA256_KEY: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBPWCYP7KdPwbZliCl7ucyKzAMNsQUTMy271Ym/6VVI32NKAgye+7qwd5Ofq+O4/0vKs7TwYfTvRpRt3brXLa5cE= ecdsa256@test";
-    const ECDSA384_KEY: &str = "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBGBI9xVER6/mAKzqj8uoCUOeYl5WiO0HOD/AF6vEy71uqS3xMgiOPNRob42zXUG8XW5OtXJv/JTn8n/5KlrHjd32OUES73v4fViJxWkJApKBfypjDhTn0j7LglSBAi5Esg== ecdsa384@test";
+    const ECDSA384_KEY: &str = "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBAbHBX3geqA1sRu1jH+FdGPHc4Wb2PG3zrh4F81IxVOtpbAGI1SlN0SBNf7sAOidaKPfzd9CJgogAVVQLCxTnC+j2jtm4AsYj4e7laXqgTrF4LKEJVPKSgfArKvg1GCmww== ecdsa384@test";
+    const ECDSA384_FP: &str = "SHA256:d8HmcWyFWcAo4xazFPCKOU0r+pAR46g4a+9OLTXCbYQ";
     const ECDSA521_KEY: &str = "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAEjL1LQ9SlrwUN2TxLgj9w9fimib3d7armqruO5qx8CFTMBoGs8Aboqlex4D/cFyiyZuUbLegSRHLeEa7BwPsBCpAF8O680HPS8qMleOK7m02xB6MAj0rD3vl2GB87visR1eiMjQBXXd4qFzpTLPC2dQy5x5z7zavyNiIV5deH59Dsr6w== ecdsa521@test";
     const SK_ED25519_KEY: &str = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AAAAABHNzaDo= sk_ed25519@test";
     const SK_ECDSA_KEY: &str = "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBPwWRvuMPQm5UjEOkhbAtTBWCzobfqi12vioOGLsJmMm2uOMnhiM/C+WuqzDheY6SixjCffJaougYQECLnuMWYcAAAAEc3NoOg== sk_ecdsa@test";
@@ -900,6 +902,7 @@ pub mod tests {
                 "SHA256:y2shK0bj2JRoanMXESjovZkWap+OgzuzwB/K03dk5cA",
                 256,
             ),
+            (ECDSA384_KEY, ECDSA384_FP, 384),
             (
                 SK_ED25519_KEY,
                 "SHA256:c/3vAQK71VH3tiPw+eWPowglqzC45ljISgdYDmpjCGE",
@@ -921,8 +924,8 @@ pub mod tests {
 
     /// The list follows `PubkeyAcceptedAlgorithms` in the firmware's
     /// `sshd_config`: ssh-ed25519, rsa-sha2-256/512 (the key type `ssh-rsa`),
-    /// ecdsa-sha2-nistp256 and the two `sk-` types. A key of any other type
-    /// could be added and would never log in.
+    /// ecdsa-sha2-nistp256, ecdsa-sha2-nistp384 and the two `sk-` types. A key
+    /// of any other type could be added and would never log in.
     #[test]
     fn the_accepted_types_are_those_sshd_on_the_board_accepts() {
         assert_eq!(
@@ -931,17 +934,63 @@ pub mod tests {
                 "ssh-ed25519",
                 "ssh-rsa",
                 "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
                 "sk-ssh-ed25519@openssh.com",
                 "sk-ecdsa-sha2-nistp256@openssh.com",
             ]
         );
-        for line in [ECDSA384_KEY, ECDSA521_KEY] {
-            let error = NewKey::parse(line).unwrap_err();
-            assert_eq!(error, KeyError::EcdsaCurve);
-            for kind in ACCEPTED {
-                assert!(error.to_string().contains(kind), "{kind}");
-            }
+        let error = NewKey::parse(ECDSA521_KEY).unwrap_err();
+        assert_eq!(error, KeyError::EcdsaCurve);
+        for kind in ACCEPTED {
+            assert!(error.to_string().contains(kind), "{kind}");
+            assert!(KeyError::NotAKey.to_string().contains(kind), "{kind}");
         }
+    }
+
+    #[test]
+    fn a_damaged_or_mislabelled_p384_key_is_refused() {
+        let blob = blob_of(ECDSA384_KEY);
+        let point = &blob[blob.len() - 97..];
+        // The same point under another curve name inside the blob.
+        let with_curve = |curve: &[u8], point: &[u8]| {
+            let mut blob = Vec::new();
+            put_string(&mut blob, ECDSA_384.as_bytes());
+            put_string(&mut blob, curve);
+            put_string(&mut blob, point);
+            blob
+        };
+        assert_eq!(with_curve(b"nistp384", point), blob);
+        let mut off_curve = blob.clone();
+        *off_curve.last_mut().unwrap() ^= 1;
+        let mut compressed = vec![2 | (point[96] & 1)];
+        compressed.extend_from_slice(&point[1..49]);
+        let p256 = blob_of(ECDSA256_KEY);
+        for (what, damaged) in [
+            ("nistp256 as curve", with_curve(b"nistp256", point)),
+            ("nistp521 as curve", with_curve(b"nistp521", point)),
+            (
+                "a P-256 point",
+                with_curve(b"nistp384", &p256[p256.len() - 65..]),
+            ),
+            ("compressed", with_curve(b"nistp384", &compressed)),
+            ("truncated", blob[..blob.len() - 1].to_vec()),
+            ("no point", blob[..blob.len() - 101].to_vec()),
+            ("off the curve", off_curve),
+            ("trailing byte", [&blob[..], &[0]].concat()),
+        ] {
+            let line = format!("{ECDSA_384} {}", STANDARD.encode(damaged));
+            assert_eq!(
+                NewKey::parse(&line).unwrap_err(),
+                KeyError::Malformed,
+                "{what}"
+            );
+        }
+        // A P-521 key does not get in under the P-384 name.
+        let p521 = ECDSA521_KEY.split(' ').nth(1).unwrap();
+        assert_eq!(
+            NewKey::parse(&format!("{ECDSA_384} {p521}")).unwrap_err(),
+            KeyError::TypeMismatch
+        );
     }
 
     #[test]
@@ -958,10 +1007,9 @@ pub mod tests {
             .iter()
             .map(|k| (k.fingerprint.as_str(), k.bits))
             .collect();
-        let p384 = "SHA256:I+N5OtCzsV6TNDTAk0r241qqIUrK1tl3VqIgzjRxc4A";
         let p521 = "SHA256:cLOAPwO5oGkSyDdPzEz3U+DrLRdaslW6doXg2me/ajQ";
-        assert_eq!(shown, [(p384, Some(384)), (p521, Some(521))]);
-        assert_eq!(store.remove(p384).unwrap().keys, 1);
+        assert_eq!(shown, [(ECDSA384_FP, Some(384)), (p521, Some(521))]);
+        assert_eq!(store.remove(ECDSA384_FP).unwrap().keys, 1);
         assert_eq!(store.remove(p521).unwrap().keys, 0);
     }
 

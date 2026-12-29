@@ -594,7 +594,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "addSshKey",
                     "description": "One public key line, without options: ssh-ed25519, ssh-rsa (2048 \
                                     to 16384 bits), ecdsa-sha2-nistp256, \
-                                    sk-ssh-ed25519@openssh.com or \
+                                    ecdsa-sha2-nistp384, sk-ssh-ed25519@openssh.com or \
                                     sk-ecdsa-sha2-nistp256@openssh.com. A private key, a \
                                     certificate, DSA and a second line are refused with 400. The \
                                     comment is at most 256 bytes, the request at most 16 KiB, the \
@@ -1264,6 +1264,76 @@ fn access_paths() -> Vec<(String, Value)> {
             }),
         ),
         (
+            "/api/bmc/otlp".to_string(),
+            json!({
+                "get": {
+                    "summary": "Export of log records over OTLP/HTTP",
+                    "operationId": "getOtlp",
+                    "description": "The settings, with the names of the headers and never their \
+                                    values, and what happened since the daemon started.",
+                    "responses": {
+                        "200": { "description": "Settings and status.",
+                                 "content": { "application/json": { "schema": component_ref("Otlp") } } },
+                        "default": legacy
+                    }
+                },
+                "put": {
+                    "summary": "Set up log export, or change it",
+                    "operationId": "putOtlp",
+                    "description": "Sends the daemon's own log records, and the kernel's messages, \
+                                    to an OpenTelemetry collector or another OTLP/HTTP receiver, as \
+                                    binary protobuf. Off until `enabled`. A field that is left out \
+                                    keeps what is stored. Applies at once. Records wait in a bounded \
+                                    queue in memory (1000 records, 512 KB): when it is full the \
+                                    oldest go and are counted, audit lines last. Kernel messages \
+                                    already sent are not sent again when the daemon restarts. When \
+                                    export is switched off or sent elsewhere, the old server is \
+                                    first given the audit line of the change, for at most 2 s. \
+                                    Secrets belong in `headers`: `endpoint`, with its path and \
+                                    query, is returned by GET and is part of a settings backup.",
+                    "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
+                        "type": "object",
+                        "required": ["enabled"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "enabled": { "type": "boolean" },
+                            "endpoint": { "type": "string",
+                                "description": "The full URL, http or https, with the path, for example `http://collector.example.com:4318/v1/logs`, or `http://logs.example.com:9428/insert/opentelemetry/v1/logs` for VictoriaLogs. No user name or password; redirects are not followed. Not for secrets: GET returns it and a settings backup holds it." },
+                            "ca_certificate": { "type": ["string", "null"],
+                                "description": "PEM. The only roots the server's certificate is checked against; without it, the board's own. null removes it." },
+                            "headers": { "type": "object", "maxProperties": 8,
+                                "additionalProperties": { "type": "string" },
+                                "description": "Sent with every request, for example `Authorization`. The values are secrets: never returned or logged, and not in a backup. Replaces all of them. Left out keeps them, unless the scheme, host or port of `endpoint`, or `ca_certificate`, changes: then they are removed." },
+                            "include_kernel": { "type": "boolean",
+                                "description": "Send the kernel's messages too. True at first." }
+                        }
+                    })}}},
+                    "responses": {
+                        "200": { "description": "Stored and applied.",
+                                 "content": { "application/json": { "schema": component_ref("Otlp") } } },
+                        "default": legacy
+                    }
+                }
+            }),
+        ),
+        (
+            "/api/bmc/otlp/test".to_string(),
+            json!({
+                "post": {
+                    "summary": "Send one test record now",
+                    "operationId": "testOtlp",
+                    "description": "Uses the stored settings, also while export is off, and waits for \
+                                    the answer, at most 10 s. 409 when no endpoint is set, or \
+                                    while another test is running.",
+                    "responses": {
+                        "200": { "description": "What happened.",
+                                 "content": { "application/json": { "schema": component_ref("OtlpTest") } } },
+                        "default": legacy
+                    }
+                }
+            }),
+        ),
+        (
             "/api/bmc/tls/certificate".to_string(),
             json!({
                 "get": {
@@ -1518,6 +1588,46 @@ pub fn document() -> Value {
         }),
     );
     let time = json!({ "type": ["string", "null"], "format": "date-time" });
+    schema_components.insert(
+        "Otlp".to_string(),
+        json!({
+            "type": "object",
+            "description": "Log export settings without secrets, and status. See GET /api/bmc/otlp.",
+            "properties": {
+                "enabled": { "type": "boolean", "description": "Records are being exported." },
+                "endpoint": { "type": ["string", "null"] },
+                "ca_certificate": { "type": ["string", "null"] },
+                "header_names": { "type": "array", "items": { "type": "string" } },
+                "include_kernel": { "type": "boolean" },
+                "status": {
+                    "type": "object",
+                    "description": "Counted since the daemon started.",
+                    "properties": {
+                        "queued": { "type": "integer", "minimum": 0 },
+                        "sent": { "type": "integer", "minimum": 0 },
+                        "dropped": { "type": "integer", "minimum": 0 },
+                        "last_success": time,
+                        "last_error": { "type": ["string", "null"] }
+                    },
+                    "required": ["queued", "sent", "dropped", "last_success", "last_error"]
+                }
+            },
+            "required": ["enabled", "endpoint", "ca_certificate", "header_names",
+                         "include_kernel", "status"]
+        }),
+    );
+    schema_components.insert(
+        "OtlpTest".to_string(),
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "status": { "type": ["integer", "null"], "description": "The server's HTTP status." },
+                "error": { "type": ["string", "null"] }
+            },
+            "required": ["ok", "status", "error"]
+        }),
+    );
     schema_components.insert(
         "TlsAcme".to_string(),
         json!({
@@ -1791,6 +1901,9 @@ mod tests {
         ("/api/bmc/storage/repair", "post"),
         ("/api/bmc/syslog", "get"),
         ("/api/bmc/syslog", "put"),
+        ("/api/bmc/otlp", "get"),
+        ("/api/bmc/otlp", "put"),
+        ("/api/bmc/otlp/test", "post"),
     ];
 
     #[test]
@@ -1852,7 +1965,8 @@ mod tests {
             let legacy = path.starts_with("/api/bmc/access")
                 || path.starts_with("/api/bmc/network/switch")
                 || path.starts_with("/api/bmc/network/address")
-                || path.starts_with("/api/bmc/tls/");
+                || path.starts_with("/api/bmc/tls/")
+                || path.starts_with("/api/bmc/otlp");
             for (_, op) in methods.as_object().unwrap() {
                 let content = &op["responses"]["default"]["content"];
                 if legacy {
@@ -2160,6 +2274,37 @@ mod tests {
                 running: true,
             };
             assert_valid("TlsAcme", &serde_json::to_value(&view).unwrap());
+        }
+    }
+
+    /// Off, and on with every field filled.
+    #[test]
+    fn what_the_otlp_endpoints_serialise_matches_the_schema() {
+        use crate::app::otlp::service::{Status, TestOutcome, View};
+        for text in [None, Some("x".to_string())] {
+            let view = View {
+                enabled: text.is_some(),
+                endpoint: text.clone(),
+                ca_certificate: text.clone(),
+                header_names: text.clone().into_iter().collect(),
+                include_kernel: true,
+                status: Status {
+                    queued: 1,
+                    sent: 2,
+                    dropped: 3,
+                    last_success: text.clone(),
+                    last_error: text,
+                },
+            };
+            assert_valid("Otlp", &serde_json::to_value(&view).unwrap());
+        }
+        for (status, error) in [(Some(200), None), (None, Some("x"))] {
+            let outcome = TestOutcome {
+                ok: status.is_some(),
+                status,
+                error,
+            };
+            assert_valid("OtlpTest", &serde_json::to_value(&outcome).unwrap());
         }
     }
 
