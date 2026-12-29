@@ -24,6 +24,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the directory URL and the names that were asked for.
 - **A name typed at a failed login is escaped once.** A space was written
   as `\\s`, so `ro ot` appeared as `user=ro\\sot` instead of `user=ro\sot`.
+- **The BMC can send its logs to an OpenTelemetry collector, or to
+  VictoriaLogs directly**, over OTLP/HTTP. It sends the daemon's own log lines
+  and the kernel's messages. It is off until you turn it on:
+  `PUT /api/bmc/otlp` with `"enabled": true` and the full URL (`endpoint`), for
+  example `http://collector.example.com:4318/v1/logs` or
+  `http://logs.example.com:9428/insert/opentelemetry/v1/logs`.
+  `POST /api/bmc/otlp/test` sends one test record and tells you the outcome.
+  - You can give a CA certificate and request headers, for example
+    `Authorization`. The board never shows the header values again, and a
+    settings backup leaves them out.
+  - When the server does not answer, the board tries again about once a minute.
+    Records wait in a small queue in memory. When the server is away for long,
+    the oldest are dropped and counted; audit lines are dropped last.
+  - Put secrets in the headers, not in the URL: the URL is shown and is part of
+    a settings backup.
+
+  For the idea
+  [BMC-Firmware#22](https://github.com/excavador-turing/BMC-Firmware/discussions/22).
+- **You can add an ECDSA 384 SSH key** (`ecdsa-sha2-nistp384`). Such a key logs
+  in only on a firmware whose SSH server accepts it too. ECDSA 521 keys are
+  still not accepted.
 
 ### Fixed
 
@@ -53,6 +74,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   count first. A body that is too large, or that breaks off, leaves an
   audit line. A collector change names `enable` with the host, port and
   protocol.
+
+## [2.59.1] — 2026-12-28
+
+### Fixed
+
+- **The BMC asks for its DHCP lease only after the VLANs are set.** With a
+  switch layout that uses VLANs, the lease request could go out while every
+  port was still in one bridge, so a DHCP server on the wrong VLAN could
+  answer. The BMC was then unreachable until the lease ran out, and a firmware
+  update could roll back. If a VLAN setting fails at boot, VLAN filtering stays
+  off and the BMC keeps an address, as before.
+  Reported, with the cause, by mdella ([@mdella](https://github.com/mdella),
+  [BMC-Firmware#312](https://github.com/excavador-turing/BMC-Firmware/issues/312)).
+  Thank you.
+  - bmcd rewrites the `/etc/network/interfaces` it wrote earlier when it
+    starts, and the new `bmcd --rewrite-interfaces` moves the VLAN lines before
+    the network starts. A firmware that runs that at boot also covers the first
+    boot after an update. A file written by hand is never touched.
 
 ## [2.59.0] — 2026-12-28
 
