@@ -34,6 +34,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   protocol on the audit line. Importing a saved configuration applies the
   collector and writes that same line with the user and the address, but only
   when the collector changed. rsyslog is then restarted one second later too.
+
+### Fixed
+
+- **The collector check creates rsyslog's work directories.** `/run` is a
+  tmpfs, so `/run/rsyslog` is gone after every boot until something creates
+  it. `rsyslogd -N1` refuses a missing work directory, and that refusal was
+  reported as a bad collector file. `GET` and `PUT /api/bmc/syslog` then
+  answered 400, and the interface hid the Collector card. The check now
+  creates `/run/rsyslog` before it runs.
+
+## [2.60.0] — 2026-12-29
+
+### Added
+
 - **The BMC can send its logs to an OpenTelemetry collector, or to
   VictoriaLogs directly**, over OTLP/HTTP. It sends the daemon's own log lines
   and the kernel's messages. It is off until you turn it on:
@@ -55,15 +69,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **You can add an ECDSA 384 SSH key** (`ecdsa-sha2-nistp384`). Such a key logs
   in only on a firmware whose SSH server accepts it too. ECDSA 521 keys are
   still not accepted.
-
-### Fixed
-
-- **The collector check creates rsyslog's work directories.** `/run` is a
-  tmpfs, so `/run/rsyslog` is gone after every boot until something creates
-  it. `rsyslogd -N1` refuses a missing work directory, and that refusal was
-  reported as a bad collector file. `GET` and `PUT /api/bmc/syslog` then
-  answered 400, and the interface hid the Collector card. The check now
-  creates `/run/rsyslog` before it runs.
 
 ## [2.59.1] — 2026-12-28
 
