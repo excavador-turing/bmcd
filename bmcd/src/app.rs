@@ -30,6 +30,7 @@ pub mod health_info;
 pub mod hostname;
 pub mod network_interfaces;
 pub mod ntp;
+pub mod otlp;
 pub mod refusal;
 pub mod sdcard_files;
 pub mod selfupdate;

@@ -219,7 +219,7 @@ impl AddressDocument {
     ///
     /// The file the board writes comes from [`crate::app::switch_interfaces::render_with`].
     /// This is the same function, so the br0 stanza cannot drift from it.
-    /// The flat preset against itself emits no `post-up` lines. Stock-file
+    /// The flat preset against itself emits no switch lines. Stock-file
     /// recognition compares significant lines only, and those lines are still
     /// the image's DHCP stanza: the ports, the wait, and the hostname. The
     /// image's old [`NFS_HOOK_LINE`] is ignored and not written. The
@@ -429,14 +429,17 @@ mod tests {
     }
 
     #[test]
-    fn render_is_the_flat_file_and_emits_no_post_up() {
+    fn render_is_the_flat_file_and_emits_no_switch_lines() {
         use crate::app::switch_document::Preset;
         use crate::app::switch_interfaces::render_with;
         for doc in [AddressDocument::Dhcp, AddressDocument::Static(lan())] {
             let text = doc.render();
             assert_eq!(text, render_with(&doc, &Preset::flat().expand(), false));
             assert!(
-                !text.lines().any(|line| line.trim().starts_with("post-up")),
+                !text.lines().any(|line| {
+                    let line = line.trim();
+                    line.starts_with("pre-up") || line.starts_with("post-up")
+                }),
                 "{text}"
             );
         }

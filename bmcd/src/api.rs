@@ -19,6 +19,7 @@ pub mod legacy;
 pub mod metrics;
 pub mod network;
 pub mod openapi;
+pub mod otlp;
 pub mod paths;
 pub mod responses;
 pub mod ssh_keys;

@@ -330,9 +330,8 @@ impl SwitchService {
     /// VLANs. `None` when it all is.
     ///
     /// The `interfaces` file matching the document only says `ifup` was given
-    /// the right lines. If `ifup br0` stopped before the `post-up` lines ran
-    /// (DHCP failing on an untagged, unfiltered bridge is enough), the VLANs
-    /// are not there and the file is no evidence otherwise.
+    /// the right lines. If one of the VLAN lines failed at boot, filtering
+    /// was left off and the file is no evidence otherwise.
     fn kernel_drift(&self, document: &SwitchDocument) -> Option<String> {
         if document.second_uplink.bonded() && !self.bond_present() {
             return Some(format!("{BOND} does not exist"));
@@ -478,6 +477,12 @@ impl SwitchService {
                         "healed {} from confirmed switch document",
                         self.interfaces_path.display()
                     );
+                    // The same document in other words (an earlier version
+                    // wrote the VLAN lines as `post-up`): there is nothing to
+                    // plan, so look at the kernel, as for a matching file.
+                    if baseline == document {
+                        return Ok((None, true));
+                    }
                     Ok((Some(baseline), false))
                 }
                 Err(HandWrittenInterfaces) => {
@@ -517,8 +522,8 @@ impl SwitchService {
                  running its boot lines once",
                 self.interfaces_path.display()
             );
-            // With no bond the plan has to make it; otherwise only the
-            // `post-up` part is missing, which is what the file's lines are.
+            // With no bond the plan has to make it; otherwise only the VLAN
+            // part is missing, which is what the file's hook lines are.
             let baseline = if document.second_uplink.bonded() && !self.bond_present() {
                 Preset::flat().expand()
             } else {
@@ -1922,8 +1927,96 @@ mod tests {
         assert_eq!(rig.service.view().await.running, document);
     }
 
-    /// `ifup br0` stopped before its `post-up` lines ran (DHCP failing on an
-    /// unfiltered bridge is enough): the file is right and the switch is not.
+    /// What an earlier version wrote: the same lines as `post-up`, which run
+    /// after the DHCP client has started.
+    fn post_up_file(address: &AddressDocument, document: &SwitchDocument) -> String {
+        use crate::app::switch_applier::{is_best_effort, layout_plan};
+        let new = render_with(address, document, true);
+        let mut old: String = new
+            .lines()
+            .filter(|l| !l.starts_with("  pre-up ") && !l.starts_with("  post-up bridge"))
+            .filter(|l| !l.starts_with("  post-up ip link set dev br0"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let baseline = crate::app::switch_interfaces::boot_baseline(document);
+        for command in layout_plan(&baseline, document) {
+            let tolerated = if is_best_effort(&command) {
+                " || true"
+            } else {
+                ""
+            };
+            old.push_str(&format!("  post-up {}{tolerated}\n", command.join(" ")));
+        }
+        old
+    }
+
+    /// An updated board still has the file with `post-up` VLAN lines. It is
+    /// rewritten at start, and nothing is run when the kernel already matches.
+    #[tokio::test]
+    async fn boot_heal_rewrites_a_post_up_file_and_keeps_the_address() {
+        let fixed = AddressDocument::Static(crate::app::address_document::StaticAddress {
+            address: "10.0.0.5".parse().unwrap(),
+            prefix: 24,
+            gateway: Some("10.0.0.1".parse().unwrap()),
+            dns: Vec::new(),
+            search: None,
+        });
+        let mut backup = lag_trunk();
+        backup.second_uplink = SecondUplink::ActiveBackup;
+        for (document, address) in [
+            (trunk(), AddressDocument::Dhcp),
+            (trunk(), fixed),
+            (lag_trunk(), AddressDocument::Dhcp),
+            (backup, AddressDocument::Dhcp),
+        ] {
+            let bonded = document.second_uplink.bonded();
+            let mut rig = booted("switch-heal-post-up", &document, true, bonded);
+            rig.service.backup_capability = rig.dir.path().join("tp2_active_backup");
+            std::fs::write(&rig.service.backup_capability, "1").unwrap();
+            let old = post_up_file(&address, &document);
+            assert!(
+                old.contains("  post-up bridge vlan add dev br0 vid 10"),
+                "{old}"
+            );
+            assert!(!old.contains("  pre-up "), "{old}");
+            assert_eq!(address_for_rewrite(&old).as_ref(), Ok(&address));
+            assert_eq!(switch_from_header(&old), Some(document.clone()));
+            std::fs::write(&rig.interfaces, &old).unwrap();
+            rig.exec.set_vlans(&show_vlans_json(&document));
+
+            rig.service.boot_apply().await.expect("heal");
+            assert_eq!(
+                std::fs::read_to_string(&rig.interfaces).unwrap(),
+                render_with(&address, &document, true)
+            );
+            assert_eq!(rig.exec.ran(), Vec::<String>::new());
+            assert_eq!(rig.service.view().await.running, document);
+        }
+    }
+
+    /// The old file's lines may have stopped part-way: rewriting the file must
+    /// not skip the look at the kernel.
+    #[tokio::test]
+    async fn boot_heal_of_a_post_up_file_still_repairs_the_switch() {
+        let document = trunk();
+        let rig = booted("switch-heal-post-up-drift", &document, false, false);
+        std::fs::write(
+            &rig.interfaces,
+            post_up_file(&AddressDocument::Dhcp, &document),
+        )
+        .unwrap();
+        rig.exec.set_vlans("[]");
+
+        rig.service.boot_apply().await.expect("heal");
+        assert!(
+            rig.exec.ran_any("vlan_filtering 1"),
+            "{:#?}",
+            rig.exec.ran()
+        );
+    }
+
+    /// A VLAN line failed at boot, so filtering was left off: the file is
+    /// right and the switch is not.
     #[tokio::test]
     async fn boot_heal_runs_the_boot_lines_when_the_file_matches_but_filtering_is_off() {
         let document = trunk();
