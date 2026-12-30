@@ -64,10 +64,13 @@ use std::{
     io::Read,
     os::unix::net::UnixDatagram,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
-use tracing_appender::{non_blocking::WorkerGuard, rolling::Rotation};
+use tracing::Metadata;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
 const HTTP_PORT: u16 = 80;
@@ -107,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
         .expect("clap requires `config` to run the daemon")
         .into();
     let config = Config::load(&config_path).context("Error parsing config file")?;
-    let _logger_lifetime = init_logger(&config.log);
+    init_logger(&config.log);
     // Log export over OTLP, off unless it is set up. Started first, so that
     // what follows is in it.
     let otlp = Data::new(app::otlp::service::OtlpService::system());
@@ -438,105 +441,188 @@ async fn redirect(
         .finish()
 }
 
-fn init_logger(log_config: &Log) -> WorkerGuard {
-    let file_appender = tracing_appender::rolling::Builder::new()
-        .rotation(Rotation::HOURLY)
-        .max_log_files(3)
-        .filename_prefix("bmcd")
-        .filename_suffix("log")
-        .build(std::env::temp_dir())
-        .expect("error setting up log rotation");
-
-    let (bmcd_log, guard) = tracing_appender::non_blocking(file_appender);
-    let full_layer = tracing_subscriber::fmt::layer()
-        .with_writer(bmcd_log)
-        .with_ansi(log_config.coloring);
-
+fn init_logger(log_config: &Log) {
     let filter = EnvFilter::builder().parse_lossy(log_config.directive.clone());
     let stdout_layer = log_config.stdout.then_some(
         tracing_subscriber::fmt::layer()
             .without_time()
             .with_ansi(log_config.coloring)
             .with_writer(std::io::stdout)
-            .compact(),
+            .compact()
+            .with_filter(filter.clone()),
     );
 
-    let layers = full_layer.and_then(stdout_layer).with_filter(filter);
-
-    // The audit target goes to the system log as well as to the rotating
-    // file. Both `/tmp` and `/var/log` are tmpfs on this board, so a line that
-    // only reaches the file is gone at the next boot -- and a reboot is
-    // exactly the event you would be trying to account for. Whether syslogd
-    // then forwards anywhere is /etc/default/syslogd's business, not this
-    // daemon's.
-    let audit_layer = SyslogSink::open().map(|sink| {
-        tracing_subscriber::fmt::layer()
-            .with_writer(sink)
-            .with_ansi(false)
-            .without_time()
-            .with_level(false)
-            .with_target(false)
-            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                meta.target() == "audit"
-            }))
-    });
+    // Every event at info and above goes to /dev/log. Debug and trace stay
+    // on stdout. A missing socket is not fatal: the sink reconnects when
+    // rsyslog appears. Audit lines keep their own filter: a `warn` directive
+    // must not hide an audit info line, which is how hive already treated
+    // `target == "audit"`.
+    let sink = SyslogSink::new();
+    let audit_layer = tracing_subscriber::fmt::layer()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target() == "audit" && *meta.level() <= tracing::Level::INFO
+        }));
+    let syslog_layer = tracing_subscriber::fmt::layer()
+        .with_writer(sink)
+        .with_ansi(false)
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_filter(filter)
+        .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target() != "audit" && *meta.level() <= tracing::Level::INFO
+        }));
 
     tracing_subscriber::registry()
-        .with(layers)
+        .with(stdout_layer)
         .with(audit_layer)
+        .with(syslog_layer)
         .with(app::otlp::layer(&log_config.directive))
         .init();
 
     tracing::info!("Turing Pi 2 BMC Daemon v{}", env!("CARGO_PKG_VERSION"));
-    guard
 }
+
+const SYSLOG_PATH: &str = "/dev/log";
 
 /// Writes each formatted line to the system log as one datagram.
 ///
-/// BusyBox `syslogd` listens on `/dev/log`, so this is all it takes to put a
-/// line somewhere that outlives the process and can be forwarded off the
-/// board. No syslog crate: the wire format for a local datagram is a priority
-/// in angle brackets and then the text, and pulling a dependency in to write
-/// eight bytes would be the larger change.
+/// rsyslog listens on `/dev/log`. No syslog crate: the wire format for a
+/// local datagram is a priority in angle brackets and then the text.
 #[derive(Clone)]
 struct SyslogSink {
-    socket: Arc<UnixDatagram>,
+    path: Arc<PathBuf>,
+    socket: Arc<std::sync::Mutex<Option<UnixDatagram>>>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl SyslogSink {
-    /// `None` when there is no system log to write to -- a workstation
-    /// running the tests, or a board whose syslogd has not started. The audit
-    /// line still reaches the rotating file in that case; this is the second
-    /// copy, not the only one.
-    fn open() -> Option<Self> {
-        let socket = UnixDatagram::unbound().ok()?;
-        match socket.connect("/dev/log") {
-            Ok(()) => Some(SyslogSink {
-                socket: Arc::new(socket),
-            }),
-            Err(e) => {
-                eprintln!("no system log for audit lines: {e}");
-                None
-            }
+    /// Always present. A missing `/dev/log` is not an error: tests, and a
+    /// board whose rsyslog has not started, reconnect on the next line.
+    fn new() -> Self {
+        Self::open_at(Path::new(SYSLOG_PATH))
+    }
+
+    fn open_at(path: &Path) -> Self {
+        SyslogSink {
+            path: Arc::new(path.to_path_buf()),
+            socket: Arc::new(std::sync::Mutex::new(connect_log(path))),
+            dropped: Arc::new(AtomicU64::new(0)),
         }
     }
+
+    fn make_writer_for_pri(&self, pri: u8) -> SyslogLine {
+        SyslogLine {
+            path: self.path.clone(),
+            socket: self.socket.clone(),
+            dropped: self.dropped.clone(),
+            pri,
+            line: Vec::new(),
+        }
+    }
+}
+
+fn connect_log(path: &Path) -> Option<UnixDatagram> {
+    let socket = UnixDatagram::unbound().ok()?;
+    // A full receiver must drop the line rather than stall the daemon.
+    socket.set_nonblocking(true).ok()?;
+    socket.connect(path).ok()?;
+    Some(socket)
+}
+
+fn syslog_priority(meta: &Metadata<'_>) -> u8 {
+    let facility = if meta.target() == "audit" { 10 } else { 16 };
+    let severity = match *meta.level() {
+        tracing::Level::ERROR => 3,
+        tracing::Level::WARN => 4,
+        _ => 6,
+    };
+    facility * 8 + severity
+}
+
+/// Control characters would split a datagram or hide bytes from a reader.
+/// Newlines become spaces so the event stays one line; other controls,
+/// including NUL, are written as `\xHH`.
+fn escape_syslog_text(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    for &byte in input {
+        match byte {
+            b'\n' | b'\r' => out.push(b' '),
+            0x00..=0x1f | 0x7f => {
+                out.extend_from_slice(format!("\\x{byte:02x}").as_bytes());
+            }
+            _ => out.push(byte),
+        }
+    }
+    out
 }
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SyslogSink {
     type Writer = SyslogLine;
 
     fn make_writer(&'a self) -> Self::Writer {
-        SyslogLine {
-            socket: self.socket.clone(),
-            line: Vec::new(),
-        }
+        self.make_writer_for_pri(6 + 16 * 8)
+    }
+
+    fn make_writer_for(&'a self, meta: &Metadata<'_>) -> Self::Writer {
+        self.make_writer_for_pri(syslog_priority(meta))
     }
 }
 
 /// One event, accumulated and sent when the formatter is done with it.
 struct SyslogLine {
-    socket: Arc<UnixDatagram>,
+    path: Arc<PathBuf>,
+    socket: Arc<std::sync::Mutex<Option<UnixDatagram>>>,
+    dropped: Arc<AtomicU64>,
+    pri: u8,
     line: Vec<u8>,
+}
+
+impl SyslogLine {
+    fn send(&self, datagram: &[u8]) {
+        let Ok(mut slot) = self.socket.lock() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if slot.is_none() {
+            *slot = connect_log(&self.path);
+        }
+        let sent = slot
+            .as_ref()
+            .is_some_and(|socket| socket.send(datagram).is_ok());
+        if !sent {
+            *slot = connect_log(&self.path);
+            let resent = slot
+                .as_ref()
+                .is_some_and(|socket| socket.send(datagram).is_ok());
+            if !resent {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.report_drops(&mut slot);
+    }
+
+    /// A drop is counted, then named on the next line that does arrive.
+    /// The report is written straight to the socket so it cannot recurse.
+    fn report_drops(&self, slot: &mut Option<UnixDatagram>) {
+        let n = self.dropped.swap(0, Ordering::Relaxed);
+        if n == 0 {
+            return;
+        }
+        let report = format!("<132>bmcd[{}]: {n} log lines dropped", std::process::id());
+        let sent = slot
+            .as_ref()
+            .is_some_and(|socket| socket.send(report.as_bytes()).is_ok());
+        if !sent {
+            self.dropped.fetch_add(n, Ordering::Relaxed);
+        }
+    }
 }
 
 impl std::io::Write for SyslogLine {
@@ -550,17 +636,13 @@ impl std::io::Write for SyslogLine {
             return Ok(());
         }
 
-        // authpriv.info: facility 10, severity 6. An audit trail is what
-        // authpriv is for, and a reader filtering their collector by facility
-        // should find these where they expect them.
-        let mut datagram = format!("<86>bmcd[{}]: ", std::process::id()).into_bytes();
-        datagram.extend_from_slice(self.line.trim_ascii_end());
+        let mut datagram = format!("<{}>bmcd[{}]: ", self.pri, std::process::id()).into_bytes();
+        datagram.extend_from_slice(&escape_syslog_text(self.line.trim_ascii_end()));
         self.line.clear();
 
         // A full or absent socket must never take the daemon down, and must
-        // never turn into a log line of its own -- that is how a logging path
-        // becomes the outage.
-        let _ = self.socket.send(&datagram);
+        // never turn into a log line of its own.
+        self.send(&datagram);
         Ok(())
     }
 }
@@ -1672,5 +1754,273 @@ mod tests {
             .try_get_matches_from(["bmcd", "--not-an-option"])
             .is_err());
         assert!(command_line().try_get_matches_from(["bmcd"]).is_err());
+    }
+
+    fn syslog_meta(target: &'static str, level: tracing::Level) -> tracing::Metadata<'static> {
+        tracing::Metadata::new(
+            "event",
+            target,
+            level,
+            None,
+            None,
+            None,
+            tracing::field::FieldSet::new(&[], tracing::callsite::Identifier(&Dummy)),
+            tracing::metadata::Kind::EVENT,
+        )
+    }
+
+    struct Dummy;
+    impl tracing::callsite::Callsite for Dummy {
+        fn set_interest(&self, _: tracing::subscriber::Interest) {}
+        fn metadata(&self) -> &tracing::Metadata<'_> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn syslog_priority_follows_level_and_facility() {
+        assert_eq!(
+            syslog_priority(&syslog_meta("audit", tracing::Level::ERROR)),
+            83
+        );
+        assert_eq!(
+            syslog_priority(&syslog_meta("audit", tracing::Level::WARN)),
+            84
+        );
+        assert_eq!(
+            syslog_priority(&syslog_meta("audit", tracing::Level::INFO)),
+            86
+        );
+        assert_eq!(
+            syslog_priority(&syslog_meta("bmcd", tracing::Level::ERROR)),
+            131
+        );
+        assert_eq!(
+            syslog_priority(&syslog_meta("bmcd", tracing::Level::WARN)),
+            132
+        );
+        assert_eq!(
+            syslog_priority(&syslog_meta("bmcd", tracing::Level::INFO)),
+            134
+        );
+    }
+
+    fn bind_log(dir: &tempfile::TempDir) -> (PathBuf, UnixDatagram) {
+        let path = dir.path().join("log");
+        let socket = UnixDatagram::bind(&path).expect("bind");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        (path, socket)
+    }
+
+    fn recv_line(socket: &UnixDatagram) -> String {
+        let mut buf = [0u8; 2048];
+        let n = socket.recv(&mut buf).expect("datagram");
+        String::from_utf8(buf[..n].to_vec()).expect("utf8")
+    }
+
+    fn with_syslog(path: &Path, directive: &str, emit: impl FnOnce()) {
+        let sink = SyslogSink::open_at(path);
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(sink.clone())
+                    .with_ansi(false)
+                    .without_time()
+                    .with_level(false)
+                    .with_target(false)
+                    .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                        meta.target() == "audit" && *meta.level() <= tracing::Level::INFO
+                    })),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(sink)
+                    .with_ansi(false)
+                    .without_time()
+                    .with_level(false)
+                    .with_target(false)
+                    .with_filter(EnvFilter::builder().parse_lossy(directive))
+                    .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                        meta.target() != "audit" && *meta.level() <= tracing::Level::INFO
+                    })),
+            );
+        tracing::subscriber::with_default(subscriber, emit);
+    }
+
+    #[test]
+    fn a_datagram_carries_priority_facility_and_the_wire_prefix() {
+        let dir = tempfile::TempDir::with_prefix("bmcd-syslog-pri").expect("temp dir");
+        let (path, socket) = bind_log(&dir);
+        with_syslog(&path, "info", || {
+            tracing::info!(target: "audit", "audit-info");
+            tracing::warn!("plain-warn");
+            tracing::error!("plain-error");
+        });
+
+        let audit = recv_line(&socket);
+        assert!(
+            audit.starts_with(&format!("<86>bmcd[{}]: ", std::process::id())),
+            "{audit}"
+        );
+        assert!(audit.contains("audit-info"), "{audit}");
+        assert!(!audit.contains('\n'), "{audit}");
+
+        let warn = recv_line(&socket);
+        assert!(
+            warn.starts_with(&format!("<132>bmcd[{}]: ", std::process::id())),
+            "{warn}"
+        );
+        assert!(warn.contains("plain-warn"), "{warn}");
+
+        let error = recv_line(&socket);
+        assert!(
+            error.starts_with(&format!("<131>bmcd[{}]: ", std::process::id())),
+            "{error}"
+        );
+        assert!(error.contains("plain-error"), "{error}");
+    }
+
+    #[test]
+    fn a_warn_directive_still_sends_audit_info() {
+        let dir = tempfile::TempDir::with_prefix("bmcd-syslog-audit-warn").expect("temp dir");
+        let (path, socket) = bind_log(&dir);
+        socket.set_nonblocking(true).expect("nonblocking receiver");
+        with_syslog(&path, "warn", || {
+            tracing::info!(target: "audit", "audit-must-still-reach-the-log");
+            tracing::info!("plain-info-must-stay-off-the-log");
+        });
+
+        let line = recv_line(&socket);
+        assert!(line.contains("audit-must-still-reach-the-log"), "{line}");
+        let mut buf = [0u8; 2048];
+        assert!(
+            socket.recv(&mut buf).is_err(),
+            "plain info reached the system log under a warn directive"
+        );
+    }
+
+    #[test]
+    fn a_debug_event_is_not_sent() {
+        let dir = tempfile::TempDir::with_prefix("bmcd-syslog-debug").expect("temp dir");
+        let (path, socket) = bind_log(&dir);
+        socket.set_nonblocking(true).expect("nonblocking receiver");
+        with_syslog(&path, "debug", || {
+            tracing::debug!("debug-must-stay-on-stdout");
+            tracing::info!("info-must-reach-the-log");
+        });
+
+        let line = recv_line(&socket);
+        assert!(line.contains("info-must-reach-the-log"), "{line}");
+        let mut buf = [0u8; 2048];
+        assert!(
+            socket.recv(&mut buf).is_err(),
+            "debug reached the system log"
+        );
+    }
+
+    #[test]
+    fn a_missing_dev_log_is_not_an_error() {
+        let sink = SyslogSink::open_at(Path::new("/no/such/bmcd-dev-log"));
+        use tracing_subscriber::fmt::MakeWriter;
+        let mut writer = sink.make_writer_for(&syslog_meta("bmcd", tracing::Level::INFO));
+        writer.write_all(b"no-logger\n").expect("write");
+    }
+
+    #[test]
+    fn the_sink_reconnects_after_the_logger_restarts() {
+        let dir = tempfile::TempDir::with_prefix("bmcd-syslog-reconnect").expect("temp dir");
+        let (path, first) = bind_log(&dir);
+        let sink = SyslogSink::open_at(&path);
+
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut writer = sink.make_writer_for(&syslog_meta("bmcd", tracing::Level::INFO));
+            writer.write_all(b"before-restart\n").expect("write");
+        }
+        let before = recv_line(&first);
+        assert!(before.contains("before-restart"), "{before}");
+
+        drop(first);
+        std::fs::remove_file(&path).ok();
+
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut writer = sink.make_writer_for(&syslog_meta("bmcd", tracing::Level::INFO));
+            writer.write_all(b"during-restart\n").expect("write");
+        }
+
+        let second = UnixDatagram::bind(&path).expect("rebind");
+        second
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut writer = sink.make_writer_for(&syslog_meta("bmcd", tracing::Level::INFO));
+            writer.write_all(b"after-restart\n").expect("write");
+        }
+        let after = recv_line(&second);
+        assert!(after.contains("after-restart"), "{after}");
+        assert!(
+            after.starts_with(&format!("<134>bmcd[{}]: ", std::process::id())),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn a_full_socket_does_not_block() {
+        let dir = tempfile::TempDir::with_prefix("bmcd-syslog-full").expect("temp dir");
+        let (path, socket) = bind_log(&dir);
+        let sink = SyslogSink::open_at(&path);
+        let started = std::time::Instant::now();
+        let mut i = 0;
+        while sink.dropped.load(Ordering::Relaxed) == 0 && i < 50_000 {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut writer = sink.make_writer_for(&syslog_meta("bmcd", tracing::Level::INFO));
+            let line = format!("fill-{i}-{}\n", "x".repeat(512));
+            writer.write_all(line.as_bytes()).expect("write");
+            i += 1;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a full log socket blocked the sender"
+        );
+        assert!(
+            sink.dropped.load(Ordering::Relaxed) > 0,
+            "the socket never filled, so nothing was dropped"
+        );
+        // Drain what arrived, then the next line names the drops.
+        socket.set_nonblocking(true).expect("nonblocking");
+        let mut buf = [0u8; 2048];
+        while socket.recv(&mut buf).is_ok() {}
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut writer = sink.make_writer_for(&syslog_meta("bmcd", tracing::Level::INFO));
+            writer.write_all(b"after-full\n").expect("write");
+        }
+        let after = recv_line(&socket);
+        assert!(after.contains("after-full"), "{after}");
+        let report = recv_line(&socket);
+        assert!(report.contains("log lines dropped"), "{report}");
+        drop(socket);
+    }
+
+    #[test]
+    fn nul_and_line_breaks_are_escaped_onto_one_line() {
+        assert_eq!(escape_syslog_text(b"ab\0c\nd\re\x7f"), b"ab\\x00c d e\\x7f");
+
+        let dir = tempfile::TempDir::with_prefix("bmcd-syslog-escape").expect("temp dir");
+        let (path, socket) = bind_log(&dir);
+        with_syslog(&path, "info", || {
+            tracing::info!("typed {}", "root\0\nadmin");
+        });
+        let line = recv_line(&socket);
+        assert!(!line.contains('\0'), "{line:?}");
+        assert!(!line.contains('\n'), "{line:?}");
+        assert!(line.contains("root\\x00 admin"), "{line}");
     }
 }

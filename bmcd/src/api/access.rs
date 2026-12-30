@@ -22,8 +22,8 @@
 //!
 //! NOT THE LEGACY DISPATCHER, and that is the point. Every `opt=set` call is
 //! written to the audit log with its whole query string (`legacy::audit`), so
-//! a password routed through it would be recorded in clear in
-//! `/tmp/bmcd.<date>.log` and in remote syslog once that lands. These
+//! a password routed through it would be recorded in clear in the
+//! system log. These
 //! handlers take a JSON body, log the ACTION and the actor and never the
 //! secret.
 //!
@@ -432,7 +432,7 @@ async fn set_password(
         }
         Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            tracing::error!("chpasswd refused the change: {stderr}");
+            tracing::error!("chpasswd refused the change");
             Err(LegacyResponse::from(anyhow::anyhow!(
                 "the system refused the change: {stderr}"
             )))

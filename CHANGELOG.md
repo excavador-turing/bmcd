@@ -10,6 +10,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **bmcd writes every log line to the system log**, not only audit lines.
+  The hourly files in `/tmp` are gone. Audit lines keep authpriv; other
+  lines use local0. Debug and trace stay on stdout. A missing `/dev/log`
+  is not an error. A full socket drops the line rather than stalling the
+  daemon, and the next line that arrives names how many were dropped.
+- **Audit lines ignore `log.directive`.** A `warn` directive used to drop
+  audit info. Audit still goes to the system log at info, as it did on hive.
+
 ## [2.60.0] — 2026-12-29
 
 ### Added
