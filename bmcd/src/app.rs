@@ -46,6 +46,7 @@ mod switch_links;
 pub(crate) mod switch_qos;
 pub mod switch_service;
 pub mod sysfs;
+pub mod syslog;
 pub mod thermal_info;
 pub mod transfer_action;
 pub mod update_check;

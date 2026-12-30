@@ -39,7 +39,10 @@
 //! already knows those types.
 
 use crate::app::bmc_application::{BmcApplication, NodeInfoUpdate};
+use crate::app::syslog::{Collector, Proposal, Settings};
+use crate::authentication::authentication_context::Actor;
 use crate::hal::NodeId;
+use actix_web::{HttpMessage, HttpRequest};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -72,6 +75,8 @@ pub struct ConfigExport {
     pub ntp_servers: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firmware_sources: Option<crate::app::firmware_sources::Sources>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syslog: Option<crate::app::syslog::Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<Vec<NodeSettings>>,
 }
@@ -106,6 +111,11 @@ pub async fn export(bmc: &BmcApplication) -> ConfigExport {
         .map(|raw| crate::app::hostname::trimmed(&raw));
     let ntp = crate::app::ntp::load().await;
     let sources = crate::app::firmware_sources::load().await;
+    // The first read can write the collector file and run `rsyslogd -N1`.
+    let syslog = tokio::task::spawn_blocking(|| Collector::board().load())
+        .await
+        .ok()
+        .and_then(Result::ok);
 
     let nodes = match bmc.get_node_infos().await {
         Ok(infos) => Some(
@@ -143,6 +153,9 @@ pub async fn export(bmc: &BmcApplication) -> ConfigExport {
         // own default alone rather than clear it.
         ntp_servers: (!ntp.servers.is_empty()).then_some(ntp.servers),
         firmware_sources: Some(sources),
+        // An empty host is the shipped default. Exporting it would turn the
+        // collector off on the board that restores this file.
+        syslog: syslog.filter(|settings| !settings.host.is_empty()),
         nodes,
     }
 }
@@ -156,7 +169,11 @@ pub async fn export(bmc: &BmcApplication) -> ConfigExport {
 ///
 /// The network configuration is not here and never will be: it is per-board by
 /// definition, and it already has its own reset path.
-pub async fn import(bmc: &BmcApplication, document: &ConfigExport) -> Result<ImportReport, String> {
+pub async fn import(
+    bmc: &BmcApplication,
+    document: &ConfigExport,
+    requester: &Requester,
+) -> Result<ImportReport, String> {
     if document.format_version != FORMAT_VERSION {
         return Err(format!(
             "this export is format {} and this daemon reads format {FORMAT_VERSION}",
@@ -202,6 +219,17 @@ pub async fn import(bmc: &BmcApplication, document: &ConfigExport) -> Result<Imp
         report
             .skipped
             .push("firmware sources: not in the export".into());
+    }
+
+    if let Some(syslog) = &document.syslog {
+        match import_collector(Collector::board(), syslog, requester).await {
+            Ok(()) => report.applied.push("collector".into()),
+            Err(e) => report.failed.push(format!("collector: {e}")),
+        }
+    } else {
+        report
+            .skipped
+            .push("collector: not in the export, so the board keeps its own".into());
     }
 
     if let Some(nodes) = &document.nodes {
@@ -252,6 +280,107 @@ fn node_id(id: u8) -> Option<NodeId> {
     }
 }
 
+/// Who sent an import, for the audit line of the collector.
+pub struct Requester {
+    user: String,
+    peer: String,
+}
+
+impl From<&HttpRequest> for Requester {
+    fn from(request: &HttpRequest) -> Self {
+        Self {
+            user: request
+                .extensions()
+                .get::<Actor>()
+                .map_or_else(|| "unattributed".to_string(), ToString::to_string),
+            peer: request
+                .connection_info()
+                .peer_addr()
+                .unwrap_or("-")
+                .to_string(),
+        }
+    }
+}
+
+/// Stores the collector of a document, and restarts rsyslog when it changed.
+/// The restart waits as after a `PUT`: the old collector then still receives
+/// the audit line that names the new one.
+async fn import_collector(
+    collector: Collector,
+    wanted: &Settings,
+    requester: &Requester,
+) -> Result<(), String> {
+    let proposal = Proposal {
+        enable: wanted.enable,
+        host: Some(wanted.host.clone()),
+        port: Some(wanted.port),
+        protocol: Some(wanted.protocol),
+    };
+    let store = collector.clone();
+    let stored = tokio::task::spawn_blocking(move || {
+        let before = store.load().ok();
+        let after = store.store(proposal)?;
+        Ok::<_, crate::app::syslog::Error>((before.as_ref() != Some(&after), after))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|stored| stored.map_err(|e| e.to_string()));
+
+    match stored {
+        Ok((false, _)) => Ok(()),
+        Ok((true, settings)) => {
+            audit_imported_collector(&settings, requester, true);
+            tokio::spawn(async move {
+                tokio::time::sleep(collector.restart_delay()).await;
+                let _ = tokio::task::spawn_blocking(move || collector.restart()).await;
+            });
+            Ok(())
+        }
+        Err(e) => {
+            audit_imported_collector(wanted, requester, false);
+            Err(e)
+        }
+    }
+}
+
+/// A config import never logs the document. A collector change still names
+/// the new host, the same line `PUT /api/bmc/syslog` writes.
+fn audit_imported_collector(settings: &Settings, requester: &Requester, ok: bool) {
+    let value = format!(
+        "enable={},host={},port={},protocol={}",
+        settings.enable,
+        escape_audit(&settings.host),
+        settings.port,
+        settings.protocol.as_str()
+    );
+    let (result, error) = if ok { ("ok", "-") } else { ("error", "failed") };
+    tracing::info!(
+        target: "audit",
+        "action=syslog value={value} user={} peer={} result={result} method=- path=config-import error={error}",
+        escape_audit(&requester.user),
+        escape_audit(&requester.peer),
+    );
+}
+
+fn escape_audit(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars().take(128) {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ' ' => out.push_str("\\s"),
+            '"' => out.push_str("\\\""),
+            '=' => out.push_str("\\="),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    if out.is_empty() {
+        "-".to_string()
+    } else {
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +397,7 @@ mod tests {
             hostname: Some("my-board-a".into()),
             ntp_servers: Some(vec!["192.0.2.1".into()]),
             firmware_sources: None,
+            syslog: None,
             nodes: Some(vec![NodeSettings {
                 id: 1,
                 name: Some("worker-1".into()),
@@ -344,5 +474,110 @@ mod tests {
         assert!(node_id(4).is_some());
         assert!(node_id(0).is_none());
         assert!(node_id(5).is_none());
+    }
+
+    #[test]
+    fn an_empty_collector_is_left_out_of_the_export() {
+        let settings = crate::app::syslog::Settings::default();
+        assert!(settings.host.is_empty());
+        let exported = Some(settings).filter(|s| !s.host.is_empty());
+        assert!(exported.is_none());
+
+        let json = serde_json::to_value(ConfigExport {
+            format_version: FORMAT_VERSION,
+            exported_at: "2026-12-29T00:00:00Z".into(),
+            exported_from: ExportOrigin {
+                hostname: None,
+                board_serial: None,
+                firmware: None,
+            },
+            hostname: None,
+            ntp_servers: None,
+            firmware_sources: None,
+            syslog: exported,
+            nodes: None,
+        })
+        .unwrap();
+        assert!(json.get("syslog").is_none(), "{json}");
+    }
+
+    #[test]
+    fn an_imported_collector_line_names_enable_and_the_host() {
+        let settings = crate::app::syslog::Settings {
+            enable: true,
+            host: "logs.example".into(),
+            port: 514,
+            protocol: crate::app::syslog::Protocol::Udp,
+        };
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        audit_imported_collector(&settings, &ada(), true);
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("action=syslog"), "{log}");
+        assert!(
+            log.contains("value=enable=true,host=logs.example,port=514,protocol=udp"),
+            "{log}"
+        );
+        assert!(!log.contains("value=changed"), "{log}");
+        assert!(log.contains("user=ada\\s(bearer) peer=192.0.2.8 "), "{log}");
+    }
+
+    fn ada() -> Requester {
+        Requester {
+            user: "ada (bearer)".into(),
+            peer: "192.0.2.8".into(),
+        }
+    }
+
+    /// Importing what the board already has is not a change.
+    #[tokio::test]
+    async fn an_unchanged_collector_writes_no_line_and_restarts_nothing() {
+        let dir = tempfile::TempDir::with_prefix("import-collector").unwrap();
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = restarts.clone();
+        let collector = Collector::for_test(dir.path(), std::sync::Arc::new(|| Ok(())))
+            .with_restart(std::sync::Arc::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        let settings = Settings {
+            enable: true,
+            host: "logs.example".into(),
+            port: 514,
+            protocol: crate::app::syslog::Protocol::Udp,
+        };
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for _ in 0..3 {
+            import_collector(collector.clone(), &settings, &ada())
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("action=syslog").count(), 1, "{log}");
+        assert_eq!(restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }

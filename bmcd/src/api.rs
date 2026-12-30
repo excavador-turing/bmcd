@@ -26,6 +26,7 @@ pub mod paths;
 pub mod responses;
 pub mod ssh_keys;
 pub mod storage;
+pub mod syslog;
 pub mod tls;
 pub mod x509_name;
 use self::into_legacy_response::{LegacyResponse, LegacyResult};

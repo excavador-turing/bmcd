@@ -281,6 +281,10 @@ fn components() -> serde_json::Map<String, Value> {
             )),
         ),
         (
+            "SyslogSettings",
+            serde_json::to_value(schemars::schema_for!(crate::app::syslog::Settings)),
+        ),
+        (
             "NodeInfo",
             serde_json::to_value(schemars::schema_for!(crate::app::bmc_application::NodeInfo)),
         ),
@@ -1275,6 +1279,61 @@ fn access_paths() -> Vec<(String, Value)> {
             }),
         ),
         (
+            "/api/bmc/syslog".to_string(),
+            json!({
+                "get": {
+                    "summary": "The collector this board ships logs to",
+                    "operationId": "getSyslog",
+                    "description": "Whether forwarding is on, and the host, port and protocol \
+                                    last set. Defaults are port 514 and UDP. A `-R` set by hand \
+                                    in `/etc/default/syslogd` is imported as UDP the first time \
+                                    this is read, if `/etc/bmcd/syslog.json` is absent; that \
+                                    defaults file is left untouched. There is no legacy form. \
+                                    Refused while the board is on its factory password.",
+                    "responses": {
+                        "200": { "description": "The collector settings.",
+                                 "content": { "application/json": { "schema": component_ref("SyslogSettings") } } },
+                        "default": problem
+                    }
+                },
+                "put": {
+                    "summary": "Set the collector this board ships logs to",
+                    "operationId": "putSyslog",
+                    "description": "Takes `enable`, and optionally `host`, `port` and `protocol` \
+                                    (`udp` or `tcp`). The host is a hostname, an IPv4 address or \
+                                    `[IPv6]`; anything else is refused, because it is written \
+                                    into a config file. `enable` true needs a host. `enable` \
+                                    false keeps the last host, port and protocol. Settings are \
+                                    stored in `/etc/bmcd/syslog.json` and rendered to \
+                                    `/etc/rsyslog.d/50-collector.conf`. The forwarding action \
+                                    queues in memory, capped, and retries without limit. The \
+                                    file is checked with `rsyslogd -N1`; a file rsyslog refuses \
+                                    is put back and the request is refused. The answer is sent \
+                                    first, and rsyslog is restarted about one second later. \
+                                    There is no legacy form. Refused while the board is on its \
+                                    factory password.",
+                    "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
+                        "type": "object",
+                        "required": ["enable"],
+                        "properties": {
+                            "enable": { "type": "boolean" },
+                            "host": { "type": "string",
+                                      "description": "Hostname, IPv4, or [IPv6]. Required when enable is true and none is stored." },
+                            "port": { "type": "integer", "minimum": 1, "maximum": 65535,
+                                      "description": "Default 514." },
+                            "protocol": { "type": "string", "enum": ["udp", "tcp"],
+                                          "description": "Default udp." }
+                        }
+                    })}}},
+                    "responses": {
+                        "200": { "description": "The settings as stored.",
+                                 "content": { "application/json": { "schema": component_ref("SyslogSettings") } } },
+                        "default": problem
+                    }
+                }
+            }),
+        ),
+        (
             "/api/bmc/tls/certificate".to_string(),
             json!({
                 "get": {
@@ -1842,6 +1901,8 @@ mod tests {
         ("/api/bmc/otlp", "get"),
         ("/api/bmc/otlp", "put"),
         ("/api/bmc/otlp/test", "post"),
+        ("/api/bmc/syslog", "get"),
+        ("/api/bmc/syslog", "put"),
     ];
 
     #[test]

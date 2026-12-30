@@ -192,6 +192,7 @@ async fn main() -> anyhow::Result<()> {
     // settings volume boots anyway, on a layer in RAM, and says nothing; the
     // log is where that is first written down.
     let storage = Data::new(crate::app::storage_status::StorageService::system());
+    let collector = Data::new(crate::app::syslog::Collector::board());
     storage.log_startup().await;
 
     let bmc = Data::new(BmcApplication::new(config.store.write_timeout).await?);
@@ -230,6 +231,9 @@ async fn main() -> anyhow::Result<()> {
     // the person watching a board come back from an update.
     crate::app::firmware_catalog::prime();
     crate::app::ntp::ensure_source_dir().await;
+    if let Err(e) = tokio::task::spawn_blocking(crate::app::syslog::import_at_start).await {
+        tracing::warn!("the collector import did not complete: {e}");
+    }
 
     // The HTTPS listener is assembled by hand rather than with
     // `HttpServer::bind_openssl()`. That method takes an `SslAcceptorBuilder`
@@ -297,6 +301,7 @@ async fn main() -> anyhow::Result<()> {
                         .app_data(address.clone())
                         .app_data(storage.clone())
                         .app_data(otlp_api.clone())
+                        .app_data(collector.clone())
                         // `Data::from` the Arc, not `Data::new`: the handlers extract
                         // `Data<LinuxAuthenticator>`, and `Data::new(arc)` would register a
                         // `Data<Arc<LinuxAuthenticator>>`, which actix answers with a bare 500.
@@ -317,7 +322,8 @@ async fn main() -> anyhow::Result<()> {
                         .configure(crate::api::network::config)
                         .configure(crate::api::address::config)
                         .configure(crate::api::storage::config)
-                        .configure(crate::api::otlp::config),
+                        .configure(crate::api::otlp::config)
+                        .configure(crate::api::syslog::config),
                 )
                 // The web UI. Must be the last item; see `web_ui` for what the
                 // browser may cache.
