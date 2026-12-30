@@ -1495,7 +1495,7 @@ pub fn document() -> Value {
     // The access endpoints are NOT aliases and cannot be: the loop above
     // documents everything as a legacy `opt=`/`type=` call with its
     // parameters in the query string, and a password must never be in one --
-    // the legacy dispatcher writes every `set` query to the audit log. They
+    // a password must never appear on an audit line. They
     // take a JSON body instead, so they are described here by hand.
     for (path, entry) in access_paths() {
         paths.insert(path, entry);
@@ -1796,8 +1796,7 @@ mod tests {
     ///
     /// The access endpoints cannot be. An alias is documented as a legacy
     /// `opt=`/`type=` call with its parameters in the query string, and the
-    /// legacy dispatcher writes every `set` query to the audit log -- so a
-    /// password given that way is recorded in clear. They take a JSON body
+    /// a password given that way could be recorded. They take a JSON body
     /// instead and are described by hand in `access_paths`.
     ///
     /// Listed, not tolerated by a loosened count: adding an operation outside

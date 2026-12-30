@@ -191,6 +191,29 @@ impl LinuxAuthenticator {
             shadow_file: shadow_file.into(),
         }
     }
+
+    /// An authenticator with a password cache and a factory-password file of
+    /// the caller's choosing, for the audit middleware tests.
+    #[cfg(test)]
+    pub fn for_audit_tests(
+        passwords: impl IntoIterator<Item = (String, String)>,
+        factory_shadow: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            context: Arc::new(Mutex::new(LinuxContext::with_unix_validator(
+                passwords.into_iter(),
+                Duration::from_secs(3600),
+                10,
+            ))),
+            factory: Arc::new(
+                crate::authentication::factory_password::FactoryPassword::new(factory_shadow),
+            ),
+            authentication_path: "/api/bmc/authenticate",
+            realm: "bmcd",
+            identity_header: std::sync::Arc::<str>::from("unused"),
+            shadow_file: PathBuf::from("/nonexistent/shadow"),
+        }
+    }
 }
 
 impl LinuxAuthenticator {

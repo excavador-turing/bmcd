@@ -123,7 +123,14 @@ async fn handle_ws(
             // close, or nothing at all if UART output filled the session
             // channel that nothing was draining yet. The route has never been
             // usable by any client.
-            actix_web::rt::spawn(run_websocket(session, msg_stream, stream, sink));
+            let user = crate::api::audit::user_of(&req);
+            let peer = crate::api::audit::peer_of(&req);
+            let node_label = query.get("node").cloned().unwrap_or_else(|| "-".into());
+            crate::api::audit::record_console(true, &node_label, &user, &peer);
+            actix_web::rt::spawn(async move {
+                run_websocket(session, msg_stream, stream, sink).await;
+                crate::api::audit::record_console(false, &node_label, &user, &peer);
+            });
             Ok(res)
         }
         Err(e) => Ok(HttpResponse::InternalServerError().body(e.to_string())),

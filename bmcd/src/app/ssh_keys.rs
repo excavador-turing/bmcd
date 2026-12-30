@@ -267,10 +267,6 @@ impl NewKey {
             line: written,
         })
     }
-
-    pub fn fingerprint(&self) -> &str {
-        &self.key.fingerprint
-    }
 }
 
 /// PEM and OpenSSH private keys, PuTTY's format, and the body of an OpenSSH

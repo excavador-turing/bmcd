@@ -536,7 +536,9 @@ impl AddressService {
         tracing::warn!(
             "the address change was not confirmed in its window; putting the previous address back"
         );
-        if let Err(e) = self.carry_out(&mut inner, effect).await {
+        let ok = self.carry_out(&mut inner, effect).await;
+        crate::api::audit::record_timer_revert("address_revert", ok.is_ok());
+        if let Err(e) = ok {
             tracing::error!("could not put the previous address back: {e}");
         }
     }

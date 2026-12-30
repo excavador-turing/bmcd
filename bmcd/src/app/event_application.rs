@@ -32,7 +32,8 @@ pub fn run_event_listener(instance: Arc<BmcApplication>) -> anyhow::Result<()> {
             let long_press = tokio::time::timeout(Duration::from_secs(3), receiver)
                 .await
                 .is_err();
-            bmc.toggle_power_states(long_press).await
+            let ok = bmc.toggle_power_states(long_press).await.is_ok();
+            crate::api::audit::record_front_panel("power", "toggle", ok);
         });
     })
     .add_action(KeyCode::KEY_1, 0, |(_, sender)| {
@@ -40,11 +41,17 @@ pub fn run_event_listener(instance: Arc<BmcApplication>) -> anyhow::Result<()> {
     })
     .add_action(KeyCode::KEY_POWER, 1, move |(app, _)| {
         let bmc = app.clone();
-        tokio::spawn(async move { bmc.toggle_power_states(false).await });
+        tokio::spawn(async move {
+            let ok = bmc.toggle_power_states(false).await.is_ok();
+            crate::api::audit::record_front_panel("power", "toggle", ok);
+        });
     })
     .add_action(KeyCode::KEY_RESTART, 1, |(app, _)| {
         let bmc = app.clone();
-        tokio::spawn(async move { bmc.reboot(false).await });
+        tokio::spawn(async move {
+            let ok = bmc.reboot(false).await.is_ok();
+            crate::api::audit::record_front_panel("reset", "-", ok);
+        });
     })
     .run()
     .context("event_listener error")

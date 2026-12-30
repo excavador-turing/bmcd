@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use super::{
-    authentication_context::{Actor, AuthenticationContext, PendingAuthorization},
+    authentication_context::{
+        Actor, AuthenticationContext, FactoryGate, LoginName, PendingAuthorization,
+    },
     authentication_errors::{AuthenticationError, SchemedAuthError},
     connection::Connection,
     factory_password::{FactoryPassword, REFUSAL},
@@ -80,6 +82,7 @@ impl<S> AuthenticationService<S> {
 /// `application/problem+json`, like every other refusal on the path form, so
 /// a client that reads one reads this.
 fn factory_password_response<B>(request: &HttpRequest) -> ServiceResponse<EitherBody<B>> {
+    request.extensions_mut().insert(FactoryGate);
     let response = HttpResponse::Forbidden()
         .insert_header((header::CONTENT_TYPE, "application/problem+json"))
         .json(serde_json::json!({
@@ -158,23 +161,18 @@ where
             // A factory board cannot be driven from the fleet either. The
             // gateway vouching for a person says nothing about whether this
             // board has been set up.
-            if !self
-                .factory
-                .permits(request.request().method(), routed_path(&request))
-            {
-                tracing::warn!(
-                    "refused {} for {}: this board is still on its factory password",
-                    routed_path(&request),
-                    name
-                );
-                return Box::pin(std::future::ready(Ok(factory_password_response(
-                    request.request(),
-                ))));
-            }
             request.extensions_mut().insert(Actor::User {
                 name,
                 scheme: "mtls",
             });
+            if !self
+                .factory
+                .permits(request.request().method(), routed_path(&request))
+            {
+                return Box::pin(std::future::ready(Ok(factory_password_response(
+                    request.request(),
+                ))));
+            }
             return Box::pin(async move {
                 service
                     .call(request)
@@ -263,14 +261,12 @@ where
                     // now, so that a wrong password is still a wrong password
                     // rather than this message -- which would otherwise tell
                     // a stranger the account name is right.
+                    // The actor is placed before the gate so the audit line
+                    // can name who was refused.
+                    request.extensions_mut().insert(actor);
                     if !factory.permits(request.request().method(), routed_path(&request)) {
-                        tracing::warn!(
-                            "refused {}: this board is still on its factory password",
-                            routed_path(&request)
-                        );
                         return Ok(factory_password_response(request.request()));
                     }
-                    request.extensions_mut().insert(actor);
                     service
                         .call(request)
                         .await
@@ -354,6 +350,9 @@ async fn authentication_request<B>(
             // The parser's own message is not copied onto the wire.
             Err(_) => return bad_login_body(request.request(), LOGIN_BODY_UNPARSED),
         };
+    // The typed name, never the password. The audit middleware reads this
+    // after the handler has run, when the body is gone.
+    request.extensions_mut().insert(LoginName(username.clone()));
 
     // The ban check and the hash lookup are the map. The crypt is not.
     // `_turn` is held until the session is there or the miss is counted.
@@ -581,13 +580,16 @@ fn policy_refusal<B>(
     let authorization = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
+    // Debug only: each refusal below is already an audit or a read error line,
+    // and those are joined. A line per request here would let a caller without
+    // a login fill the log.
     let refuse = |response: HttpResponse| {
         Some(ServiceResponse::new(http.clone(), response).map_into_right_body())
     };
 
     if request_policy::is_percent_encoded(raw_path) {
         // A stranger chooses the path, so only so much of it is logged.
-        tracing::warn!("refused {method} {raw_path:.256}: the path is percent-encoded");
+        tracing::debug!("refused {method} {raw_path:.256}: the path is percent-encoded");
         return refuse(
             HttpResponse::BadRequest().body("the path of an API request is not percent-encoded"),
         );
@@ -597,14 +599,14 @@ fn policy_refusal<B>(
     // The serial console reads and writes a node's UART: another site may
     // not open it, with a credential the browser attached by itself or not.
     if is_websocket_handshake(request.head()) && request_policy::is_cross_site_handshake(headers) {
-        tracing::warn!("refused a cross-site WebSocket handshake on {path:.256}");
+        tracing::debug!("refused a cross-site WebSocket handshake on {path:.256}");
         return refuse(
             HttpResponse::Forbidden().body("a WebSocket opened from another site is refused"),
         );
     }
     let state_change = request_policy::is_state_change(method, path, query);
     if state_change && request_policy::is_cross_site(headers) {
-        tracing::warn!("refused a cross-site {method} {path:.256}");
+        tracing::debug!("refused a cross-site {method} {path:.256}");
         return refuse(
             HttpResponse::Forbidden().body("a state change from another site is refused"),
         );

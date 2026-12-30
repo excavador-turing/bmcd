@@ -15,9 +15,9 @@
 //! `/api/bmc/access/ssh-keys`: list, add and remove root's SSH public keys.
 //!
 //! Like the rest of `/access` and unlike the legacy dispatcher, these take a
-//! JSON body and write their own audit line: the action, the fingerprint, the
-//! actor and the peer. The key is not logged, and nothing that was sent is
-//! repeated in a refusal, because it may be a private key pasted by mistake.
+//! JSON body. The audit middleware writes the line. The key is not logged,
+//! and nothing that was sent is repeated in a refusal, because it may be a
+//! private key pasted by mistake.
 //!
 //! Who may call them is decided by the authentication middleware, as for
 //! every route under `/api/bmc`. They are deliberately not among the calls a
@@ -28,7 +28,6 @@ use crate::api::into_legacy_response::LegacyResponse;
 use crate::app::ssh_keys::{
     is_fingerprint, Added, AuthorizedKeys, KeyError, NewKey, Removed, StoreError,
 };
-use crate::authentication::authentication_context::{actor_label, Actor};
 use actix_web::error::JsonPayloadError;
 use actix_web::http::StatusCode;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse, ResponseError};
@@ -76,16 +75,6 @@ fn bad_body(error: JsonPayloadError, request: &HttpRequest) -> LegacyResponse {
     LegacyResponse::Error(status, message.into())
 }
 
-fn who(request: &HttpRequest) -> (String, String) {
-    let actor = actor_label(request.extensions().get::<Actor>());
-    let peer = request
-        .connection_info()
-        .peer_addr()
-        .unwrap_or_default()
-        .to_string();
-    (actor, peer)
-}
-
 /// The file work, off the server's own threads.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
@@ -116,53 +105,12 @@ async fn blocking<T: Send + 'static>(
     })
 }
 
-/// The audit line: what goes to the system log as well (see `main.rs`).
-fn audit(action: &str, fingerprint: &str, actor: &str, peer: &str, outcome: &str) {
-    tracing::info!(
-        target: "audit",
-        action,
-        fingerprint,
-        actor,
-        peer,
-        outcome,
-        "{action} {fingerprint} by {actor} from {peer}: {outcome}"
-    );
+fn add_key(store: &AuthorizedKeys, new: NewKey) -> Result<Added, StoreError> {
+    store.add(new)
 }
 
-/// The change and its audit line in one piece of blocking work: it runs to the
-/// end also when the client has gone and the request is dropped, so there is
-/// no change without a line.
-fn add_and_audit(
-    store: &AuthorizedKeys,
-    new: NewKey,
-    actor: &str,
-    peer: &str,
-) -> Result<Added, StoreError> {
-    let fingerprint = new.fingerprint().to_string();
-    let added = store.add(new);
-    let outcome = match &added {
-        Ok(added) if added.added => "added".to_string(),
-        Ok(_) => "already there, nothing changed".to_string(),
-        Err(error) => error.to_string(),
-    };
-    audit("ssh_key_add", &fingerprint, actor, peer, &outcome);
-    added
-}
-
-/// See [`add_and_audit`].
-fn remove_and_audit(
-    store: &AuthorizedKeys,
-    fingerprint: &str,
-    actor: &str,
-    peer: &str,
-) -> Result<Removed, StoreError> {
-    let removed = store.remove(fingerprint);
-    let outcome = match &removed {
-        Ok(removed) => format!("removed, {} left", removed.keys),
-        Err(error) => error.to_string(),
-    };
-    audit("ssh_key_remove", fingerprint, actor, peer, &outcome);
-    removed
+fn remove_key(store: &AuthorizedKeys, fingerprint: &str) -> Result<Removed, StoreError> {
+    store.remove(fingerprint)
 }
 
 async fn list(store: web::Data<AuthorizedKeys>) -> Result<HttpResponse, LegacyResponse> {
@@ -175,12 +123,14 @@ async fn add(
     store: web::Data<AuthorizedKeys>,
     body: web::Json<AddKey>,
 ) -> Result<HttpResponse, LegacyResponse> {
-    let (actor, peer) = who(&request);
-    let new = NewKey::parse(&body.key).map_err(|error: KeyError| {
-        audit("ssh_key_add", "-", &actor, &peer, &error.to_string());
-        LegacyResponse::bad_request(error.to_string())
-    })?;
-    let added = blocking(move || add_and_audit(&store, new, &actor, &peer)).await?;
+    let new = NewKey::parse(&body.key)
+        .map_err(|error: KeyError| LegacyResponse::bad_request(error.to_string()))?;
+    let added = blocking(move || add_key(&store, new)).await?;
+    request
+        .extensions_mut()
+        .insert(crate::api::audit::SshFingerprint(
+            added.key.fingerprint.clone(),
+        ));
     let status = if added.added {
         StatusCode::CREATED
     } else {
@@ -190,7 +140,6 @@ async fn add(
 }
 
 async fn remove(
-    request: HttpRequest,
     store: web::Data<AuthorizedKeys>,
     body: web::Json<RemoveKey>,
 ) -> Result<HttpResponse, LegacyResponse> {
@@ -200,8 +149,7 @@ async fn remove(
             "`fingerprint` is SHA256: and 43 characters, as the list shows it",
         ));
     }
-    let (actor, peer) = who(&request);
-    let removed = blocking(move || remove_and_audit(&store, &fingerprint, &actor, &peer)).await?;
+    let removed = blocking(move || remove_key(&store, &fingerprint)).await?;
     Ok(HttpResponse::Ok().json(removed))
 }
 
@@ -212,7 +160,6 @@ mod tests {
     use actix_web::test::{call_service, init_service, read_body_json, TestRequest};
     use actix_web::App;
     use serde_json::{json, Value};
-    use std::sync::{Arc, Mutex};
 
     async fn answer<S, B>(app: &S, request: TestRequest) -> (StatusCode, Value)
     where
@@ -359,56 +306,6 @@ mod tests {
         assert!(result.contains("Nothing was changed"), "{result}");
         let (_, body) = answer(&app, TestRequest::get().uri(URI)).await;
         assert_eq!(body["keys"][0]["cert_authority"], true);
-    }
-
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// `main.rs` sends only the `audit` target to the system log. The line is
-    /// written by the same call that makes the change.
-    #[test]
-    fn every_change_writes_a_line_with_the_audit_target() {
-        let dir = tempfile::TempDir::with_prefix("ssh-api-audit").unwrap();
-        let store = AuthorizedKeys::new(dir.path().join(".ssh/authorized_keys"));
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        // A second dispatcher alive makes tracing ask all of them whether a
-        // line is wanted, not only whatever another test's thread has.
-        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-        tracing::subscriber::with_default(subscriber, || {
-            let new = NewKey::parse(ED25519_KEY).unwrap();
-            add_and_audit(&store, new, "ada", "10.0.0.1").unwrap();
-            remove_and_audit(&store, ED25519_FP, "ada", "10.0.0.1").unwrap();
-            remove_and_audit(&store, ED25519_FP, "ada", "10.0.0.1").unwrap_err();
-        });
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        let lines: Vec<_> = log.lines().filter(|l| l.contains(" audit: ")).collect();
-        assert_eq!(lines.len(), 3, "{log}");
-        for (line, expected) in lines.iter().zip([
-            "ssh_key_add",
-            "removed, 0 left",
-            "no key with that fingerprint",
-        ]) {
-            assert!(line.contains(expected), "{line}");
-            assert!(line.contains(ED25519_FP), "{line}");
-            assert!(line.contains("by ada from 10.0.0.1"), "{line}");
-        }
-        assert!(!log.contains("AAAAC3"), "the key is not logged: {log}");
     }
 
     #[actix_web::test]

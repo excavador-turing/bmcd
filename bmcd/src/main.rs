@@ -271,6 +271,10 @@ async fn main() -> anyhow::Result<()> {
     let port_80_acme = acme.clone();
     let metrics_host = config.host.clone();
     let metrics_port = config.metrics_port;
+    // One Audit for the daemon. Creating it inside the App factory gave
+    // each of the two workers its own "once per boot" flag.
+    let audit = crate::api::audit::Audit::new();
+    audit.flush_in_background();
 
     let run_server = Server::build()
         .workers(2)
@@ -278,7 +282,11 @@ async fn main() -> anyhow::Result<()> {
             let app = App::new()
                 .service(
                     web::scope("/api/bmc")
+                        // Last wrap is outermost. Audit sits outside
+                        // authentication so login, logout and every refusal
+                        // are seen after they are answered.
                         .wrap(authentication.clone())
+                        .wrap(audit.clone())
                         .app_data(bmc.clone())
                         .app_data(streaming_data_service.clone())
                         .app_data(serial_service.clone())
@@ -302,9 +310,8 @@ async fn main() -> anyhow::Result<()> {
                         .configure(paths::config)
                         // Who may get in: the local password and the trust
                         // anchor for proxied identity (SQU-209). Its own
-                        // module because the legacy dispatcher writes every
-                        // `set` query to the audit log, and a password must
-                        // not be in one.
+                        // module because a password must not travel through
+                        // the legacy dispatcher.
                         .configure(crate::api::access::config)
                         .configure(crate::api::tls::config)
                         .configure(crate::api::network::config)

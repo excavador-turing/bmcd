@@ -944,7 +944,9 @@ impl SwitchService {
             tracing::warn!("switch change was not confirmed in its window; putting the previous configuration back");
             (effect, inner.running.clone())
         };
-        if let Err(e) = self.carry_out(turn, effect, running).await {
+        let ok = self.carry_out(turn, effect, running).await;
+        crate::api::audit::record_timer_revert("switch_revert", ok.is_ok());
+        if let Err(e) = ok {
             // There is nothing above this to tell. Saying so loudly is the
             // whole of the response.
             tracing::error!("could not put the previous switch configuration back: {e}");

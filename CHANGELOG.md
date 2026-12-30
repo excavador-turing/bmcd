@@ -10,6 +10,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Every state-changing API call writes one audit line**, naming the
+  action, the value when it is on the allowlist, the user, the peer and
+  the result. Login and logout are included. Power, reset and USB name
+  the node and the new setting in both the legacy form and the path
+  form. A password, a certificate, a client CA, a backup and a config
+  import never log a value. The factory-password gate is logged once
+  per boot. Failed reads write one error line. Front-panel power and
+  reset, an automatic revert of an unconfirmed change, and opening or
+  closing a serial console are audited too. So are the ACME changes, with
+  the directory URL and the names that were asked for.
+- **A name typed at a failed login is escaped once.** A space was written
+  as `\\s`, so `ro ot` appeared as `user=ro\\sot` instead of `user=ro\sot`.
+
 ### Changed
 
 - **bmcd writes every log line to the system log**, not only audit lines.
@@ -19,6 +34,42 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   daemon, and the next line that arrives names how many were dropped.
 - **Audit lines ignore `log.directive`.** A `warn` directive used to drop
   audit info. Audit still goes to the system log at info, as it did on hive.
+
+### Fixed
+
+- **A caller without a login cannot fill the log with `type=uart`.** A
+  refusal is joined with the others before anything else, and the node in
+  the key is one of the four or `other`.
+- **A `POST` that only reads writes no audit line**: `/serial/status`, which
+  the web page asks for every few seconds, and the two `validate` calls.
+- **The count of a burst is written when the burst is over**, not at the next
+  request.
+- **A user name from a proxy cannot add fields to a line.** Every field is
+  escaped in one place.
+- **One line for one change.** The separate lines for a password, a client CA
+  and a removed certificate are gone, and so is the warning for each request
+  that the factory-password gate refuses. The line for an installed
+  certificate stays, because it names the subject and the expiry date.
+- **A refused cross-site or percent-encoded request is a debug message**
+  beside its audit line, which is joined.
+- **A fan change names the fan and the speed.**
+- **The audit middleware caps a body before login.** A request with no
+  `Content-Length` can no longer fill RAM. `action` and `path` are escaped.
+  Refusals collapse with the action in the key. An added SSH key logs its
+  fingerprint, never the key. One `Audit` is shared by both workers.
+  A refused serial websocket handshake is logged.
+- **A body before login has the login limits.** A login body over 4 KiB
+  is 413. Every buffered body that does not finish in 5 seconds is 408.
+  A caller without a password can no longer hold memory by stopping in
+  the middle of a request.
+- **A cut request still writes the audit line.** The handler and the
+  line run in a task of their own, so a client that leaves in the middle
+  of a change still leaves the line.
+- **Unknown refusal actions collapse as `other`.** A made-up `type=` no
+  longer writes its own line. A full collapse list writes the dropped
+  count first. A body that is too large, or that breaks off, leaves an
+  audit line. A collector change names `enable` with the host, port and
+  protocol.
 
 ## [2.60.0] — 2026-12-29
 

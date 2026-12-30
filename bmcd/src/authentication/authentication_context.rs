@@ -576,6 +576,16 @@ impl PasswordLookup {
     }
 }
 
+/// Username typed at login, for the audit line. The password is never placed
+/// here: the middleware cannot read the body after the login handler has run.
+#[derive(Clone, Debug)]
+pub struct LoginName(pub String);
+
+/// The factory-password gate refused this request. Matched on the gate
+/// itself, not on status 403, so another 403 is still logged as itself.
+#[derive(Clone, Copy, Debug)]
+pub struct FactoryGate;
+
 /// Who a request is, for the audit line.
 ///
 /// `Loopback` is named rather than folded into "authenticated": it is the

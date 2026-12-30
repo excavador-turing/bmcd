@@ -20,12 +20,10 @@
 //! interface that asks for the password on every login, which meant nobody
 //! could answer "who can reach this board" without logging into it.
 //!
-//! NOT THE LEGACY DISPATCHER, and that is the point. Every `opt=set` call is
-//! written to the audit log with its whole query string (`legacy::audit`), so
-//! a password routed through it would be recorded in clear in the
-//! system log. These
-//! handlers take a JSON body, log the ACTION and the actor and never the
-//! secret.
+//! NOT THE LEGACY DISPATCHER, and that is the point. These handlers take a
+//! JSON body. The audit middleware logs the action and the actor and never
+//! the secret: password is not on the allowlist, so the line carries no
+//! value.
 //!
 //! THE DAEMON NEVER REWRITES config.yaml. That file is the operator's, it
 //! carries comments, and this daemon reads it with the `config` crate, which
@@ -423,11 +421,6 @@ async fn set_password(
             // password, and the API text says so.
             auth.password_change_succeeded(&guesser, &body.username)
                 .await;
-            tracing::info!(
-                "password changed for {} by {}",
-                body.username,
-                actor_of(&request).name
-            );
             Ok(HttpResponse::NoContent().finish())
         }
         Ok(Ok(output)) => {
@@ -447,7 +440,6 @@ async fn set_password(
 }
 
 async fn put_client_ca(
-    request: HttpRequest,
     tls: web::Data<config::Tls>,
     body: web::Json<ClientCaUpload>,
 ) -> Result<HttpResponse, LegacyResponse> {
@@ -508,12 +500,6 @@ async fn put_client_ca(
         })?;
     }
 
-    tracing::info!(
-        "client CA replaced by {} ({} certificate(s))",
-        actor_of(&request).name,
-        chain.len()
-    );
-
     // Reload, not reboot. The TLS acceptor is built once at startup, so the
     // new anchor only takes effect on a fresh listener -- and the answer has
     // to be sent before the daemon goes, or the caller sees a dropped
@@ -547,8 +533,6 @@ async fn delete_client_ca(
 
     config::remove_client_ca()
         .map_err(|e| LegacyResponse::from(anyhow::anyhow!("could not remove the CA: {e}")))?;
-
-    tracing::info!("client CA removed by {}", actor_of(&request).name);
 
     Ok(HttpResponse::Accepted().json(serde_json::json!({
         "reload_required": true,
