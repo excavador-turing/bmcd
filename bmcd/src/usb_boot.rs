@@ -175,6 +175,9 @@ impl NodeDrivers {
         node: NodeId,
         cancel: &CancellationToken,
     ) -> Result<PathBuf, UsbBootError> {
+        if let Some(storage) = crate::hal::simulated_node(node) {
+            return Ok(storage?);
+        }
         let (device, driver) = self.find_for_node(node, cancel).await?;
         let here = self
             .expected_ports(node)
@@ -187,6 +190,14 @@ impl NodeDrivers {
         node: NodeId,
         cancel: &CancellationToken,
     ) -> Result<Box<dyn DataTransport>, UsbBootError> {
+        if let Some(storage) = crate::hal::simulated_node(node) {
+            let storage = tokio::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(storage?)
+                .await?;
+            return Ok(Box::new(storage));
+        }
         let (device, driver) = self.find_for_node(node, cancel).await?;
         let here = self
             .expected_ports(node)

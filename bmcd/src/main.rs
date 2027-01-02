@@ -97,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
     // log, no listener, no hardware.
     if arguments.get_flag("rewrite-interfaces") {
         if let Some(line) = app::switch_interfaces::rewrite_before_network(
-            Path::new(app::address_service::INTERFACES_FILE),
+            &hal::path(app::address_service::INTERFACES_FILE),
             Path::new(app::switch_service::SWITCH_CONFIG),
             app::switch_interfaces::bond_executor_present(),
         ) {
@@ -112,6 +112,8 @@ async fn main() -> anyhow::Result<()> {
         .into();
     let config = Config::load(&config_path).context("Error parsing config file")?;
     init_logger(&config.log);
+    // Before anything reads the board. Nothing to do on a real one.
+    hal::start(&arguments)?;
     // Log export over OTLP, off unless it is set up. Started first, so that
     // what follows is in it.
     let otlp = Data::new(app::otlp::service::OtlpService::system());
@@ -172,14 +174,12 @@ async fn main() -> anyhow::Result<()> {
     // boot path already applied. Nothing to apply here; its window has the
     // same one-second clock as the switch's.
     let address = Data::new(crate::app::address_service::AddressService::load(
-        crate::app::address_service::INTERFACES_FILE,
+        hal::path(app::address_service::INTERFACES_FILE),
     ));
     // Except for what an earlier version of this daemon got wrong: a hook
     // ifupdown-ng could not run, and the resolvers it should have written.
     address
-        .repair(std::path::Path::new(
-            crate::app::address_applier::RESOLV_CONF,
-        ))
+        .repair(&hal::path(app::address_applier::RESOLV_CONF))
         .await;
     let address_ticker = address.clone();
     tokio::spawn(async move {
@@ -215,11 +215,11 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // The front-panel keys are read from /dev/input/event0, which exists only
-    // on the board. Under `stubbed` -- the hardware-less build, which the
-    // firmware never enables -- there is no such device and opening it is a
-    // hard error, so the daemon cannot start at all on a workstation. Log it
-    // and carry on rather than skipping silently: a build that quietly has no
-    // power button would be worse than one that says so.
+    // on the board. The simulated board of a `stubbed` build, which the
+    // firmware never enables, has no such device, and the keys of the computer
+    // it runs on are not its own. Log it and carry on rather than skipping
+    // silently: a build that quietly has no power button would be worse than
+    // one that says so.
     #[cfg(feature = "stubbed")]
     if let Err(e) = run_event_listener(bmc.clone().into_inner()) {
         tracing::warn!("stubbed build: no front-panel input device ({e})");
@@ -691,7 +691,7 @@ fn arguments() -> clap::ArgMatches {
 }
 
 fn command_line() -> clap::Command {
-    command!()
+    let command = command!()
         .arg(
             Arg::new("config")
                 .long("config")
@@ -712,7 +712,8 @@ fn command_line() -> clap::Command {
                     "Before the network starts: bring an /etc/network/interfaces that bmcd \
                      wrote up to date, and exit",
                 ),
-        )
+        );
+    hal::add_arguments(command)
 }
 
 /// Reads a key and its certificate file: the leaf, then any intermediates

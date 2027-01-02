@@ -728,6 +728,9 @@ pub(crate) fn check_staging_room(image_size: u64) -> Result<(), StagingRefusal> 
 /// that stops it being read is an `Err`, not a "no": a caller that treated an
 /// I/O error as "no card" would tell the operator to insert one.
 pub(crate) fn is_mount_point(path: &Path) -> std::io::Result<bool> {
+    if crate::hal::presents_as_mounted(path) {
+        return Ok(true);
+    }
     let Some(parent) = path.parent() else {
         // `/` has no parent and is always a mount point.
         return Ok(true);
@@ -758,7 +761,7 @@ pub(crate) fn is_mounted_or_false(path: &Path) -> bool {
 pub(crate) const CARD_DEVICE: &str = "/dev/mmcblk0";
 
 pub(crate) fn card_inserted() -> bool {
-    Path::new(CARD_DEVICE).exists()
+    crate::hal::path(CARD_DEVICE).exists()
 }
 
 /// The declared length counts bytes taken from the source, before an `.xz`
@@ -807,7 +810,7 @@ where
 async fn flush_file_caches() -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .open("/proc/sys/vm/drop_caches")
+        .open(crate::hal::path("/proc/sys/vm/drop_caches"))
         .await?;
 
     // Free reclaimable slab objects and page cache

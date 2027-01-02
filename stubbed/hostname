@@ -1,0 +1,7 @@
+#!/bin/sh
+# Fake hostname: the name of the simulated board, which the generator puts in
+# the certificate. Before the first boot it is the one the image has.
+set -eu
+cat "${BMCD_SIM_ROOT:-/run/bmcd-sim}/proc/sys/kernel/hostname" 2>/dev/null ||
+    cat /var/lib/bmcd-sim/etc/hostname 2>/dev/null ||
+    echo turingpi

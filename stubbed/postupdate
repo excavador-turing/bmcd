@@ -1,0 +1,49 @@
+#!/bin/sh
+# Runs the board's own S99postupdate after a boot: it keeps a new image that
+# works, and goes back to the old one from an image that does not. Only what it
+# looks at is replaced, which the script's own tests in BMC-Firmware do too.
+# shellcheck disable=SC2034 # the sourced script reads them
+set --
+. /etc/init.d/S99postupdate
+
+sim=/run/bmcd-sim
+state=/var/lib/bmcd-sim
+SYS_NET=$sim/sys/class/net
+SYS_I2C=$sim/sys/bus/i2c/devices
+UBI_SYS=$sim/sys/class/ubi
+PROC_CMDLINE=$sim/proc/cmdline
+OS_RELEASE=$state/etc/os-release
+VERDICT_MARK=$sim/run/postupdate-verdict
+
+# The name of the volume this boot is from.
+ubi_block_name() {
+    booted=$(echo "$sim"/sys/class/block/ubiblock*)
+    cat "$UBI_SYS/ubi${booted##*ubiblock}/name"
+}
+
+# ubirename DEVICE OLD NEW [OLD NEW]...: all at once, like the kernel.
+ubirename() {
+    shift
+    for name in "$UBI_SYS"/ubi0/ubi0_*/name; do
+        was=$(cat "$name")
+        set -- "$@" -- "$was"
+        while [ "$1" != -- ]; do
+            [ "$1" != "$was" ] || echo "$2" > "$name"
+            set -- "$@" "$1" "$2"
+            shift 2
+        done
+        shift 2
+    done
+}
+
+reboot() { exec /usr/libexec/bmcd-stub/shutdown -r now; }
+
+# The daemon lays the board out when it starts.
+waited=0
+while [ -e "$sim/reboot" ] || [ ! -e "$sim/booted" ]; do
+    [ "$waited" -lt 60 ] || exit 1
+    sleep 1
+    waited=$((waited + 1))
+done
+mkdir -p "$sim/run"
+start

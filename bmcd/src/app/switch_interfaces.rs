@@ -60,7 +60,10 @@ pub fn with_interfaces_lock<R>(f: impl FnOnce() -> R) -> R {
 
 /// Where ifupdown-ng's bond executor may be on this image, as paths.
 pub fn bond_executor_paths() -> Vec<PathBuf> {
-    BOND_EXECUTOR_CANDIDATES.iter().map(PathBuf::from).collect()
+    BOND_EXECUTOR_CANDIDATES
+        .iter()
+        .map(|name| crate::hal::path(name))
+        .collect()
 }
 
 /// True when one of `candidates` is ifupdown-ng's bond executor, which is what

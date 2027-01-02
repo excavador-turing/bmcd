@@ -97,7 +97,9 @@ pub fn trimmed(raw: &str) -> String {
 /// [`normalize`], and the hostname endpoint and a settings export use
 /// [`trimmed`].
 pub async fn current() -> Option<String> {
-    tokio::fs::read_to_string(LIVE_HOSTNAME).await.ok()
+    tokio::fs::read_to_string(crate::hal::path(LIVE_HOSTNAME))
+        .await
+        .ok()
 }
 
 /// Renames the board, now and after the next reboot.
@@ -111,7 +113,7 @@ pub async fn set(name: &str) -> Result<(), String> {
 
     let persisted = format!("{name}\n");
     tokio::task::spawn_blocking(move || {
-        crate::utils::write_durably(std::path::Path::new(HOSTNAME_FILE), persisted.as_bytes())
+        crate::utils::write_durably(&crate::hal::path(HOSTNAME_FILE), persisted.as_bytes())
     })
     .await
     .map_err(|e| format!("cannot write {HOSTNAME_FILE}: {e}"))?
@@ -121,7 +123,7 @@ pub async fn set(name: &str) -> Result<(), String> {
     // `about` endpoint has always read the name back from -- so one path
     // writes and reads the live name, rather than a syscall here and a file
     // read there that could disagree.
-    tokio::fs::write(LIVE_HOSTNAME, name)
+    tokio::fs::write(crate::hal::path(LIVE_HOSTNAME), name)
         .await
         .map_err(|e| format!("the name was saved, but the running system refused it: {e}"))?;
 

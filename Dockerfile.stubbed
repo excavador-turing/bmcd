@@ -1,0 +1,100 @@
+# syntax=docker/dockerfile:1
+#
+# A Linux container that runs real bmcd built with --features stubbed.
+# Board scripts come from BMC-Firmware at the commit named in
+# stubbed/firmware-ref. Build:
+#
+#   docker build -f Dockerfile.stubbed \
+#     --build-context firmware=https://github.com/excavador-turing/BMC-Firmware.git#<ref> \
+#     -t bmcd-stubbed .
+#
+# A local BMC-Firmware checkout can stand in as that context.
+
+FROM rust:1.98.1@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS build
+WORKDIR /src
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libusb-1.0-0-dev libssl-dev pkg-config libudev-dev \
+    && rm -rf /var/lib/apt/lists/*
+# The dependencies first, built against an empty bmcd. They are most of the
+# time, and this layer stays cached until a manifest changes.
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY board_info board_info
+COPY bmcd/Cargo.toml bmcd/Cargo.toml
+RUN mkdir bmcd/src && echo 'fn main() {}' > bmcd/src/main.rs \
+    && cargo build --release --features stubbed --locked -p bmcd
+COPY bmcd bmcd
+COPY default_config.yaml default_config.yaml
+RUN touch bmcd/src/main.rs \
+    && cargo build --release --features stubbed --locked -p bmcd
+
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libssl3 libusb-1.0-0 openssl passwd util-linux \
+        iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /src/target/release/bmcd /usr/bin/bmcd
+COPY stubbed/config.yaml /etc/bmcd/config.yaml
+COPY --chmod=755 stubbed/entrypoint /usr/local/sbin/bmcd-stub-entrypoint
+COPY --chmod=755 stubbed/shutdown /usr/libexec/bmcd-stub/shutdown
+COPY --chmod=755 stubbed/postupdate stubbed/new-settings /usr/libexec/bmcd-stub/
+COPY --chmod=755 stubbed/chronyc stubbed/hostname /usr/bin/
+COPY --chmod=755 stubbed/recorder /etc/init.d/S50mdnsd
+COPY --chmod=755 stubbed/recorder /etc/init.d/S01rsyslogd
+COPY --chmod=755 stubbed/recorder /usr/sbin/rsyslogd
+COPY --chmod=755 stubbed/recorder /etc/init.d/S11bmc-otg
+COPY --chmod=755 stubbed/fw_printenv stubbed/fw_setenv /usr/sbin/
+COPY --chmod=755 stubbed/osupdate stubbed/tpi-selfupdate /sbin/
+COPY --chmod=755 --from=firmware tp2bmc/board/tp2bmc/overlay/sbin/tpi-selfupdate \
+    /usr/libexec/bmcd-stub/tpi-selfupdate
+COPY stubbed/chrony.conf /etc/chrony.conf
+COPY --chmod=755 --from=firmware tp2bmc/package/bmcd/S94bmcd /etc/init.d/S94bmcd
+COPY --chmod=755 --from=firmware tp2bmc/package/bmcd/generate_self_signedx509.sh \
+    /etc/bmcd/generate_self_signedx509.sh
+COPY --chmod=755 --from=firmware tp2bmc/board/tp2bmc/overlay/sbin/osunstage /sbin/osunstage
+COPY --chmod=755 --from=firmware tp2bmc/board/tp2bmc/overlay/etc/init.d/S99postupdate \
+    /etc/init.d/S99postupdate
+
+# The firmware the board says it runs: the newest release of the checkout the
+# scripts are from, in the words of its post_build.sh.
+RUN --mount=type=bind,from=firmware,target=/firmware \
+    version=$(sed -n 's/^## \[\(v[0-9.]*\)\].*/\1/p' /firmware/CHANGELOG.md | head -n 1) \
+    && buildroot=$(sed -n 's/^BUILDROOT_VER="\(.*\)"$/\1/p' /firmware/scripts/configure.sh) \
+    && test -n "$version" && test -n "$buildroot" \
+    && printf '%s\n' NAME=turingpi "PRETTY_NAME=Turing Pi $version" \
+        "VERSION=$version" "BUILDROOT_VERSION=$buildroot" > /etc/os-release
+
+# A board keeps every changed file in `upper`, and a backup is an archive of
+# that. Here the directories the daemon writes to are in it, and so is the
+# simulated /etc. The home directory starts empty. `new-settings` puts the copy
+# back after a storage repair.
+RUN set -eu; upper=/mnt/overlay/upper \
+    && rm -rf /root && mkdir -p /root /var/lib/bmcd /etc/rsyslog.d /var/lib/bmcd-sim \
+    && for dir in root etc/bmcd etc/rsyslog.d var/lib/bmcd; do \
+        mkdir -p "$upper/$(dirname "$dir")"; \
+        mv "/$dir" "$upper/$dir"; \
+        ln -s "$upper/$dir" "/$dir"; \
+    done \
+    && ln -s "$upper/etc" /var/lib/bmcd-sim/etc \
+    && mkdir /usr/share/bmcd-stub && cp -a /mnt/overlay /usr/share/bmcd-stub/overlay
+
+# Debian's PAM hashes passwords with yescrypt, which bmcd cannot verify. The
+# grep fails the build if a new base image words that line differently.
+RUN sed -i '/pam_unix\.so/s/yescrypt/sha512/' /etc/pam.d/common-password \
+    && grep -q 'pam_unix\.so.* sha512' /etc/pam.d/common-password
+
+# For osunstage and tpi-selfupdate: the simulated board's, not the container's.
+ENV PROC_CMDLINE=/run/bmcd-sim/proc/cmdline
+ENV VERDICT_MARK=/run/bmcd-sim/run/postupdate-verdict
+ENV OS_RELEASE=/var/lib/bmcd-sim/etc/os-release
+ENV BMCD_BOARD_REVISION=v2.5
+ENV TPI_SELFUPDATE_LIB_PATH=/usr/libexec/bmcd-stub/tpi-selfupdate
+
+# bmcd runs as root here. Without this it refuses to: outside a container root's
+# password and SSH keys are the computer's own.
+ENV BMCD_STUB_CONTAINER=1
+
+EXPOSE 443 9110
+ENTRYPOINT ["/usr/local/sbin/bmcd-stub-entrypoint"]

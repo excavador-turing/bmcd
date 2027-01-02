@@ -35,7 +35,7 @@ pub async fn append_msd_config_to_usb_gadget(block_device: &Path) -> anyhow::Res
             .context("usb_gadget")?;
     }
 
-    let usb_gadget = Path::new(BMC_USB_OTG);
+    let usb_gadget = crate::hal::path(BMC_USB_OTG);
     if !usb_gadget.exists() {
         bail!("{} does not exist", BMC_USB_OTG);
     }
@@ -84,7 +84,7 @@ pub async fn append_msd_config_to_usb_gadget(block_device: &Path) -> anyhow::Res
 }
 
 pub async fn remove_msd_function_from_usb_gadget() -> anyhow::Result<()> {
-    let mass_storage_config = Path::new(BMC_USB_OTG).join("configs/c.1/mass_storage.0");
+    let mass_storage_config = crate::hal::path(BMC_USB_OTG).join("configs/c.1/mass_storage.0");
     if mass_storage_config.exists() {
         usb_gadget_service(GadgetCmd::Stop).await?;
         tokio::fs::remove_file(&mass_storage_config)
@@ -96,7 +96,7 @@ pub async fn remove_msd_function_from_usb_gadget() -> anyhow::Result<()> {
 }
 
 async fn is_gadget_running() -> anyhow::Result<bool> {
-    let udc = Path::new(BMC_USB_OTG).join("UDC");
+    let udc = crate::hal::path(BMC_USB_OTG).join("UDC");
     Ok(tokio::fs::read_to_string(udc)
         .await
         .map(|s| !s.trim().is_empty())?)

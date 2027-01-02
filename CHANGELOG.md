@@ -10,6 +10,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **A `stubbed` build can present one of the four board revisions.**
+  `--board-revision` or `BMCD_BOARD_REVISION` chooses `v2.4`, `v2.5`,
+  `v2.5.1` or `v2.5.2`; the default is `v2.5`. `about` reports that string.
+  USB, latching, cooling and thermal follow the split the daemon already
+  makes between v2.4 and later boards. A stubbed process that finds a
+  Turing Pi device tree refuses to start. So does one started as root, except
+  in a container that sets `BMCD_STUB_CONTAINER=1`: passwords and SSH keys are
+  not simulated. The simulated board is kept in `/run/bmcd-sim`, or in the
+  directory `BMCD_SIM_ROOT` names. That directory is refused unless it is
+  empty or already holds the marker bmcd writes there.
+- **A stubbed container serves the API without a board.**
+  `Dockerfile.stubbed` builds bmcd with `--features stubbed` and starts it
+  the way the board does, through the real `S94bmcd` and certificate
+  generator from BMC-Firmware. The first start sets `root`'s password;
+  `BMCD_FACTORY_PASSWORD=1` starts on the factory password. The entrypoint
+  refuses to start unless `BMCD_STUB_CONTAINER=1`. This is not a board and
+  not `bmcd-api-mock`. CI checks that `stubbed/firmware-ref` is on `hive`
+  and that each walk actually ran.
+- **The stubbed container has consoles, a network, TLS and restarts.** A node
+  answers on its console while it has power. Switch, QoS, address and host name
+  can be changed, tried and confirmed without touching the container's own
+  network. Deleting a certificate runs the board's generator, a reload the
+  board's `S94bmcd restart`. Through a reboot the nodes stay on from v2.5; on
+  v2.4 they lose their power and are switched on again. Health and the switch
+  metrics share a simulated uptime that a reload does not reset.
+- **The stubbed container has flash, a microSD card and firmware.** A version
+  from a fixed list, or an image of your own, can be staged and taken back. A
+  reboot starts it, and the board's own `S99postupdate` keeps it or goes back.
+  A node can be flashed, and `BMCD_STORAGE_FAILED=1` starts a board whose
+  storage needs the repair. Nothing is fetched from a network. Ordering of
+  versions is the board's own `tpi-selfupdate`.
+
 ## [2.62.1] — 2027-01-01
 
 ### Fixed

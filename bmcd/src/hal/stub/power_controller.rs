@@ -12,8 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use crate::hal::helpers::bit_iterator;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
 use tracing::debug;
+
+/// What the rails are is a fact of the board, not of this process: the nodes
+/// stay on while the daemon restarts. Only the running board has the file. A
+/// controller in a unit test without one is a board of its own.
+pub(super) fn rails_file() -> PathBuf {
+    super::sim_root().join("power")
+}
+
+/// One change of the rails at a time.
+static RAILS: Mutex<()> = Mutex::new(());
+
+/// The rails of the simulated board: bit(n) is node n+1.
+pub(super) fn rails() -> u8 {
+    read_rails(&rails_file())
+}
+
+pub(super) fn read_rails(file: &Path) -> u8 {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+pub(super) fn set_rails(rails: u8) -> std::io::Result<()> {
+    fs::write(rails_file(), format!("{rails}\n"))
+}
 
 /// Simulated counterpart of [`crate::hal::PowerController`].
 ///
@@ -21,11 +50,9 @@ use tracing::debug;
 ///
 /// * The four node enable lines are a single `AtomicU8`. `set_power_node()`
 ///   writes into it and `get_power_node()` reads it back, so the daemon sees
-///   exactly what it asked for and nothing more. On a real latching board
-///   those lines survive a restart of the daemon; here they do not, so a
-///   stubbed process always starts from all-off -- the cold-boot branch of
-///   `BmcApplication::initialize_power`. That is a real difference from the
-///   hardware, not an oversight.
+///   exactly what it asked for and nothing more. They are kept in a file, so
+///   they survive a restart of the daemon, and a reboot of the BMC on a board
+///   with latches (v2.5 and later). `lay_out` decides that at start.
 /// * `power_led()` and `status_led()` record the requested state and are
 ///   readable back through [`PowerController::simulated_leds`]. Nothing is
 ///   written to `/sys/class/leds`.
@@ -40,13 +67,13 @@ pub struct PowerController {
 }
 
 impl PowerController {
-    pub fn new(is_latching_system: bool) -> anyhow::Result<Self> {
+    pub fn new(is_legacy_dts: bool) -> anyhow::Result<Self> {
         debug!(
-            "stub: power controller, latching system: {is_latching_system}. \
-             All node state is in memory and is lost when this process exits."
+            "stub: power controller, v2.4 board: {is_legacy_dts}, rails={:#06b}",
+            rails()
         );
         Ok(PowerController {
-            enable: AtomicU8::new(0),
+            enable: AtomicU8::new(rails()),
             power_led: AtomicBool::new(false),
             status_led: AtomicBool::new(false),
         })
@@ -68,12 +95,26 @@ impl PowerController {
                 .expect("closure never returns None");
         }
 
+        self.switch_the_board()
+    }
+
+    /// The rest of the board sees the change: the links, and the consoles.
+    fn switch_the_board(&self) -> anyhow::Result<()> {
+        if !rails_file().exists() {
+            return Ok(());
+        }
+        let _guard = RAILS.lock().unwrap_or_else(|e| e.into_inner());
+        let (was, now) = (rails(), self.enable.load(Ordering::SeqCst));
+        if was != now {
+            set_rails(now)?;
+            super::net::nodes_changed();
+            super::serial::powered(now & !was);
+        }
         Ok(())
     }
 
     /// Read back the simulated enable lines. The real implementation reads the
-    /// GPIO lines, which on a latching board outlive the daemon; this one can
-    /// only report what this process has set since it started.
+    /// GPIO lines; this one can only report what the daemon has set.
     pub fn get_power_node(&self) -> anyhow::Result<u8> {
         Ok(self.enable.load(Ordering::SeqCst))
     }
