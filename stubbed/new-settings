@@ -1,0 +1,15 @@
+#!/bin/sh
+# What a boot does after the storage repair: the settings volume is gone, so
+# the board starts with an empty one, and with what the image says instead of
+# what was changed. That is the factory password too. Otherwise it does nothing.
+set -eu
+volumes=/var/lib/bmcd-sim/ubi/ubi0
+if [ ! -d "$volumes" ] || grep -qx overlay "$volumes"/ubi0_*/name; then
+    exit 0
+fi
+find /mnt/overlay -mindepth 1 -delete
+cp -a /usr/share/bmcd-stub/overlay/. /mnt/overlay/
+rm -f /etc/ssl/certs/bmcd_*
+echo root:turing | chpasswd
+# For the entrypoint: this is not the first start.
+: > /var/lib/bmcd/stub-initialized

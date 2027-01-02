@@ -3,6 +3,7 @@
 //! The kernel endpoint is deliberately capability-detected. Older images return
 //! `supported: false` and never accept a synthetic configuration.
 use super::switch_info::switch_attribute;
+use crate::hal::{read_qos, write_qos};
 use crate::utils::{install_synced, write_durably};
 use actix_web::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -148,7 +149,7 @@ fn parse(text: &str) -> Option<(bool, u32, u32, Vec<QosPort>)> {
     .then_some((pending, seconds, id, ports))
 }
 fn state(dev: &Path) -> Result<QosState, StatusCode> {
-    let text = match fs::read_to_string(dev) {
+    let text = match read_qos(dev) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(StatusCode::NOT_IMPLEMENTED)
@@ -182,7 +183,7 @@ pub(crate) fn busy() -> bool {
 fn trial_pending(dev: &Path) -> bool {
     // The header guards concurrent trials even if a port row is malformed.
     // An unavailable QoS extension must not disable VLAN and link recovery.
-    match fs::read_to_string(dev) {
+    match read_qos(dev) {
         Ok(text) => text.split_whitespace().next() == Some("pending"),
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -212,7 +213,7 @@ fn confirm(dev: &Path, persist: &Path, current: &QosState) -> Result<(), StatusC
     let staged = persist.with_extension("conf.pending");
     write_durably(&staged, encode(&current.ports).as_bytes())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if fs::write(dev, format!("confirm {}\n", current.id)).is_err() {
+    if write_qos(dev, &format!("confirm {}\n", current.id)).is_err() {
         let _ = fs::remove_file(staged);
         return Err(StatusCode::CONFLICT);
     }
@@ -222,7 +223,11 @@ fn confirm(dev: &Path, persist: &Path, current: &QosState) -> Result<(), StatusC
 }
 
 pub(crate) fn apply(request: QosRequest) -> Result<QosState, StatusCode> {
-    apply_at(request, &switch_attribute("tp2_qos"), Path::new(PERSIST))
+    apply_at(
+        request,
+        &switch_attribute("tp2_qos"),
+        &crate::hal::path(PERSIST),
+    )
 }
 
 fn apply_at(request: QosRequest, dev: &Path, persist: &Path) -> Result<QosState, StatusCode> {
@@ -240,7 +245,7 @@ fn apply_at(request: QosRequest, dev: &Path, persist: &Path) -> Result<QosState,
             if expected != current.ports {
                 return Err(StatusCode::PRECONDITION_FAILED);
             }
-            fs::write(dev, encode(&ports)).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+            write_qos(dev, &encode(&ports)).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
         }
         "confirm" | "revert" if !request.id.is_empty() => {
             if !current.pending || current.id != request.id {
@@ -249,7 +254,7 @@ fn apply_at(request: QosRequest, dev: &Path, persist: &Path) -> Result<QosState,
             if request.action == "confirm" {
                 confirm(dev, persist, &current)?;
             } else {
-                fs::write(dev, format!("revert {}\n", current.id))
+                write_qos(dev, &format!("revert {}\n", current.id))
                     .map_err(|_| StatusCode::CONFLICT)?;
             }
         }

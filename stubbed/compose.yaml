@@ -1,0 +1,51 @@
+# The stubbed container with the two servers a board can be given: a CA that
+# speaks ACME, and a collector for its log. Both are for tests only.
+#
+#   docker compose -f stubbed/compose.yaml up
+#
+# Build the image `bmcd-stubbed` first, see the README.
+name: bmcd-stubbed
+
+services:
+  bmcd:
+    image: bmcd-stubbed
+    pull_policy: never
+    environment:
+      BMCD_BOARD_REVISION:
+      BMCD_ROOT_PASSWORD:
+    ports:
+      - "127.0.0.1:8443:443"
+      - "127.0.0.1:9110:9110"
+    networks:
+      default:
+        # The board's name. The CA looks it up and asks the board on port 80.
+        aliases: [turingpi]
+
+  # https://pebble:14000/dir, Let's Encrypt's own server for tests. Its root
+  # certificate is /test/certs/pebble.minica.pem in the image.
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    command: ["-config", "/pebble.json"]
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+    configs:
+      - source: pebble
+        target: /pebble.json
+
+  # http://collector:4318/v1/logs. It prints what it receives.
+  collector:
+    image: otel/opentelemetry-collector:0.167.0@sha256:5aa3a4501ec3748a48ec7bc1558ce8803d8250f3f859cd8fbc789f3f771dac83
+
+configs:
+  pebble:
+    content: |
+      {
+        "pebble": {
+          "listenAddress": "0.0.0.0:14000",
+          "managementListenAddress": "0.0.0.0:15000",
+          "certificate": "/test/certs/localhost/cert.pem",
+          "privateKey": "/test/certs/localhost/key.pem",
+          "httpPort": 80,
+          "tlsPort": 443
+        }
+      }

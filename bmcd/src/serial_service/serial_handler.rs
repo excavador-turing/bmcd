@@ -143,7 +143,7 @@ pub struct Handler {
     data_bits: DataBits,
     parity: Parity,
     stop_bits: StopBits,
-    path: &'static str,
+    path: String,
     ring_buffer: Arc<Mutex<Box<RingBuffer>>>,
     worker_context: Option<(broadcast::Sender<Bytes>, mpsc::Sender<Bytes>)>,
     writer: Option<WeakSender<Bytes>>,
@@ -165,7 +165,7 @@ impl Port for tokio_serial::SerialStream {
 impl Handler {
     pub fn new(
         node: usize,
-        path: &'static str,
+        path: String,
         baud_rate: u32,
         data_bits: DataBits,
         parity: Parity,
@@ -298,7 +298,7 @@ impl Handler {
             return Err(SerialError::AlreadyRunning);
         };
 
-        let mut port = tokio_serial::new(self.path, self.baud_rate())
+        let mut port = tokio_serial::new(&self.path, self.baud_rate())
             .data_bits(self.data_bits)
             .parity(self.parity)
             .stop_bits(self.stop_bits)
@@ -520,7 +520,7 @@ mod tests {
         let bauds = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut handler = Handler::new(
             1,
-            "/dev/null",
+            "/dev/null".to_string(),
             baud,
             DataBits::Eight,
             Parity::None,
@@ -568,7 +568,7 @@ mod tests {
     fn a_handler_opens_at_the_speed_it_was_given() {
         let handler = Handler::new(
             2,
-            "/dev/null",
+            "/dev/null".to_string(),
             1_500_000,
             DataBits::Eight,
             Parity::None,

@@ -13,6 +13,7 @@
 // limitations under the License.
 use evdev::{Device, EventSummary, KeyCode};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use tracing::{debug, trace, warn};
 
 type ActionFn<T> = Box<dyn Fn(&'_ mut T) + Send + Sync>;
@@ -21,11 +22,11 @@ type ActionFn<T> = Box<dyn Fn(&'_ mut T) + Send + Sync>;
 pub struct EventListener<T> {
     context: T,
     map: HashMap<(KeyCode, i32), ActionFn<T>>,
-    device_path: &'static str,
+    device_path: PathBuf,
 }
 
 impl<T: Send + Sync + 'static> EventListener<T> {
-    pub fn new(context: T, device_path: &'static str) -> Self {
+    pub fn new(context: T, device_path: PathBuf) -> Self {
         Self {
             map: HashMap::new(),
             context,
@@ -43,7 +44,7 @@ impl<T: Send + Sync + 'static> EventListener<T> {
 
     /// non-blocking call to start listening for events of interest.
     pub fn run(mut self) -> std::io::Result<()> {
-        let device = Device::open(self.device_path)?;
+        let device = Device::open(&self.device_path)?;
         self.verify_required_keys(&device);
 
         let mut event_stream = device.into_event_stream()?;

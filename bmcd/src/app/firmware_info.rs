@@ -31,10 +31,6 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-/// Where the kernel exposes UBI devices and their volumes.
-const UBI_CLASS: &str = "/sys/class/ubi";
-/// Where the kernel exposes block devices, `ubiblock` among them.
-const BLOCK_CLASS: &str = "/sys/class/block";
 /// The one UBI device on this board. The NAND carries a single UBI device on
 /// a single MTD partition; there is no second one to discover.
 const UBI_DEVICE: &str = "ubi0";
@@ -203,8 +199,8 @@ pub async fn get_firmware_slots(
     freshness: Freshness,
 ) -> FirmwareSlots {
     let volumes = read_volumes(
-        Path::new(UBI_CLASS),
-        Path::new(BLOCK_CLASS),
+        &crate::app::sysfs::ubi_class(),
+        &crate::app::sysfs::block_class(),
         UBI_DEVICE,
         SLOT_PREFIX,
     )

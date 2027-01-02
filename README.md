@@ -481,9 +481,110 @@ cross-builds and would have the job compile OpenSSL from source for nothing.
 A `stubbed` build will also *run* on a workstation, which is how an
 ALPN-shaped or middleware-shaped change gets checked against a real socket
 rather than argued about. It wants a config file pointing at a certificate and
-key of its own, a `www` directory, a writable `/var/lib/bmcd`, and
-`/dev/input/event0` — the front-panel power button; without it the daemon
-starts and only warns.
+key of its own, a `www` directory and a writable `/var/lib/bmcd`. The simulated
+board has no front-panel buttons; the daemon warns about that and starts.
+
+`--board-revision` (or `BMCD_BOARD_REVISION`) chooses the simulated board:
+`v2.4`, `v2.5`, `v2.5.1` or `v2.5.2`. The default is `v2.5`. The flag exists
+only on a `stubbed` build. A stubbed process that finds a Turing Pi device
+tree refuses to start.
+
+The simulated board lives in `/run/bmcd-sim`. As an ordinary user, set
+`BMCD_SIM_ROOT` to an empty directory you can write, for example
+`BMCD_SIM_ROOT=$PWD/target/sim`. bmcd writes a marker there and refuses a
+directory that is not empty and does not already hold that marker. Keep
+nothing of your own there: bmcd deletes what is in it when it starts a board.
+That user must be able to read `/etc/shadow`, for example through the group
+`shadow`: a login is checked against it.
+
+A `stubbed` bmcd refuses to start as root: only the board is simulated. The
+password, SSH keys and the daemon's own settings are the real files of the
+computer it runs on. Root may start it only where
+`BMCD_STUB_CONTAINER=1` is set, as the container below does.
+
+The stubbed container runs that build as an API-only BMC. It is not a board,
+and it is not [`bmcd-api-mock`](https://github.com/barrenechea/bmcd-api-mock).
+Board scripts come from BMC-Firmware at the commit in `stubbed/firmware-ref`.
+
+```
+docker build -f Dockerfile.stubbed \
+  --build-context firmware=https://github.com/excavador-turing/BMC-Firmware.git#$(cat stubbed/firmware-ref) \
+  -t bmcd-stubbed .
+docker run --rm -p 127.0.0.1:8443:443 -p 127.0.0.1:9110:9110 bmcd-stubbed
+```
+
+The first start sets `root`'s password to `BMCD_ROOT_PASSWORD`, or
+`turingpi-stub-root` when that is unset. `BMCD_FACTORY_PASSWORD=1` sets
+`turing` instead, and the factory-password gate stays shut until the
+password is changed. `BMCD_BOARD_REVISION` chooses the revision. For a health
+check, `GET http://127.0.0.1:9110/metrics` answers 200 without a login; every
+path under `/api/bmc` but the login answers 401 until there is one. No key or
+password is in the image.
+
+Keep the ports on loopback, as above: the default password is public.
+
+The nodes have a serial console each: a node says that it is ready when it gets
+power, and sends back what it receives. The switch starts Flat and the BMC's
+address is a DHCP lease, 192.168.0.2. Both can be changed, tried and confirmed,
+and nothing reaches the container's own network. NTP shows one source that is
+in step, and no mDNS or syslog daemon runs. A backup holds the settings that
+were changed, and leaves the same secrets out as on a board.
+
+A reload is the board's own `S94bmcd restart`. A reboot is the same with the
+simulated board started anew: from v2.5 the nodes stay on through it; on v2.4
+they lose their power, and the daemon switches them on again. A restart of the
+container is a power cut for every revision. What a board has in flash stays:
+settings, address, host name, and which nodes were on. What the daemon asked
+the board to do is listed in `/run/bmcd-sim/calls.log`.
+
+The firmware on offer is a fixed list and never comes from a network; `v9.9.9`
+is its newer release. An install writes the image to a simulated flash, and the
+board's own `osunstage` takes it back. A reboot, or a restart of the container,
+starts the staged image, and the board's own `S99postupdate` then keeps it or
+goes back to the old one. To see it go back, upload a file named
+`tp2-bmc-firmware-ota-v9.9.10.tpu` with the one line `VERSION=v1.0.0`: an image
+that is not what it was staged as. All this changes what the board reports, not
+the daemon that runs. Flashing a node writes the file `/var/lib/bmcd-sim/nodes/nodeN.img`.
+The microSD card is the directory `/mnt/sdcard`; formatting it answers 501, as
+on a board.
+
+`BMCD_STORAGE_FAILED=1` makes a new board whose settings volume is damaged, to
+try the storage repair. The repair restarts the board with empty settings. The
+password is then the factory password `turing`, as on a board, and has to be
+changed first.
+
+With `docker run --rm`, as above, a stopped container is gone. Give it a name
+and leave out `--rm` to keep the board: after `docker stop` and `docker start`
+it has its password, settings, firmware and flashed nodes, like a board after a
+power cut.
+
+`docker compose -f stubbed/compose.yaml up` starts the container with a CA and a
+collector beside it, to try ACME and the log export. The CA is
+[Pebble](https://github.com/letsencrypt/pebble), at `https://pebble:14000/dir`;
+it checks the board on port 80 like any CA. The collector is at
+`http://collector:4318/v1/logs`.
+
+`Cargo CI` walks the whole API as each revision. The walk changes the board, so
+give it a container of its own. `stubbed_factory_walk` and
+`stubbed_storage_repair_walk` are for a container started with
+`BMCD_FACTORY_PASSWORD=1` and `BMCD_STORAGE_FAILED=1`:
+
+```
+BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_REVISION=v2.5 \
+  cargo test -p bmcd --test stubbed_api -- --ignored --exact stubbed_api_walk
+```
+
+`stubbed_servers_walk` is for the compose file. It reads the CA's root
+certificate from the file that `BMCD_STUB_CA` names:
+`docker compose -f stubbed/compose.yaml cp pebble:/test/certs/pebble.minica.pem ca.pem`.
+
+Three tests run the board's `osunstage` and `tpi-selfupdate` and need a
+checkout of BMC-Firmware:
+
+```
+BMCD_FIRMWARE_SBIN=/path/to/BMC-Firmware/tp2bmc/board/tp2bmc/overlay/sbin \
+  cargo test -p bmcd --features stubbed --bin bmcd -- --ignored board_programs
+```
 
 **Clippy is at zero warnings on `hive`, and should stay there.** The three
 warnings inherited from the `v2.3.7` tag — `rand::thread_rng` deprecated twice

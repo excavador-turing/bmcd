@@ -1,0 +1,11 @@
+#!/bin/sh
+# Fake U-Boot environment. It has one variable: `nextboot`, in the directory
+# that stands for flash. Usage: fw_printenv -n nextboot
+set -eu
+state=${BMCD_SIM_ROOT:+$BMCD_SIM_ROOT/state}
+state=${state:-/var/lib/bmcd-sim}
+if [ "$*" != "-n nextboot" ] || [ ! -s "$state/nextboot" ]; then
+    echo "## Error: \"${2:-}\" not defined" >&2
+    exit 1
+fi
+cat "$state/nextboot"

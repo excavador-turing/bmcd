@@ -540,11 +540,11 @@ pub struct StoragePaths {
 impl StoragePaths {
     pub fn system() -> Self {
         StoragePaths {
-            mounts: PROC_MOUNTS.into(),
-            cmdline: PROC_CMDLINE.into(),
-            reason: REASON_FILE.into(),
-            ubi: SYS_CLASS_UBI.into(),
-            block: SYS_CLASS_BLOCK.into(),
+            mounts: crate::hal::path(PROC_MOUNTS),
+            cmdline: crate::hal::path(PROC_CMDLINE),
+            reason: crate::hal::path(REASON_FILE),
+            ubi: crate::hal::path(SYS_CLASS_UBI),
+            block: crate::hal::path(SYS_CLASS_BLOCK),
         }
     }
 

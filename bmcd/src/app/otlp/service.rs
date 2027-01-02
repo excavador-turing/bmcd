@@ -302,18 +302,18 @@ pub struct OtlpService {
 
 /// The name and version of what the records of `source` come from.
 fn resource(source: Source, os_version: Option<&str>) -> Resource {
-    let read = |path: &str| {
+    let read = |path: PathBuf| {
         std::fs::read_to_string(path)
             .map(|s| s.trim_end_matches(['\0', '\n']).to_string())
             .ok()
     };
     let (name, version, scope) = match source {
         Source::Daemon => ("bmcd", Some(env!("CARGO_PKG_VERSION").to_string()), "bmcd"),
-        Source::Kernel => ("kernel", read("/proc/sys/kernel/osrelease"), "kmsg"),
+        Source::Kernel => ("kernel", read("/proc/sys/kernel/osrelease".into()), "kmsg"),
     };
     let mut attributes = vec![("service.name", name.to_string())];
     // Read at each send: the board can be renamed.
-    if let Some(host) = read("/proc/sys/kernel/hostname") {
+    if let Some(host) = read(crate::hal::path("/proc/sys/kernel/hostname")) {
         attributes.push(("host.name", host));
     }
     if let Some(version) = version {
@@ -458,7 +458,7 @@ impl OtlpService {
     pub fn system() -> Self {
         Self::new(
             Paths::default(),
-            "/dev/kmsg".into(),
+            crate::hal::path("/dev/kmsg"),
             queue::global(),
             Timing::default(),
         )

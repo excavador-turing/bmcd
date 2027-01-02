@@ -1,0 +1,149 @@
+#!/bin/sh
+# Fake tpi-selfupdate: the board's options, answers and refusals, with a
+# catalogue of its own. Ordering comes from the board's own script, sourced
+# as a library. It never reaches a network.
+set -eu
+sim=${BMCD_SIM_ROOT:-/run/bmcd-sim}
+echo "tpi-selfupdate $*" >> "$sim/calls.log"
+
+log() { echo "tpi-selfupdate: $*" >&2; }
+die() { log "$*"; exit 1; }
+
+lib=${TPI_SELFUPDATE_LIB_PATH:-}
+if [ -z "$lib" ] && [ -n "${BMCD_FIRMWARE_SBIN:-}" ]; then
+    lib=$BMCD_FIRMWARE_SBIN/tpi-selfupdate
+fi
+if [ -z "$lib" ]; then
+    lib=/usr/libexec/bmcd-stub/tpi-selfupdate
+fi
+[ -f "$lib" ] || die "cannot find the board's tpi-selfupdate at $lib"
+
+load_lib() {
+    TPI_SELFUPDATE_LIB=1
+    export TPI_SELFUPDATE_LIB
+    # shellcheck disable=SC1090
+    . "$lib"
+}
+load_lib
+
+source='"repo":"excavador-turing/BMC-Firmware"'
+channel=stable
+tag=""
+mode=install
+downgrade=0
+reboot=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --repo) source="\"repo\":\"$2\""; shift 2 ;;
+        --url) source="\"url\":\"$2\""; shift 2 ;;
+        --channel) channel=$2; shift 2 ;;
+        --tag) tag=$2; shift 2 ;;
+        --list) mode=list; shift ;;
+        --check) mode=check; shift ;;
+        --allow-downgrade) downgrade=1; shift ;;
+        --reboot) reboot=1; shift ;;
+        --json|--keep) shift ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+
+running=$(sed -n 's/^VERSION=//p' "${OS_RELEASE:-/etc/os-release}")
+[ -n "$running" ] || die "cannot read VERSION from /etc/os-release"
+edge=v9.10.0-rc.1
+stable=v9.9.9
+older=v2.1.0
+
+# release TAG PRERELEASE
+release() {
+    relation=$(relation_to "$1" "$running")
+    newer=false
+    current=false
+    case "$relation" in
+        newer) newer=true ;;
+        current) current=true ;;
+    esac
+    printf '{"tag":"%s","prerelease":%s,"newer":%s,"current":%s,"relation":"%s"}' \
+        "$1" "$2" "$newer" "$current" "$relation"
+}
+
+if [ "$mode" = list ]; then
+    # A versioned running tag that is not in the catalogue is still offered,
+    # as the current one. `local` is not a version and is left out.
+    extra=
+    case "$running" in
+        "$edge"|"$stable"|"$older") ;;
+        *) ! is_versioned "$running" || extra=$running ;;
+    esac
+    # Newest first, like the board's own list.
+    printf '{%s,"running":"%s","releases":[' "$source" "$running"
+    comma=
+    for tag in "$edge" "$stable" "$older"; do
+        if [ -n "$extra" ] && is_newer "$extra" "$tag"; then
+            printf '%s' "$comma"
+            release "$extra" false
+            comma=,
+            extra=
+        fi
+        prerelease=false
+        [ "$tag" != "$edge" ] || prerelease=true
+        printf '%s' "$comma"
+        release "$tag" "$prerelease"
+        comma=,
+    done
+    if [ -n "$extra" ]; then
+        printf ','
+        release "$extra" false
+    fi
+    printf ']}\n'
+    exit 0
+fi
+
+case "$channel" in
+    stable) newest=$stable ;;
+    edge) newest=$edge ;;
+    *) die "--channel must be stable or edge, not '$channel'" ;;
+esac
+target=${tag:-$newest}
+
+if [ "$mode" = check ]; then
+    available=false
+    if [ "$target" != "$running" ] && is_newer "$target" "$running"; then
+        available=true
+    fi
+    printf '{"channel":"%s",%s,"running":"%s","target":"%s","update_available":%s}\n' \
+        "$channel" "$source" "$running" "$target" "$available"
+    exit 0
+fi
+
+case "$target" in
+    "$edge"|"$stable"|"$older"|"$running") ;;
+    *) die "cannot fetch SHA256SUMS for $target" ;;
+esac
+if [ "$target" = "$running" ]; then
+    log "already running $target"
+    [ "$downgrade" -eq 1 ] || exit 2
+elif ! is_newer "$target" "$running" && [ "$downgrade" -eq 0 ]; then
+    die "$target is not newer than $running; pass --allow-downgrade to install it anyway"
+fi
+if fw_printenv -n nextboot >/dev/null 2>&1; then
+    die "an update is already staged for the next boot; reboot to take it, or cancel it with 'tpi firmware unstage'"
+fi
+
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+image=$dir/tp2-bmc-firmware-ota-$target.tpu
+echo "a simulated image of $target" > "$image"
+{
+    echo "VERSION=$target"
+    echo "SHA256=$(sha256sum "$image" | cut -d' ' -f1)"
+    echo "STAGED_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    echo "SIZE_BYTES=$(wc -c < "$image" | tr -d ' ')"
+    echo "SOURCE=tpi-selfupdate"
+    echo "REPLACES=$running"
+} > "$dir/note"
+osupdate "$image" "$dir/note"
+log "staged $target for the next boot"
+
+if [ "$reboot" -eq 1 ]; then
+    /usr/libexec/bmcd-stub/shutdown -r now
+fi

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Fake U-Boot environment. Without a value, `nextboot` is cleared.
+# Usage: fw_setenv nextboot [value]
+set -eu
+sim=${BMCD_SIM_ROOT:-/run/bmcd-sim}
+state=${BMCD_SIM_ROOT:+$BMCD_SIM_ROOT/state}
+state=${state:-/var/lib/bmcd-sim}
+echo "fw_setenv $*" >> "$sim/calls.log"
+[ "$1" = nextboot ]
+if [ $# -eq 1 ]; then
+    rm -f "$state/nextboot"
+else
+    printf '%s\n' "$2" > "$state/nextboot"
+fi
+# bmcd keeps what it read until this lock file changes.
+: > /var/lock/fw_printenv.lock

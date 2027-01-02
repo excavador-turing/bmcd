@@ -48,7 +48,9 @@ use std::{
 use tracing::{info, instrument, warn};
 
 /// Where the kernel exposes both thermal zones and cooling devices.
-const THERMAL_CLASS: &str = "/sys/class/thermal";
+fn thermal_class() -> std::path::PathBuf {
+    crate::app::sysfs::thermal_class()
+}
 
 /// How often a paused governor is checked against the board's temperature.
 ///
@@ -85,7 +87,7 @@ pub async fn get_cooling_state() -> Vec<CoolingDevice> {
     // Bindings and devices are the two halves of one class listing. Opening
     // the class again here is how a scrape used to list it a third time,
     // between the zone bindings and the zone temperatures.
-    let (zones, coolers) = crate::app::thermal_info::entries(Path::new(THERMAL_CLASS)).await;
+    let (zones, coolers) = crate::app::thermal_info::entries(&thermal_class()).await;
     let bindings = zone_bindings(&zones).await;
 
     for device_path in coolers {
@@ -160,7 +162,7 @@ async fn is_system_fan(dev_path: &Path) -> Option<String> {
 fn get_pwm_fan_nodes() -> io::Result<Vec<String>> {
     let mut nodes = Vec::new();
 
-    for entry in fs::read_dir("/sys/bus/platform/drivers/pwm-fan")? {
+    for entry in fs::read_dir(crate::app::sysfs::root().join("bus/platform/drivers/pwm-fan"))? {
         let entry = entry?;
         let path = entry.path();
 
@@ -183,9 +185,7 @@ pub async fn set_cooling_state(device: &str, speed: &c_ulong) -> anyhow::Result<
         device
     };
 
-    let device_path = Path::new("/sys/class/thermal")
-        .join(dev_name)
-        .join("cur_state");
+    let device_path = thermal_class().join(dev_name).join("cur_state");
 
     let devices = get_cooling_state().await;
     let found = devices
@@ -253,8 +253,7 @@ async fn zone_bindings(zones: &[PathBuf]) -> HashMap<String, String> {
 /// is being held right now".
 async fn governor_enabled(zone: &str) -> Option<bool> {
     let mode =
-        crate::app::sysfs::read_attribute_string(&Path::new(THERMAL_CLASS).join(zone), "mode")
-            .await?;
+        crate::app::sysfs::read_attribute_string(&thermal_class().join(zone), "mode").await?;
 
     match mode.as_str() {
         "enabled" => Some(true),
@@ -266,7 +265,7 @@ async fn governor_enabled(zone: &str) -> Option<bool> {
 /// Pause or resume a zone's governor.
 #[instrument(err)]
 async fn set_governor(zone: &str, enabled: bool) -> anyhow::Result<()> {
-    let path = Path::new(THERMAL_CLASS).join(zone).join("mode");
+    let path = thermal_class().join(zone).join("mode");
     let value = if enabled { "enabled" } else { "disabled" };
 
     tokio::fs::write(&path, value)
@@ -361,8 +360,7 @@ pub async fn resume_all_governors() {
 /// top step. `None` when the zone declares none, in which case there is no
 /// temperature this module can argue is too hot and the ceiling does nothing.
 async fn hottest_active_trip(zone: &str) -> Option<i64> {
-    crate::app::thermal_info::hottest_active_trip_millidegrees(&Path::new(THERMAL_CLASS).join(zone))
-        .await
+    crate::app::thermal_info::hottest_active_trip_millidegrees(&thermal_class().join(zone)).await
 }
 
 /// Take the fan back from an override the board has grown too hot to afford.
@@ -387,8 +385,7 @@ pub async fn enforce_override_ceiling() {
         };
 
         let temperature =
-            crate::app::thermal_info::zone_temp_millidegrees(&Path::new(THERMAL_CLASS).join(zone))
-                .await;
+            crate::app::thermal_info::zone_temp_millidegrees(&thermal_class().join(zone)).await;
 
         let Some(temperature) = temperature else {
             continue;

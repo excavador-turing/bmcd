@@ -108,6 +108,147 @@ jobs:
       - name: cargo test (stubbed)
         run: cargo test --workspace --features stubbed --locked
 
+  stubbed-container:
+    name: stubbed container
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: firmware scripts
+        run: |
+          set -eu
+          ref=$(tr -d '[:space:]' < stubbed/firmware-ref)
+          git clone --filter=blob:none https://github.com/excavador-turing/BMC-Firmware.git firmware
+          git -C firmware checkout --detach "$ref"
+          git -C firmware merge-base --is-ancestor "$ref" origin/hive
+
+      - name: rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: '1.98.1'
+          rustflags: ''
+
+      - name: system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libusb-1.0-0-dev libssl-dev pkg-config libudev-dev
+
+      # The simulated flash against the board's own osunstage.
+      - name: staging with the board's programs
+        env:
+          BMCD_FIRMWARE_SBIN: ${{ github.workspace }}/firmware/tp2bmc/board/tp2bmc/overlay/sbin
+        run: |
+          set -euo pipefail
+          cargo test --locked -p bmcd --features stubbed --bin bmcd -- --ignored board_programs \
+            | tee "$RUNNER_TEMP/programs.log"
+          grep -q "board_programs_stage_and_unstage ... ok" "$RUNNER_TEMP/programs.log"
+          grep -q "board_programs_refuse_an_empty_image ... ok" "$RUNNER_TEMP/programs.log"
+          grep -q "board_programs_local_build_does_not_invent_an_order ... ok" "$RUNNER_TEMP/programs.log"
+
+      # The layers are kept between runs, so the dependencies are built again
+      # only when a manifest changes.
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: build the image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: Dockerfile.stubbed
+          build-contexts: firmware=./firmware
+          load: true
+          tags: bmcd-stubbed
+          cache-from: type=gha,scope=stubbed
+          cache-to: type=gha,scope=stubbed,mode=max
+
+      - name: refuse to start without the container mark
+        run: |
+          set -eu
+          docker rm -f stub >/dev/null 2>&1 || true
+          docker run -d --name stub -e BMCD_STUB_CONTAINER=0 bmcd-stubbed
+          stopped=
+          for _ in $(seq 1 20); do
+            if [ "$(docker inspect -f '{{.State.Status}}' stub)" = exited ]; then
+              stopped=1
+              break
+            fi
+            sleep 1
+          done
+          test -n "$stopped"
+          test "$(docker inspect -f '{{.State.ExitCode}}' stub)" = 1
+          diff=$(docker diff stub)
+          printf '%s\n' "$diff"
+          # Not `! grep`: `set -e` does not stop at a negated command.
+          if printf '%s\n' "$diff" | grep -E 'shadow|stub-initialized'; then
+            echo "::error::the password was set before the refusal"
+            exit 1
+          fi
+          docker rm -f stub
+
+      - name: walk each revision
+        run: |
+          set -euo pipefail
+          walk() {
+            name=$1
+            shift
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact "$name" "$@" \
+              | tee "$RUNNER_TEMP/walk.log"
+            grep -q "test ${name} ... ok" "$RUNNER_TEMP/walk.log"
+          }
+          for revision in v2.4 v2.5 v2.5.1 v2.5.2; do
+            docker run -d --name stub -e BMCD_BOARD_REVISION=$revision \
+              -p 127.0.0.1:8443:443 bmcd-stubbed
+            BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_REVISION=$revision \
+              walk stubbed_api_walk
+            docker rm -f stub
+          done
+
+      - name: factory start
+        run: |
+          set -euo pipefail
+          docker run -d --name stub -e BMCD_FACTORY_PASSWORD=1 \
+            -p 127.0.0.1:8443:443 bmcd-stubbed
+          BMCD_STUB_URL=https://127.0.0.1:8443 \
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_factory_walk \
+            | tee "$RUNNER_TEMP/walk.log"
+          grep -q "test stubbed_factory_walk ... ok" "$RUNNER_TEMP/walk.log"
+          docker rm -f stub
+
+      - name: storage repair
+        run: |
+          set -euo pipefail
+          docker run -d --name stub -e BMCD_STORAGE_FAILED=1 \
+            -p 127.0.0.1:8443:443 bmcd-stubbed
+          BMCD_STUB_URL=https://127.0.0.1:8443 \
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_storage_repair_walk \
+            | tee "$RUNNER_TEMP/walk.log"
+          grep -q "test stubbed_storage_repair_walk ... ok" "$RUNNER_TEMP/walk.log"
+          docker rm -f stub
+
+      - name: a CA and a collector
+        run: |
+          set -euo pipefail
+          compose() { docker compose -f stubbed/compose.yaml "$@"; }
+          compose up -d
+          compose cp pebble:/test/certs/pebble.minica.pem "$RUNNER_TEMP/ca.pem"
+          BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_CA=$RUNNER_TEMP/ca.pem \
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_servers_walk \
+            | tee "$RUNNER_TEMP/walk.log"
+          grep -q "test stubbed_servers_walk ... ok" "$RUNNER_TEMP/walk.log"
+          compose down -v
+
+      - name: server logs
+        if: failure()
+        run: docker compose -f stubbed/compose.yaml logs
+
+      - name: container log
+        if: failure()
+        run: docker logs stub || true
+
   cross:
     name: cross-compile for the board
     if: github.event_name != 'schedule'

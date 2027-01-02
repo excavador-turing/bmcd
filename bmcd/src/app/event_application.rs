@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 pub fn run_event_listener(instance: Arc<BmcApplication>) -> anyhow::Result<()> {
     EventListener::new(
         (instance, Option::<oneshot::Sender<()>>::None),
-        "/dev/input/event0",
+        crate::hal::path("/dev/input/event0"),
     )
     .add_action(KeyCode::KEY_1, 1, |(app, s)| {
         let (sender, receiver) = oneshot::channel();

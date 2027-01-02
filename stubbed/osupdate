@@ -1,0 +1,35 @@
+#!/bin/sh
+# Fake osupdate: stages an image as the board's own does, with the simulated
+# UBI volumes in place of flash. Usage: osupdate IMAGE [NOTE]
+set -eu
+sim=${BMCD_SIM_ROOT:-/run/bmcd-sim}
+state=${BMCD_SIM_ROOT:+$BMCD_SIM_ROOT/state}
+state=${state:-/var/lib/bmcd-sim}
+staged=${STAGED_NOTE:-/mnt/overlay/staged-firmware}
+echo "osupdate $*" >> "$sim/calls.log"
+
+if [ ! -s "${1:-}" ]; then
+    echo "osupdate: ${1:-} is not a file with an image in it" >&2
+    echo "usage: osupdate IMAGE [NOTE]" >&2
+    exit 2
+fi
+fw_setenv nextboot
+
+# The new image takes the place of the one a rollback would boot.
+volume=$(grep -lxE 'rootfs_(new|prev)' "$state"/ubi/ubi0/ubi0_*/name | head -n 1)
+volume=${volume%/name}
+echo rootfs_new > "$volume/name"
+wc -c < "$1" | tr -d ' ' > "$volume/data_bytes"
+# What the image will say it is, once it runs: the line VERSION= at its start,
+# or what it is staged as.
+version=$(head -c 4096 "$1" | grep -a -m 1 '^VERSION=' || grep -s '^VERSION=' "${2:-}" || true)
+echo "${version#VERSION=}" > "$volume/version"
+
+if [ -f "${2:-}" ]; then
+    cat "$2"
+else
+    echo "FILE=$(basename "$1")"
+    echo "STAGED_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    echo "SOURCE=osupdate"
+fi > "$staged"
+fw_setenv nextboot "bootmode=postupdate; distro_bootpart=rootfs_new; run boot_do_scan"
