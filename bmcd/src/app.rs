@@ -22,6 +22,7 @@ pub mod change_window;
 pub mod config_export;
 pub mod cooling_device;
 pub mod event_application;
+mod fel;
 pub mod firmware_catalog;
 pub mod firmware_info;
 pub mod firmware_sources;

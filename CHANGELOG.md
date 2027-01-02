@@ -10,6 +10,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A reboot into FEL, the USB recovery mode, asks for it now.** `reboot` with
+  `fel` restarted the BMC normally, for two reasons. The kernel refused to
+  write the request, and the daemon did not report it. And since firmware
+  v2.58.0 a reboot starts Linux again without a reset, so the boot loader never
+  looked for a request. The daemon now writes it in a way the kernel accepts,
+  forces a real reset, and answers with an error when one of the two fails.
+
 ## [2.62.1] — 2027-01-01
 
 ### Fixed
