@@ -481,9 +481,61 @@ cross-builds and would have the job compile OpenSSL from source for nothing.
 A `stubbed` build will also *run* on a workstation, which is how an
 ALPN-shaped or middleware-shaped change gets checked against a real socket
 rather than argued about. It wants a config file pointing at a certificate and
-key of its own, a `www` directory, a writable `/var/lib/bmcd`, and
-`/dev/input/event0` — the front-panel power button; without it the daemon
-starts and only warns.
+key of its own, a `www` directory and a writable `/var/lib/bmcd`. The simulated
+board has no front-panel buttons; the daemon warns about that and starts.
+
+`--board-revision` (or `BMCD_BOARD_REVISION`) chooses the simulated board:
+`v2.4`, `v2.5`, `v2.5.1` or `v2.5.2`. The default is `v2.5`. The flag exists
+only on a `stubbed` build. A stubbed process that finds a Turing Pi device
+tree refuses to start.
+
+The simulated board lives in `/run/bmcd-sim`. As an ordinary user, set
+`BMCD_SIM_ROOT` to an empty directory you can write, for example
+`BMCD_SIM_ROOT=$PWD/target/sim`. bmcd writes a marker there and refuses a
+directory that is not empty and does not already hold that marker. Keep
+nothing of your own there: bmcd deletes what is in it when it starts a board.
+That user must be able to read `/etc/shadow`, for example through the group
+`shadow`: a login is checked against it.
+
+A `stubbed` bmcd refuses to start as root: only the board is simulated. The
+password, SSH keys and the daemon's own settings are the real files of the
+computer it runs on. Root may start it only where
+`BMCD_STUB_CONTAINER=1` is set, as the container below does.
+
+The stubbed container runs that build as an API-only BMC. It is not a board,
+and it is not [`bmcd-api-mock`](https://github.com/barrenechea/bmcd-api-mock).
+Board scripts come from BMC-Firmware at the commit in `stubbed/firmware-ref`.
+
+```
+docker build -f Dockerfile.stubbed \
+  --build-context firmware=https://github.com/excavador-turing/BMC-Firmware.git#$(cat stubbed/firmware-ref) \
+  -t bmcd-stubbed .
+docker run --rm -p 127.0.0.1:8443:443 -p 127.0.0.1:9110:9110 bmcd-stubbed
+```
+
+The first start sets `root`'s password to `BMCD_ROOT_PASSWORD`, or
+`turingpi-stub-root` when that is unset. `BMCD_FACTORY_PASSWORD=1` sets
+`turing` instead, and the factory-password gate stays shut until the
+password is changed. `BMCD_BOARD_REVISION` chooses the revision. For a health
+check, `GET http://127.0.0.1:9110/metrics` answers 200 without a login; every
+path under `/api/bmc` but the login answers 401 until there is one. No key or
+password is in the image.
+
+Keep the ports on loopback, as above: the default password is public.
+
+The nodes have a serial console each: a node says that it is ready when it gets
+power, and sends back what it receives. The switch starts Flat and the BMC's
+address is a DHCP lease, 192.168.0.2. Both can be changed, tried and confirmed,
+and nothing reaches the container's own network. NTP shows one source that is
+in step, and no mDNS or syslog daemon runs. A backup holds the settings that
+were changed, and leaves the same secrets out as on a board.
+
+A reload is the board's own `S94bmcd restart`. A reboot is the same with the
+simulated board started anew: from v2.5 the nodes stay on through it; on v2.4
+they lose their power, and the daemon switches them on again. A restart of the
+container is a power cut for every revision. What a board has in flash stays:
+settings, address, host name, and which nodes were on. What the daemon asked
+the board to do is listed in `/run/bmcd-sim/calls.log`.
 
 **Clippy is at zero warnings on `hive`, and should stay there.** The three
 warnings inherited from the `v2.3.7` tag — `rand::thread_rng` deprecated twice

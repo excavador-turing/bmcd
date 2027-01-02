@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 /// Board images use different platform device names for the same switch.
 pub(crate) fn switch_attribute(name: &str) -> PathBuf {
-    attribute_in(Path::new("/sys/bus/platform/devices"), name)
+    attribute_in(&crate::app::sysfs::platform_devices(), name)
 }
 
 fn attribute_in(platform: &Path, name: &str) -> PathBuf {
@@ -34,9 +34,6 @@ fn attribute_in(platform: &Path, name: &str) -> PathBuf {
         path
     }
 }
-
-/// Where the kernel exposes network interfaces.
-const NET_CLASS: &str = "/sys/class/net";
 
 /// The ports of the on-board switch, in slot order, uplinks last. These names
 /// come from the device tree, so they are the same on every board that boots
@@ -117,7 +114,7 @@ impl SwitchPort {
 /// caller can tell "the switch is gone" from "the switch is fine" without
 /// knowing the port names itself.
 pub async fn get_switch_ports() -> Vec<SwitchPort> {
-    read_switch_ports(Path::new(NET_CLASS)).await
+    read_switch_ports(&crate::app::sysfs::net_class()).await
 }
 
 async fn read_switch_ports(net_class: &Path) -> Vec<SwitchPort> {

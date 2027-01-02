@@ -26,9 +26,11 @@ macro_rules! conditional_import {
 
 conditional_import! {
     cfg(not(feature = "stubbed")),
+    mod board;
     mod gpio_definitions;
     mod pin_controller;
     mod power_controller;
+    pub use board::*;
     pub use pin_controller::*;
     pub use power_controller::*;
 }

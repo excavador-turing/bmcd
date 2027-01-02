@@ -200,13 +200,13 @@ impl SwitchService {
                 replaces_hand_written: false,
             })),
             trial_path: if path == Path::new(SWITCH_CONFIG) {
-                "/run/bmcd/switch-trial.json".into()
+                crate::hal::path("/run/bmcd/switch-trial.json")
             } else {
                 path.with_extension("trial")
             },
             path,
-            interfaces_path: PathBuf::from(INTERFACES_FILE),
-            net_class: NET_CLASS.into(),
+            interfaces_path: crate::hal::path(INTERFACES_FILE),
+            net_class: crate::hal::path(NET_CLASS),
             bond_executors: bond_executor_paths(),
             backup_capability: super::switch_info::switch_attribute("tp2_active_backup"),
             exec: Arc::new(SystemExec),
@@ -414,7 +414,7 @@ impl SwitchService {
     /// it, a board could be configured into a state only a serial console
     /// could undo.
     pub async fn boot_apply(&self) -> Result<(), SwitchError> {
-        if settings_layer_is_temporary(Path::new("/proc/mounts")) {
+        if settings_layer_is_temporary(&crate::hal::path("/proc/mounts")) {
             tracing::warn!(
                 "settings layer is temporary: the switch configuration is NOT being applied. \
                  The board is on its default network. interfaces heal is skipped."

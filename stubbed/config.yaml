@@ -1,0 +1,21 @@
+# The board's default configuration, with logging on stdout so a container
+# without a controlling terminal still shows why a start failed. S94bmcd
+# still sends the daemon to /dev/console; the entrypoint links that to its
+# own output when Docker did not provide one.
+host: "::"
+port: 443
+www: /srv/bmcd/www/
+redirect_http: true
+metrics_port: 9110
+store:
+  write_timeout: 3
+authentication:
+  authentication_attempts: 5
+  token_expires: 10800
+tls:
+  certificate: /etc/ssl/certs/bmcd_cert.pem
+  private_key: /etc/ssl/certs/bmcd_key.pem
+log:
+  stdout: true
+  directive: "info,actix_server=off"
+  coloring: false

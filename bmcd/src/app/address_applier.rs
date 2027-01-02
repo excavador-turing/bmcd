@@ -102,6 +102,10 @@ pub struct SystemExec;
 
 impl Exec for SystemExec {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, ApplyError> {
+        // The simulated board answers everything itself; a real one nothing.
+        if let Some(answer) = crate::hal::simulated_command(program, args) {
+            return answer;
+        }
         if program == super::switch_applier::LINK_SPEED {
             if let [name, speed] = args {
                 if matches!(*name, "node1" | "node2" | "node3" | "node4" | "ge0" | "ge1") {
@@ -156,10 +160,10 @@ impl Applier {
     pub fn system() -> Self {
         Applier {
             exec: Arc::new(SystemExec),
-            udhcpc_pid: UDHCPC_PID.into(),
-            resolv_conf: RESOLV_CONF.into(),
-            hostname: crate::app::hostname::HOSTNAME_FILE.into(),
-            net_class: NET_CLASS.into(),
+            udhcpc_pid: crate::hal::path(UDHCPC_PID),
+            resolv_conf: crate::hal::path(RESOLV_CONF),
+            hostname: crate::hal::path(crate::app::hostname::HOSTNAME_FILE),
+            net_class: crate::hal::path(NET_CLASS),
         }
     }
 

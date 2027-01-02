@@ -47,7 +47,7 @@ pub(crate) struct PortCounters {
 
 impl PortCounters {
     fn read(name: &'static str) -> Self {
-        let base = Path::new("/sys/class/net").join(name);
+        let base = crate::app::sysfs::net_class().join(name);
         let count = |file: &str| read(base.join(file)).parse::<u64>().ok();
         let stat = |key: &str| count(&format!("statistics/{key}"));
         Self {
@@ -101,13 +101,9 @@ struct Sample {
 }
 
 fn sample(active: bool) -> Option<Sample> {
-    let uptime = read("/proc/uptime")
-        .split_whitespace()
-        .next()?
-        .parse::<f64>()
-        .ok()?;
+    let uptime = crate::hal::uptime_seconds()?;
     let ports = PORTS.map(PortCounters::read);
-    let dir = Path::new("/sys/class/net/bond0/bonding");
+    let dir = crate::app::sysfs::net_class().join("bond0/bonding");
     let slaves: Vec<_> = read(dir.join("slaves"))
         .split_whitespace()
         .filter(|s| matches!(*s, "ge0" | "ge1"))
@@ -461,6 +457,9 @@ async fn bounded_dump(stdout: impl AsyncRead + Unpin) -> Option<Vec<u8>> {
 }
 
 async fn bridge_dump() -> Option<Vec<u8>> {
+    if let Some(table) = crate::hal::simulated_mac_table() {
+        return Some(table);
+    }
     let mut child = Command::new("/sbin/bridge")
         .args(["-j", "fdb", "show", "br", "br0"])
         .stdin(Stdio::null())
@@ -485,7 +484,7 @@ pub(super) async fn macs() -> HttpResponse {
     let Ok(Some(out)) = timeout(Duration::from_secs(4), bridge_dump()).await else {
         return HttpResponse::ServiceUnavailable().finish();
     };
-    let flat = read("/sys/class/net/br0/bridge/vlan_filtering") == "0";
+    let flat = read(crate::app::sysfs::net_class().join("br0/bridge/vlan_filtering")) == "0";
     let Some((entries, truncated)) = learned(&out, flat) else {
         return HttpResponse::ServiceUnavailable().finish();
     };

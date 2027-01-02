@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for a program the container does not run: it notes the call and
+# succeeds. Installed as S50mdnsd, S01rsyslogd and rsyslogd.
+set -eu
+echo "$(basename "$0") $*" >> "${BMCD_SIM_ROOT:-/run/bmcd-sim}/calls.log"

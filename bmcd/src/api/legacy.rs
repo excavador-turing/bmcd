@@ -772,10 +772,11 @@ async fn get_hostname() -> impl Into<LegacyResponse> {
     let live = crate::app::hostname::current()
         .await
         .map(|raw| crate::app::hostname::trimmed(&raw));
-    let persisted = tokio::fs::read_to_string(crate::app::hostname::HOSTNAME_FILE)
-        .await
-        .ok()
-        .map(|s| s.trim().to_string());
+    let persisted =
+        tokio::fs::read_to_string(crate::hal::path(crate::app::hostname::HOSTNAME_FILE))
+            .await
+            .ok()
+            .map(|s| s.trim().to_string());
     json!(crate::api::responses::Hostname {
         hostname: live,
         on_next_boot: persisted,

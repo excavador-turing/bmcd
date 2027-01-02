@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //! Handlers for UART connections to/from nodes
-use std::{ops::Index, path::PathBuf};
+use std::ops::Index;
 
 use std::sync::Arc;
 
@@ -39,13 +39,13 @@ impl SerialConnections {
     }
 
     fn with_console_dir(bauds: [u32; 4], link_dir: &std::path::Path) -> Self {
-        let paths = get_serial_devices();
+        let paths = crate::hal::serial_devices();
 
         let collection = paths.iter().enumerate().map(|(i, path)| {
             let node = i + 1;
             let mut handler = Handler::new(
                 node,
-                path,
+                path.clone(),
                 bauds.get(i).copied().unwrap_or(DEFAULT_BAUD),
                 DataBits::Eight,
                 Parity::None,
@@ -108,17 +108,5 @@ impl Index<NodeId> for SerialConnections {
             "Serial connections not initialized"
         );
         &self.handlers[index as usize]
-    }
-}
-
-/// This is a quick and dirty way to detect which serial devices to load. At some point in time the
-/// mapping of ttySx devices to the uart ports changed to align them numerically with the nodes
-/// switched the numbering of
-fn get_serial_devices() -> [&'static str; 4] {
-    let device_type = PathBuf::from("/sys/class/tty/ttyS3/device/of_node/device_type");
-    if matches!(std::fs::read_to_string(device_type), Ok(str) if str == "uart3") {
-        ["/dev/ttyS2", "/dev/ttyS1", "/dev/ttyS4", "/dev/ttyS5"]
-    } else {
-        ["/dev/ttyS1", "/dev/ttyS2", "/dev/ttyS3", "/dev/ttyS4"]
     }
 }

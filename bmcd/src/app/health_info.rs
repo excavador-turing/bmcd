@@ -27,12 +27,8 @@ use std::process::Command;
 
 /// Where the kernel exposes process and system state.
 const PROC: &str = "/proc";
-/// Where the kernel exposes UBI devices.
-const UBI_CLASS: &str = "/sys/class/ubi";
 /// The one UBI device on this board.
 const UBI_DEVICE: &str = "ubi0";
-/// Where the kernel exposes real-time clocks.
-const RTC_CLASS: &str = "/sys/class/rtc";
 /// The tool that owns chrony's state.
 const CHRONYC: &str = "chronyc";
 /// What `chronyc tracking` calls a clock that is not disciplined.
@@ -166,13 +162,15 @@ pub(crate) fn available_memory() -> Option<u64> {
 /// without UBI, a board without an RTC and a board without chrony all answer
 /// 200 with the fields they can fill.
 pub async fn get_health() -> Health {
-    read_health(
+    let mut health = read_health(
         Path::new(PROC),
-        Path::new(UBI_CLASS),
-        Path::new(RTC_CLASS),
+        &crate::app::sysfs::ubi_class(),
+        &crate::app::sysfs::rtc_class(),
         read_chrony().await,
     )
-    .await
+    .await;
+    health.uptime_seconds = crate::hal::uptime_seconds();
+    health
 }
 
 async fn read_health(

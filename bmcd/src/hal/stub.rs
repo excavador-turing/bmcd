@@ -13,20 +13,26 @@
 // limitations under the License.
 //! A hardware-free HAL, selected by the `stubbed` feature.
 //!
-//! Everything under here simulates the board in memory. Nothing touches
-//! `/dev/gpiochip*`, `/sys` or the device tree, so a `stubbed` build runs on a
-//! developer's laptop and in CI. The two modules mirror the signatures of
-//! their real counterparts exactly; when a signature changes on one side it
-//! has to change on the other, and the compiler says so.
+//! Everything under here simulates the board, in memory and in files under the
+//! simulation root. Nothing touches `/dev/gpiochip*`, `/sys` or the device
+//! tree, so a `stubbed` build runs on a developer's laptop and in CI. What is
+//! public here has the signature of its real counterpart; when it changes on
+//! one side it has to change on the other, and the compiler says so.
 //!
 //! `mod serial` and `pub mod usbboot` used to be declared here. Both files
-//! were lost long before this fork, and nothing referenced what they exported:
-//! serial handling lives in `crate::serial_service` and USB boot in
-//! `crate::usb_boot`, neither of which goes through the HAL. They are not
-//! restored, because writing stubs for an interface with no callers would be
-//! inventing an API rather than mirroring one.
+//! were lost long before this fork, and nothing referenced what they exported.
+//! The `serial` here is not that one: it only supplies the ports that
+//! `crate::serial_service` opens.
+mod board;
+mod net;
 mod pin_controller;
 mod power_controller;
+mod qos;
+mod serial;
 
+pub use board::*;
+pub use net::*;
 pub use pin_controller::*;
 pub use power_controller::*;
+pub use qos::*;
+pub use serial::*;

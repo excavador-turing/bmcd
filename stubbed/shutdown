@@ -1,0 +1,9 @@
+#!/bin/sh
+# Reboots the simulated board: bmcd finds the marker at its next start, and
+# then starts as after a boot. The real shutdown is never called.
+set -eu
+sim=${BMCD_SIM_ROOT:-/run/bmcd-sim}
+echo "shutdown $*" >> "$sim/calls.log"
+: > "$sim/reboot"
+# A session of its own, because stopping bmcd must not stop this.
+exec setsid /etc/init.d/S94bmcd restart
