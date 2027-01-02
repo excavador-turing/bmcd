@@ -112,6 +112,8 @@ async fn main() -> anyhow::Result<()> {
         .into();
     let config = Config::load(&config_path).context("Error parsing config file")?;
     init_logger(&config.log);
+    // Before anything reads the board. Nothing to do on a real one.
+    hal::start(&arguments)?;
     // Log export over OTLP, off unless it is set up. Started first, so that
     // what follows is in it.
     let otlp = Data::new(app::otlp::service::OtlpService::system());
@@ -691,7 +693,7 @@ fn arguments() -> clap::ArgMatches {
 }
 
 fn command_line() -> clap::Command {
-    command!()
+    let command = command!()
         .arg(
             Arg::new("config")
                 .long("config")
@@ -712,7 +714,8 @@ fn command_line() -> clap::Command {
                     "Before the network starts: bring an /etc/network/interfaces that bmcd \
                      wrote up to date, and exit",
                 ),
-        )
+        );
+    hal::add_arguments(command)
 }
 
 /// Reads a key and its certificate file: the leaf, then any intermediates

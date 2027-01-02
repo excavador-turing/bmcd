@@ -10,6 +10,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **A `stubbed` build can present one of the four board revisions.**
+  `--board-revision` or `BMCD_BOARD_REVISION` chooses `v2.4`, `v2.5`,
+  `v2.5.1` or `v2.5.2`; the default is `v2.5`. `about` reports that string.
+  USB, latching, cooling and thermal follow the split the daemon already
+  makes between v2.4 and later boards. A stubbed process that finds a
+  Turing Pi device tree refuses to start. So does one started as root, except
+  in a container that sets `BMCD_STUB_CONTAINER=1`: passwords and SSH keys are
+  not simulated. The simulated board is kept in `/run/bmcd-sim`, or in the
+  directory `BMCD_SIM_ROOT` names. That directory is refused unless it is
+  empty or already holds the marker bmcd writes there.
+
 ## [2.62.1] — 2027-01-01
 
 ### Fixed

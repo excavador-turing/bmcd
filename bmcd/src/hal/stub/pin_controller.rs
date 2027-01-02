@@ -26,9 +26,9 @@ use tracing::debug;
 ///
 /// * `usb_bus_type()` is decided by the `has_usb_switch` argument to
 ///   [`PinController::new`], the same argument the real controller uses to
-///   pick a chip and a switch implementation. It is not a guess about the
-///   board: with no device tree to read, `BmcApplication` passes `false`, so a
-///   stubbed run presents itself as a v2.5+ [`UsbArchitecture::UsbHub`].
+///   pick a chip and a switch implementation. `BmcApplication` takes it from
+///   the simulated revision: a v2.4 is a [`UsbArchitecture::UsbMux`], a later
+///   board a [`UsbArchitecture::UsbHub`].
 /// * `set_usb_boot()` keeps the rpiboot bit-field it was handed, so a test can
 ///   read back what it asked for. There are no GPIO lines behind it.
 /// * `select_usb()` and `set_usb_route()` are recorded in the log and

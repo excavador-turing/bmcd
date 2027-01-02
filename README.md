@@ -485,6 +485,24 @@ key of its own, a `www` directory, a writable `/var/lib/bmcd`, and
 `/dev/input/event0` — the front-panel power button; without it the daemon
 starts and only warns.
 
+`--board-revision` (or `BMCD_BOARD_REVISION`) chooses the simulated board:
+`v2.4`, `v2.5`, `v2.5.1` or `v2.5.2`. The default is `v2.5`. The flag exists
+only on a `stubbed` build. A stubbed process that finds a Turing Pi device
+tree refuses to start.
+
+The simulated board lives in `/run/bmcd-sim`. As an ordinary user, set
+`BMCD_SIM_ROOT` to an empty directory you can write, for example
+`BMCD_SIM_ROOT=$PWD/target/sim`. bmcd writes a marker there and refuses a
+directory that is not empty and does not already hold that marker. Keep
+nothing of your own there: bmcd deletes what is in it when it starts a board.
+That user must be able to read `/etc/shadow`, for example through the group
+`shadow`: a login is checked against it.
+
+A `stubbed` bmcd refuses to start as root: only the board is simulated. The
+password, SSH keys and the daemon's own settings are the real files of the
+computer it runs on. Root may start it only where
+`BMCD_STUB_CONTAINER=1` is set, which is for a container of its own.
+
 **Clippy is at zero warnings on `hive`, and should stay there.** The three
 warnings inherited from the `v2.3.7` tag — `rand::thread_rng` deprecated twice
 in test helpers, and `needless_lifetimes` on `WriteMonitor` — were fixed on
