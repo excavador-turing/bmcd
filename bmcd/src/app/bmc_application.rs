@@ -471,8 +471,7 @@ pub struct BmcApplication {
 
 impl BmcApplication {
     pub async fn new(database_write_timeout: Option<Duration>) -> anyhow::Result<Self> {
-        let model_string = std::fs::read_to_string("/proc/device-tree/model");
-        let is_legacy_dts = matches!(model_string, Ok(model) if model.contains("v2.4"));
+        let is_legacy_dts = crate::hal::is_legacy_board();
         let pin_controller = PinController::new(is_legacy_dts).context("pin_controller")?;
         let power_controller = PowerController::new(is_legacy_dts).context("power_controller")?;
         let app_db = persistency_builder()

@@ -52,7 +52,9 @@ use std::path::Path;
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// Where the kernel exposes thermal zones and cooling devices.
-const THERMAL_CLASS: &str = "/sys/class/thermal";
+fn thermal_class() -> std::path::PathBuf {
+    crate::app::sysfs::thermal_class()
+}
 
 /// One temperature the kernel can read.
 ///
@@ -242,7 +244,7 @@ async fn collect(bmc: &BmcApplication, certificate: Certificate) -> Snapshot {
 
     Snapshot {
         daemon_version: env!("CARGO_PKG_VERSION").to_string(),
-        sensors: read_sensors(Path::new(THERMAL_CLASS)).await,
+        sensors: read_sensors(&thermal_class()).await,
         cooling,
         ports: get_switch_ports().await,
         nodes,

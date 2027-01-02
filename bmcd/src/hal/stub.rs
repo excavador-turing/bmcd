@@ -25,8 +25,10 @@
 //! `crate::usb_boot`, neither of which goes through the HAL. They are not
 //! restored, because writing stubs for an interface with no callers would be
 //! inventing an API rather than mirroring one.
+mod board;
 mod pin_controller;
 mod power_controller;
 
+pub use board::*;
 pub use pin_controller::*;
 pub use power_controller::*;

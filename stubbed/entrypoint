@@ -1,0 +1,54 @@
+#!/bin/sh
+# PID 1 of the stubbed container. Starts the daemon the way the board does,
+# through the real S94bmcd, and stays in front so Docker can stop it.
+set -eu
+
+if [ "${BMCD_STUB_CONTAINER:-}" != 1 ]; then
+    echo "stubbed container refuses to start: set BMCD_STUB_CONTAINER=1" >&2
+    exit 1
+fi
+
+if [ ! -e /dev/console ]; then
+    ln -sf /proc/self/fd/1 /dev/console
+fi
+
+# A container start is a board power-on, and a board's /run is RAM.
+rm -rf /run/bmcd /run/bmcd.pid
+mkdir -p /run/bmcd-sim
+find /run/bmcd-sim -mindepth 1 -delete
+
+mkdir -p /var/lib/bmcd /etc/ssl/certs /srv/bmcd/www /mnt/overlay
+
+# First start: no password is in the image. A later start keeps whatever
+# the API changed.
+if [ ! -e /var/lib/bmcd/stub-initialized ]; then
+    password=${BMCD_ROOT_PASSWORD:-turingpi-stub-root}
+    if [ "${BMCD_FACTORY_PASSWORD:-}" = 1 ]; then
+        password=turing
+    fi
+    printf 'root:%s\n' "$password" | chpasswd
+    : > /var/lib/bmcd/stub-initialized
+fi
+
+pidfile=/run/bmcd.pid
+
+# The daemon saves its settings when it is told to stop, and the container ends
+# with this process. Docker kills what is left after ten seconds.
+stop() {
+    pid=$(cat "$pidfile" 2>/dev/null) || pid=
+    /etc/init.d/S94bmcd stop || true
+    while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; do
+        sleep 0.1
+    done
+    exit 0
+}
+
+/etc/init.d/S94bmcd start
+
+trap stop TERM INT
+
+# Stay PID 1. `wait` is what lets the trap run on `docker stop`.
+while true; do
+    sleep 3600 &
+    wait $! || true
+done

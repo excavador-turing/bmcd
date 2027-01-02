@@ -1,0 +1,60 @@
+# syntax=docker/dockerfile:1
+#
+# A Linux container that runs real bmcd built with --features stubbed.
+# Board scripts come from BMC-Firmware at the commit named in
+# stubbed/firmware-ref. Build:
+#
+#   docker build -f Dockerfile.stubbed \
+#     --build-context firmware=https://github.com/excavador-turing/BMC-Firmware.git#<ref> \
+#     -t bmcd-stubbed .
+#
+# A local BMC-Firmware checkout can stand in as that context.
+
+FROM rust:1.98.1@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS build
+WORKDIR /src
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libusb-1.0-0-dev libssl-dev pkg-config libudev-dev \
+    && rm -rf /var/lib/apt/lists/*
+# The dependencies first, built against an empty bmcd. They are most of the
+# time, and this layer stays cached until a manifest changes.
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY board_info board_info
+COPY bmcd/Cargo.toml bmcd/Cargo.toml
+RUN mkdir bmcd/src && echo 'fn main() {}' > bmcd/src/main.rs \
+    && cargo build --release --features stubbed --locked -p bmcd
+COPY bmcd bmcd
+COPY default_config.yaml default_config.yaml
+RUN touch bmcd/src/main.rs \
+    && cargo build --release --features stubbed --locked -p bmcd
+
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libssl3 libusb-1.0-0 openssl passwd util-linux \
+        hostname iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /src/target/release/bmcd /usr/bin/bmcd
+COPY stubbed/config.yaml /etc/bmcd/config.yaml
+COPY stubbed/entrypoint /usr/local/sbin/bmcd-stub-entrypoint
+COPY --from=firmware tp2bmc/package/bmcd/S94bmcd /etc/init.d/S94bmcd
+COPY --from=firmware tp2bmc/package/bmcd/generate_self_signedx509.sh \
+    /etc/bmcd/generate_self_signedx509.sh
+
+# Debian's PAM hashes passwords with yescrypt, which bmcd cannot verify. The
+# grep fails the build if a new base image words that line differently.
+RUN sed -i '/pam_unix\.so/s/yescrypt/sha512/' /etc/pam.d/common-password \
+    && grep -q 'pam_unix\.so.* sha512' /etc/pam.d/common-password \
+    && chmod 755 /usr/local/sbin/bmcd-stub-entrypoint /etc/init.d/S94bmcd \
+        /etc/bmcd/generate_self_signedx509.sh
+
+ENV PROC_CMDLINE=/run/bmcd-sim/cmdline
+ENV BMCD_BOARD_REVISION=v2.5
+
+# bmcd runs as root here. Without this it refuses to: outside a container root's
+# password and SSH keys are the computer's own.
+ENV BMCD_STUB_CONTAINER=1
+
+EXPOSE 443 9110
+ENTRYPOINT ["/usr/local/sbin/bmcd-stub-entrypoint"]

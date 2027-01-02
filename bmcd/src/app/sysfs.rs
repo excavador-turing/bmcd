@@ -16,8 +16,20 @@
 //! Every class directory under `/sys` is a set of one-value text files, and
 //! the rules for reading them are the same wherever they live, so they are
 //! spelled out once here rather than in each module that walks a class.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+/// The sysfs tree this process reads. On a board that is `/sys`. Under
+/// `stubbed` it is the simulated tree, so a cooling or thermal read never
+/// touches the host kernel.
+pub fn root() -> PathBuf {
+    crate::hal::path("/sys")
+}
+
+/// `/sys/class/thermal`, or the simulated counterpart.
+pub fn thermal_class() -> PathBuf {
+    root().join("class/thermal")
+}
 
 /// Reads one sysfs attribute as trimmed text. A missing file, an unreadable
 /// one, and an empty one are all `None`: sysfs answers a read with an error

@@ -31,7 +31,9 @@ use std::path::{Path, PathBuf};
 /// The root of sysfs. Two things under it are read here: the thermal class,
 /// and the platform bus, which is the only way back from a cooling device to
 /// the device-tree node that describes it.
-const SYSFS_ROOT: &str = "/sys";
+fn sysfs_root() -> std::path::PathBuf {
+    crate::app::sysfs::root()
+}
 
 /// Where the kernel exposes both thermal zones and cooling devices.
 const THERMAL_CLASS: &str = "class/thermal";
@@ -127,7 +129,7 @@ pub struct Thermal {
 /// error and never a made-up reading -- a caller has to be able to tell "this
 /// board cannot measure temperature" from "this board is at 0 degrees".
 pub async fn get_thermal_state() -> Thermal {
-    read_thermal(Path::new(SYSFS_ROOT)).await
+    read_thermal(&sysfs_root()).await
 }
 
 async fn read_thermal(sysfs: &Path) -> Thermal {

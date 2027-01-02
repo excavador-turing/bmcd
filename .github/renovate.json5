@@ -6,7 +6,21 @@
 
   // devbox.json is left out on purpose: it is the developer's shell. The Rust
   // toolchain is not moved by a bot; the shared file says why.
-  enabledManagers: ["github-actions", "cargo"],
+  enabledManagers: ["github-actions", "cargo", "custom.regex"],
+
+  // BMC-Firmware hive, the scripts the stubbed image copies. Renovate cannot
+  // filter by path, so this runs weekly with the rest of the non-security work.
+  customManagers: [
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^stubbed/firmware-ref$/"],
+      matchStrings: ["^(?<currentDigest>[a-f0-9]{40})\\n?$"],
+      datasourceTemplate: "git-refs",
+      depNameTemplate: "excavador-turing/BMC-Firmware",
+      packageNameTemplate: "https://github.com/excavador-turing/BMC-Firmware",
+      currentValueTemplate: "hive",
+    },
+  ],
 
   // Off, so a hole in a crate that comes in through ANOTHER crate gets no pull
   // request. The weekly refresh of the whole Cargo.lock would fix those, but

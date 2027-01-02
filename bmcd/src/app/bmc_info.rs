@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use board_info::BoardInfoAttribute;
 use std::collections::HashMap;
 use std::io;
 use std::io::BufRead;
@@ -249,14 +248,13 @@ pub(crate) async fn read_kernel_release() -> io::Result<String> {
 /// EEPROM for the first two; the serial is the next field along in the same
 /// 50-byte header, so this is one more `value_of` and not a second reader.
 pub(crate) async fn read_board_info() -> io::Result<(String, String, Option<String>)> {
-    let info = ::board_info::BoardInfo::load()?;
+    let [model, revision, serial] = crate::hal::eeprom_fields()?;
     // The model and the revision are strings in the answer, empty when the
     // EEPROM has nothing readable in them, as for a board that cannot be read
     // at all. The serial can be told apart, so it is `None`.
-    let board_model =
-        trim_eeprom_field(info.value_of(&BoardInfoAttribute::ProductName)).unwrap_or_default();
-    let board_revision = clean_board_revision(info.value_of(&BoardInfoAttribute::HwVersion));
-    let board_serial = trim_eeprom_field(info.value_of(&BoardInfoAttribute::FactorySerial));
+    let board_model = trim_eeprom_field(model).unwrap_or_default();
+    let board_revision = clean_board_revision(revision);
+    let board_serial = trim_eeprom_field(serial);
     Ok((board_model, board_revision, board_serial))
 }
 
